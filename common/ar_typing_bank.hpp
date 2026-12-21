@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace ArTypingBank {
@@ -21,17 +20,10 @@ struct ArPassage {
     int charCount = 0;
 };
 
-struct ArDaySnapshot {
-    std::string date;            // YYYY-MM-DD (Asia/Kolkata)
+struct ArSnapshot {
     std::vector<ArPassage> en;
     std::vector<ArPassage> hi;
-};
-
-struct ArSnapshot {
-    std::string todayDate;       // YYYY-MM-DD (Asia/Kolkata)
-    std::string yesterdayDate;   // YYYY-MM-DD (Asia/Kolkata)
-    ArDaySnapshot today;
-    ArDaySnapshot yesterday;
+    std::vector<std::string> activeDates;
     bool loading = false;
     bool loadedOnce = false;
     bool hasError = false;
@@ -41,18 +33,16 @@ struct ArSnapshot {
 };
 
 // Pure calendar IST helpers (UTC+05:30, leap-year / month-end / year-end safe).
-std::pair<std::string, std::string> istTodayYesterdayForEpoch(int64_t utcEpochSec);
-std::pair<std::string, std::string> currentIstTodayYesterday();
+// Returns eligible 4-day window starting 7 days ago: [today-7d, today-8d, today-9d, today-10d].
+std::vector<std::string> istWindowDatesForEpoch(int64_t utcEpochSec);
+std::vector<std::string> currentIstWindowDates();
 
 void refreshIfNeeded(bool force = false);
-void parseSnapshotJson(const std::string& arDailyJson,
-                       const std::string& todayIst,
-                       const std::string& yesterdayIst);
+void parseSnapshotJson(const std::string& arDailyJson);
 void resetState();
 
 const ArSnapshot& state();
-const std::vector<ArPassage>& listFor(const std::string& language, bool isToday);
-int countFor(const std::string& language, bool isToday);
-int totalCount(const std::string& language);
+const std::vector<ArPassage>& listFor(const std::string& language);
+int countFor(const std::string& language);
 
 }  // namespace ArTypingBank

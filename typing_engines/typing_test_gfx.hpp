@@ -60,7 +60,6 @@ struct RuntimeShared {
     bool configOpen = false;
     bool examOpen = false;
     bool paragraphOpen = false;
-    bool arToday = true;
     uint64_t filterSeq = 1;
     float paragraphPulseT = 0.f;
     std::string pendingToast;

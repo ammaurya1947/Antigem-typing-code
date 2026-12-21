@@ -13,7 +13,7 @@ on:
         type: choice
         options: ['false', 'true']
       force:
-        description: 'Overwrite existing today passages if already present'
+        description: 'Re-fetch eligible -7d..-10d passages even if already cached'
         required: false
         default: 'false'
         type: choice
@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run AR Typing Daily Importer
+      - name: Run AR Typing Free-Tier Importer (-7d..-10d, max 3/lang)
         env:
           AR_TYPING_EMAIL: ${{ secrets.AR_TYPING_EMAIL }}
           AR_TYPING_PASSWORD: ${{ secrets.AR_TYPING_PASSWORD }}
@@ -42,7 +42,7 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
           AR_ALERT_WEBHOOK_URL: ${{ secrets.AR_ALERT_WEBHOOK_URL }}
         run: |
-          FLAGS="--retries 3"
+          FLAGS="--per-lang-limit 3 --retries 3"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             FLAGS="$FLAGS --dry-run"
           fi

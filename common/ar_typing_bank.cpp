@@ -24,6 +24,23 @@ int daysInMonth(int y, int m) {
     return kDays[std::clamp(m, 1, 12) - 1];
 }
 
+std::string shiftDateDays(int y, int m, int d, int deltaBackDays) {
+    for (int i = 0; i < deltaBackDays; ++i) {
+        --d;
+        if (d < 1) {
+            --m;
+            if (m < 1) {
+                m = 12;
+                --y;
+            }
+            d = daysInMonth(y, m);
+        }
+    }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
+    return std::string(buf);
+}
+
 int countWordsUtf8(const std::string& s) {
     int n = 0;
     bool inWord = false;
@@ -53,14 +70,22 @@ std::string makePreview(const std::string& text) {
     return text.substr(0, cut) + "...";
 }
 
-void parseLangBucket(const std::string& langObjRaw,
-                     const std::string& langCode,
-                     const std::string& dateIso,
-                     std::vector<ArPassage>& out) {
-    out.clear();
+bool isIsoDateKey(const std::string& k) {
+    if (k.size() != 10 || k[4] != '-' || k[7] != '-') return false;
+    for (size_t i = 0; i < k.size(); ++i) {
+        if (i == 4 || i == 7) continue;
+        if (!std::isdigit((unsigned char)k[i])) return false;
+    }
+    return true;
+}
+
+void appendLangBucket(const std::string& langObjRaw,
+                      const std::string& langCode,
+                      const std::string& dateIso,
+                      std::unordered_set<std::string>& seenIds,
+                      std::vector<ArPassage>& out) {
     if (langObjRaw.empty() || langObjRaw == "null" || langObjRaw[0] != '{') return;
 
-    std::unordered_set<std::string> seenIds;
     static const char* kBuckets[3] = {"easy", "medium", "hard"};
     static const char* kCodes[3] = {"E", "M", "H"};
     static const char* kLabels[3] = {"Easy", "Moderate", "Hard"};
@@ -97,17 +122,9 @@ void parseLangBucket(const std::string& langObjRaw,
     }
 }
 
-void parseDayNode(const std::string& dayRaw, const std::string& expectedDate, ArDaySnapshot& dst) {
-    dst = ArDaySnapshot{};
-    dst.date = expectedDate;
-    if (dayRaw.empty() || dayRaw == "null" || dayRaw[0] != '{') return;
-    parseLangBucket(FirebaseClient::jsonGetRaw(dayRaw, "en"), "en", expectedDate, dst.en);
-    parseLangBucket(FirebaseClient::jsonGetRaw(dayRaw, "hi"), "hi", expectedDate, dst.hi);
-}
-
 }  // namespace
 
-std::pair<std::string, std::string> istTodayYesterdayForEpoch(int64_t utcEpochSec) {
+std::vector<std::string> istWindowDatesForEpoch(int64_t utcEpochSec) {
     time_t istSec = (time_t)(utcEpochSec + 19800LL); // UTC + 05:30 fixed offset (IST has no DST)
     std::tm tmIst{};
     gmtime_r(&istSec, &tmIst);
@@ -115,42 +132,45 @@ std::pair<std::string, std::string> istTodayYesterdayForEpoch(int64_t utcEpochSe
     int m = tmIst.tm_mon + 1;
     int d = tmIst.tm_mday;
 
-    char bufT[16], bufY[16];
-    std::snprintf(bufT, sizeof(bufT), "%04d-%02d-%02d", y, m, d);
-
-    int yy = y, ym = m, yd = d - 1;
-    if (yd < 1) {
-        --ym;
-        if (ym < 1) {
-            ym = 12;
-            --yy;
-        }
-        yd = daysInMonth(yy, ym);
+    std::vector<std::string> out;
+    out.reserve(4);
+    for (int lag = 7; lag <= 10; ++lag) {
+        out.push_back(shiftDateDays(y, m, d, lag));
     }
-    std::snprintf(bufY, sizeof(bufY), "%04d-%02d-%02d", yy, ym, yd);
-    return {std::string(bufT), std::string(bufY)};
+    return out;
 }
 
-std::pair<std::string, std::string> currentIstTodayYesterday() {
+std::vector<std::string> currentIstWindowDates() {
     int64_t nowMs = FirebaseClient::serverNowMs();
     int64_t sec = (nowMs > 1000000000000LL) ? (nowMs / 1000LL) : (int64_t)std::time(nullptr);
-    return istTodayYesterdayForEpoch(sec);
+    return istWindowDatesForEpoch(sec);
 }
 
-void parseSnapshotJson(const std::string& arDailyJson,
-                       const std::string& todayIst,
-                       const std::string& yesterdayIst) {
-    g_snap.todayDate = todayIst;
-    g_snap.yesterdayDate = yesterdayIst;
-    g_snap.today = ArDaySnapshot{todayIst, {}, {}};
-    g_snap.yesterday = ArDaySnapshot{yesterdayIst, {}, {}};
+void parseSnapshotJson(const std::string& arDailyJson) {
+    g_snap.en.clear();
+    g_snap.hi.clear();
+    g_snap.activeDates.clear();
 
     if (!arDailyJson.empty() && arDailyJson != "null" && arDailyJson[0] == '{') {
         std::string datesRaw = FirebaseClient::jsonGetRaw(arDailyJson, "dates");
         if (datesRaw.empty() || datesRaw[0] != '{') datesRaw = arDailyJson;
         if (!datesRaw.empty() && datesRaw[0] == '{') {
-            parseDayNode(FirebaseClient::jsonGetRaw(datesRaw, todayIst), todayIst, g_snap.today);
-            parseDayNode(FirebaseClient::jsonGetRaw(datesRaw, yesterdayIst), yesterdayIst, g_snap.yesterday);
+            auto entries = FirebaseClient::parseJsonObjectEntries(datesRaw);
+            // Sort ISO dates descending (newest active dates first) while preserving older fallback data cleanly.
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.key > b.key;
+            });
+
+            std::unordered_set<std::string> seenEn, seenHi;
+            for (const auto& ent : entries) {
+                if (!isIsoDateKey(ent.key) || ent.rawJson.empty() || ent.rawJson[0] != '{') continue;
+                size_t beforeEn = g_snap.en.size(), beforeHi = g_snap.hi.size();
+                appendLangBucket(FirebaseClient::jsonGetRaw(ent.rawJson, "en"), "en", ent.key, seenEn, g_snap.en);
+                appendLangBucket(FirebaseClient::jsonGetRaw(ent.rawJson, "hi"), "hi", ent.key, seenHi, g_snap.hi);
+                if (g_snap.en.size() > beforeEn || g_snap.hi.size() > beforeHi) {
+                    g_snap.activeDates.push_back(ent.key);
+                }
+            }
         }
     }
     g_snap.loadedOnce = true;
@@ -158,20 +178,13 @@ void parseSnapshotJson(const std::string& arDailyJson,
 }
 
 void refreshIfNeeded(bool force) {
-    auto dates = currentIstTodayYesterday();
     int64_t nowMs = FirebaseClient::localEpochMs();
-    bool dateChanged = (g_snap.todayDate != dates.first || g_snap.yesterdayDate != dates.second);
-
     if (g_snap.loading) return;
-    if (!force && !dateChanged && g_lastFetchMs > 0 && (g_snap.loadedOnce || g_snap.hasError) &&
+    if (!force && g_lastFetchMs > 0 && (g_snap.loadedOnce || g_snap.hasError) &&
         (nowMs - g_lastFetchMs) < 60000LL) {
         return;
     }
 
-    g_snap.todayDate = dates.first;
-    g_snap.yesterdayDate = dates.second;
-    g_snap.today.date = dates.first;
-    g_snap.yesterday.date = dates.second;
     g_snap.loading = true;
     g_snap.hasError = false;
     g_snap.isNetworkError = false;
@@ -196,11 +209,10 @@ void refreshIfNeeded(bool force) {
                 g_snap.revision++;
                 return;
             }
-            auto curDates = currentIstTodayYesterday();
             g_snap.hasError = false;
             g_snap.isNetworkError = false;
             g_snap.errorMessage.clear();
-            parseSnapshotJson(r.body, curDates.first, curDates.second);
+            parseSnapshotJson(r.body);
         });
     });
 }
@@ -213,17 +225,12 @@ void resetState() {
 
 const ArSnapshot& state() { return g_snap; }
 
-const std::vector<ArPassage>& listFor(const std::string& language, bool isToday) {
-    const ArDaySnapshot& day = isToday ? g_snap.today : g_snap.yesterday;
-    return (language == "hi") ? day.hi : day.en;
+const std::vector<ArPassage>& listFor(const std::string& language) {
+    return (language == "hi") ? g_snap.hi : g_snap.en;
 }
 
-int countFor(const std::string& language, bool isToday) {
-    return (int)listFor(language, isToday).size();
-}
-
-int totalCount(const std::string& language) {
-    return countFor(language, true) + countFor(language, false);
+int countFor(const std::string& language) {
+    return (int)listFor(language).size();
 }
 
 }  // namespace ArTypingBank

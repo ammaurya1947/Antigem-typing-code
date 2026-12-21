@@ -44,7 +44,6 @@ struct ParaUi {
     CanvasState cs;
     uint64_t cachedSeq = 0;
     uint64_t cachedArRev = 0;
-    bool cachedArToday = true;
     std::string cachedArLang;
     float cachedW = -1.f;
     std::vector<CachedCardLayout> cardCache;
@@ -115,17 +114,16 @@ void rebuildCardLayouts(const std::vector<ParagraphBank::ParagraphItem>& items, 
 }
 
 void rebuildArLayouts(const std::vector<ArTypingBank::ArPassage>& items, float previewW,
-                      uint64_t arRev, bool arToday, const std::string& lang) {
+                      uint64_t arRev, const std::string& lang) {
     ParaUi& u = pui();
-    if (u.cachedArRev == arRev && u.cachedArToday == arToday && u.cachedArLang == lang &&
+    if (u.cachedArRev == arRev && u.cachedArLang == lang &&
         std::fabs(u.cachedW - previewW) < 0.5f && u.cardCache.size() == items.size()) {
         return;
     }
-    if (u.cachedArToday != arToday || u.cachedArLang != lang) {
+    if (u.cachedArLang != lang) {
         u.scroll.y = 0.f;
     }
     u.cachedArRev = arRev;
-    u.cachedArToday = arToday;
     u.cachedArLang = lang;
     u.cachedW = previewW;
     u.cardCache.clear();
@@ -150,9 +148,9 @@ void launchArPassage(const ArTypingBank::ArPassage& p) {
 
 void handleArStartClick() {
     auto& st = shared();
-    const auto& items = ArTypingBank::listFor(st.cfg.language, st.arToday);
+    const auto& items = ArTypingBank::listFor(st.cfg.language);
     if (items.empty()) {
-        pushToast("No AR passages available for this date");
+        pushToast("No AR passages available");
         return;
     }
     const ArTypingBank::ArPassage* chosen = nullptr;
@@ -305,13 +303,11 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         ArTypingBank::refreshIfNeeded(false);
     }
     const auto& arSnap = ArTypingBank::state();
-    const auto& arItems = ArTypingBank::listFor(st.cfg.language, st.arToday);
-    const int arTodayCnt = ArTypingBank::countFor(st.cfg.language, true);
-    const int arYestCnt = ArTypingBank::countFor(st.cfg.language, false);
-    const int arTotCnt = arTodayCnt + arYestCnt;
+    const auto& arItems = ArTypingBank::listFor(st.cfg.language);
+    const int arTotCnt = ArTypingBank::countFor(st.cfg.language);
     const auto& items = ParagraphBank::listFor(st.cfg.language, st.cfg.difficulty);
 
-    // Header (aligned with mid Config header)
+    // Header (aligned with mid Config header; no Today/Yesterday date selector in AR mode)
     const float pillH = 14.f + fontHeight(u.cs, SEMI, 11.5f);
     const float rowH = std::max(32.f, fontHeight(u.cs, BOLD, 15.5f) + 10.f);
     const float headerTop = 10.f;
@@ -332,50 +328,20 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         fillRR(u.cs, fp.x, fp.y, fp.w, fp.h, fp.h * 0.5f, rgb(0xFFFFFF, 48));
         strokeRR(u.cs, fp.x, fp.y, fp.w, fp.h, fp.h * 0.5f, 1.f, rgb(0xFFFFFF, 82));
         drawTextCentered(u.cs, fLbl, fp, SEMI, 11.5f, WHITE);
+
+        if (isArMode) {
+            float syncW = 54.f;
+            SDL_FRect sp{fp.x - 8.f - syncW, fp.y, syncW, pillH};
+            fillRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, rgb(0xFFFFFF, 36));
+            strokeRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, 1.f, rgb(0xFFFFFF, 78));
+            drawTextCentered(u.cs, arSnap.loading ? "..." : "Sync", sp, SEMI, 11.f, WHITE);
+            addHit(sp, [] { ArTypingBank::refreshIfNeeded(true); });
+        }
     }
     float headerH = headerTop + rowH + 6.f;
 
     const float cardW = std::min(W - 32.f, 490.f);
     const float cardX = (W - cardW) * 0.5f;
-
-    if (isArMode) {
-        const float tgY = headerH + 2.f, tgH = 38.f;
-        const float refW = 66.f, tw2 = (cardW - refW - 14.f) * 0.5f;
-
-        auto drawDayTab = [&](float tx, bool active, const std::string& title, const std::string& dtStr, int cnt, bool val) {
-            Color bg = active ? YELLOW : rgb(0xFFFFFF, 34);
-            Color fg = active ? rgb(0x0F172A) : WHITE;
-            Color subFg = active ? rgb(0x1E3A8A) : rgb(0xDCFCE7);
-            fillRR(u.cs, tx, tgY, tw2, tgH, 11.f, bg);
-            strokeRR(u.cs, tx, tgY, tw2, tgH, 11.f, 1.f, active ? YELLOW : rgb(0xFFFFFF, 72));
-            std::string topL = title + " (" + std::to_string(cnt) + ")";
-            drawTextCentered(u.cs, topL, SDL_FRect{tx, tgY + 3.f, tw2, 16.f}, BOLD, 11.f, fg);
-            drawTextCentered(u.cs, dtStr, SDL_FRect{tx, tgY + 19.f, tw2, 14.f}, MED, 9.5f, subFg);
-            addHit(SDL_FRect{tx, tgY, tw2, tgH}, [&st, val] {
-                if (st.arToday != val) {
-                    st.arToday = val;
-                    st.cfg.selectedParagraphId.clear();
-                }
-            });
-        };
-
-        std::string tDate = arSnap.todayDate.empty() ? ArTypingBank::currentIstTodayYesterday().first : arSnap.todayDate;
-        std::string yDate = arSnap.yesterdayDate.empty() ? ArTypingBank::currentIstTodayYesterday().second : arSnap.yesterdayDate;
-        // YESTERDAY on LEFT, TODAY on RIGHT (TODAY selected by default)
-        drawDayTab(cardX, !st.arToday, "YESTERDAY", yDate, arYestCnt, false);
-        drawDayTab(cardX + tw2 + 7.f, st.arToday, "TODAY", tDate, arTodayCnt, true);
-
-        float rx = cardX + 2.f * tw2 + 14.f;
-        fillRR(u.cs, rx, tgY, refW, tgH, 11.f, rgb(0xFFFFFF, 38));
-        strokeRR(u.cs, rx, tgY, refW, tgH, 11.f, 1.f, rgb(0xFFFFFF, 80));
-        drawTextCentered(u.cs, arSnap.loading ? "Sync" : "Sync", SDL_FRect{rx, tgY, refW, tgH}, SEMI, 11.f, WHITE);
-        addHit(SDL_FRect{rx, tgY, refW, tgH}, [] { ArTypingBank::refreshIfNeeded(true); });
-
-        std::string cntLine = "Today: " + std::to_string(arTodayCnt) + "  \xC2\xB7  Yesterday: " +
-                              std::to_string(arYestCnt) + "  \xC2\xB7  Total: " + std::to_string(arTotCnt) + "  (IST)";
-        drawTextCentered(u.cs, cntLine, SDL_FRect{cardX, tgY + tgH + 4.f, cardW, 18.f}, SEMI, 10.5f, rgb(0xE2F7EC));
-        headerH = tgY + tgH + 26.f;
-    }
 
     const float btnH = 26.f + fontHeight(u.cs, BOLD, 14.f);
     const float footH = 10.f + btnH + 12.f;
@@ -388,7 +354,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     const float off = CARD_OFF;
     const float previewW = std::max(80.f, cardW - 2.f * off);
     if (isArMode) {
-        rebuildArLayouts(arItems, previewW, arSnap.revision, st.arToday, st.cfg.language);
+        rebuildArLayouts(arItems, previewW, arSnap.revision, st.cfg.language);
         drawCard(u.cs, arBox.x, arBox.y, arBox.w, arBox.h, 10.f, WHITE, rgb(0xD8E0E8), 1.1f, BLACK, 0.12f, 8.f);
     } else {
         rebuildCardLayouts(items, previewW);
@@ -417,7 +383,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             drawTextCentered(u.cs, arSnap.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
                              SDL_FRect{arBox.x + 14.f, cyErr, arBox.w - 28.f, 24.f}, BOLD, 14.f, rgb(0xB91C1C));
             std::string subMsg = arSnap.isNetworkError
-                ? "Connect to the internet to fetch Today & Yesterday AR Typing passages."
+                ? "Connect to the internet to load AR Typing passages."
                 : arSnap.errorMessage;
             drawTextCentered(u.cs, ellipsize(u.cs, subMsg, REG, 11.f, arBox.w - 30.f),
                              SDL_FRect{arBox.x + 15.f, cyErr + 28.f, arBox.w - 30.f, 22.f}, REG, 11.f, META_COL);
@@ -429,7 +395,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             drawTextCentered(u.cs, "Loading AR Typing passages...", arBox, SEMI, 13.f, NAVY);
         } else if (arItems.empty()) {
             float cyEmp = arBox.y + std::max(16.f, (arBox.h - 86.f) * 0.42f);
-            drawTextCentered(u.cs, "No AR passages available for this date",
+            drawTextCentered(u.cs, "No AR passages available right now",
                              SDL_FRect{arBox.x + 12.f, cyEmp, arBox.w - 24.f, 24.f}, SEMI, 12.5f, META_COL);
             SDL_FRect rbtn{arBox.x + (arBox.w - 114.f) * 0.5f, cyEmp + 36.f, 114.f, 34.f};
             fillRR(u.cs, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 8.f, NAVY);

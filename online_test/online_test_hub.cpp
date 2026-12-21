@@ -98,7 +98,6 @@ struct HubState {
 
     // Right panel paragraph selector when Create Room + Existing Passage active
     std::string rightDiff = "standard";
-    bool rightArToday = true;
     std::string selectedParagraphId;
 
     SDL_Texture* logoTex = nullptr;
@@ -1092,10 +1091,8 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
 
     const auto& list = ParagraphBank::listFor(lang, isAr ? std::string("standard") : st.rightDiff);
     const auto& arSt = ArTypingBank::state();
-    const auto& arList = ArTypingBank::listFor(lang, st.rightArToday);
-    const int arTodayCnt = ArTypingBank::countFor(lang, true);
-    const int arYestCnt = ArTypingBank::countFor(lang, false);
-    const int arTotCnt = ArTypingBank::totalCount(lang);
+    const auto& arList = ArTypingBank::listFor(lang);
+    const int arTotCnt = ArTypingBank::countFor(lang);
 
     const float pad = 16.f, cw = W - 2 * pad;
     drawT(g, "SELECT PASSAGE", pad, 12.f, BOLD, 13.5f, GOLD);
@@ -1109,6 +1106,12 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
     float chipW = tw(g, chip, SEMI, 10.5f) + 18.f;
     boxRR(g, W - pad - chipW, 10.f, chipW, 22.f, 11.f, 1.f, CYAN, rgb(0x131B2E));
     drawC(g, chip, SDL_FRect{W - pad - chipW, 10.f, chipW, 22.f}, SEMI, 10.5f, CYAN);
+    if (isAr) {
+        SDL_FRect bSync{W - pad - chipW - 54.f, 10.f, 48.f, 22.f};
+        boxRR(g, bSync.x, bSync.y, bSync.w, bSync.h, 11.f, 1.f, withA(CYAN, 175), rgb(0x13223D));
+        drawC(g, arSt.loading ? "..." : "Sync", bSync, BOLD, 9.8f, CYAN);
+        addHit(g, bSync, [] { ArTypingBank::refreshIfNeeded(true); });
+    }
 
     // Vector AR emblem (geometric capsule + 'AR' monogram; no square backdrop)
     auto drawArEmblem = [&](float cx, float cy, float h, Color accent, bool active) {
@@ -1149,38 +1152,7 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
         ArTypingBank::refreshIfNeeded(false);
     });
 
-    if (isAr) {
-        float tdy = dy + 35.f, dw2 = (cw - 8.f) * 0.5f;
-        const std::string tLabel = "TODAY  " + arSt.todayDate + " (" + std::to_string(arTodayCnt) + ")";
-        const std::string yLabel = "YESTERDAY  " + arSt.yesterdayDate + " (" + std::to_string(arYestCnt) + ")";
-
-        // YESTERDAY on LEFT, TODAY on RIGHT (TODAY active by default)
-        SDL_FRect bYes{pad, tdy, dw2, 26.f};
-        boxRR(g, bYes.x, bYes.y, bYes.w, bYes.h, 8.f, 1.1f,
-              !st.rightArToday ? CYAN : rgb(0x374B73), !st.rightArToday ? rgb(0x173A63) : rgb(0x111829));
-        drawC(g, clipT(g, yLabel, !st.rightArToday ? BOLD : SEMI, 10.f, dw2 - 10.f), bYes,
-              !st.rightArToday ? BOLD : SEMI, 10.f, !st.rightArToday ? PUREW : GREY);
-        addHit(g, bYes, [] { S().rightArToday = false; S().rightGfx.scrollY = 0.f; });
-
-        SDL_FRect bTod{pad + dw2 + 8.f, tdy, dw2, 26.f};
-        boxRR(g, bTod.x, bTod.y, bTod.w, bTod.h, 8.f, 1.1f,
-              st.rightArToday ? CYAN : rgb(0x374B73), st.rightArToday ? rgb(0x173A63) : rgb(0x111829));
-        drawC(g, clipT(g, tLabel, st.rightArToday ? BOLD : SEMI, 10.f, dw2 - 10.f), bTod,
-              st.rightArToday ? BOLD : SEMI, 10.f, st.rightArToday ? PUREW : GREY);
-        addHit(g, bTod, [] { S().rightArToday = true; S().rightGfx.scrollY = 0.f; });
-
-        float sy = tdy + 31.f;
-        std::string sum = "Today: " + std::to_string(arTodayCnt) +
-                          "  \xE2\x80\xA2  Yesterday: " + std::to_string(arYestCnt) +
-                          "  \xE2\x80\xA2  Total: " + std::to_string(arTotCnt) + " (IST)";
-        drawT(g, clipT(g, sum, SEMI, 9.8f, cw - 58.f), pad, sy + 2.f, SEMI, 9.8f, GREY);
-        SDL_FRect bSync{W - pad - 50.f, sy - 1.f, 50.f, 19.f};
-        boxRR(g, bSync.x, bSync.y, bSync.w, bSync.h, 9.5f, 1.f, withA(CYAN, 175), rgb(0x13223D));
-        drawC(g, arSt.loading ? "..." : "Sync", bSync, BOLD, 9.5f, CYAN);
-        addHit(g, bSync, [] { ArTypingBank::refreshIfNeeded(true); });
-    }
-
-    float topY = isAr ? (dy + 90.f) : (dy + 36.f);
+    float topY = dy + 36.f;
     SDL_FRect arBox{pad, topY, cw, std::max(80.f, H - topY - 14.f)};
     SDL_FRect vp = isAr
         ? SDL_FRect{arBox.x + 4.f, arBox.y + 5.f, arBox.w - 8.f, std::max(50.f, arBox.h - 10.f)}
@@ -1198,8 +1170,8 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
         const float rowX = arBox.x + 5.f;
         const float rowW = arBox.w - 18.f;
         if (arSt.loading && arList.empty()) {
-            drawC(g, "Syncing AR Daily Passages (IST)...", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f, arBox.w, 22.f}, BOLD, 12.f, rgb(0x1E3A8A));
-            drawC(g, "Fetching Today & Yesterday from Firebase", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f + 24.f, arBox.w, 18.f}, REG, 10.5f, rgb(0x64748B));
+            drawC(g, "Syncing AR Passages...", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f, arBox.w, 22.f}, BOLD, 12.f, rgb(0x1E3A8A));
+            drawC(g, "Loading from Firebase", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f + 24.f, arBox.w, 18.f}, REG, 10.5f, rgb(0x64748B));
             y += vp.h - 8.f;
         } else if (arSt.hasError && arList.empty()) {
             float cyErr = arBox.y + std::max(14.f, (arBox.h - 106.f) * 0.42f);
@@ -1216,10 +1188,9 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
             addHit(g, rty, [] { ArTypingBank::refreshIfNeeded(true); });
             y += vp.h - 8.f;
         } else if (arList.empty()) {
-            const std::string activeDate = st.rightArToday ? arSt.todayDate : arSt.yesterdayDate;
-            drawC(g, "No passages available for " + activeDate,
+            drawC(g, "No AR passages available",
                   SDL_FRect{arBox.x + 10.f, arBox.y + arBox.h * 0.36f, arBox.w - 20.f, 22.f}, BOLD, 11.5f, rgb(0x475569));
-            drawC(g, "Switch day above or tap Sync to refresh.",
+            drawC(g, "Tap Sync above to refresh.",
                   SDL_FRect{arBox.x + 10.f, arBox.y + arBox.h * 0.36f + 24.f, arBox.w - 20.f, 18.f}, REG, 10.2f, rgb(0x64748B));
             y += vp.h - 8.f;
         } else {
@@ -1485,7 +1456,6 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
     st.rightGfx.scrollY = 0.f;
     st.mainGfx.tAnim = 0.f;
     st.rightDiff = startWithArTab ? "ar" : "standard";
-    st.rightArToday = true;
     OnlineTest::HostConfigUI::setCreateMode("room");
     st.activeTab = startOnCreateTab ? HubTab::CreateRoom : HubTab::LiveTest;
 
@@ -1503,7 +1473,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
         if (startWithExistingPassage) {
             if (startWithArTab) {
                 ArTypingBank::refreshIfNeeded(false);
-                const auto& firstAr = ArTypingBank::listFor("en", true);
+                const auto& firstAr = ArTypingBank::listFor("en");
                 if (!firstAr.empty()) {
                     st.selectedParagraphId = firstAr.front().id;
                     OnlineTest::HostConfigUI::setSelectedLibraryPassage("en", "ar", firstAr.front().title, firstAr.front().text);
