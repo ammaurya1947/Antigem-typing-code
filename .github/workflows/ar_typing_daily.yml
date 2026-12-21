@@ -1,0 +1,52 @@
+name: AR Typing Daily Passage Sync (05:00 AM IST)
+
+on:
+  schedule:
+    # 23:30 UTC daily == 05:00 AM Asia/Kolkata (IST, UTC+05:30)
+    - cron: '30 23 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run fetch & validation without writing Firebase'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      force:
+        description: 'Overwrite existing today passages if already present'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+permissions:
+  contents: read
+
+jobs:
+  sync-ar-passages:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run AR Typing Daily Importer
+        env:
+          AR_TYPING_EMAIL: ${{ secrets.AR_TYPING_EMAIL }}
+          AR_TYPING_PASSWORD: ${{ secrets.AR_TYPING_PASSWORD }}
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          AR_ALERT_WEBHOOK_URL: ${{ secrets.AR_ALERT_WEBHOOK_URL }}
+        run: |
+          FLAGS="--retries 3"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            FLAGS="$FLAGS --dry-run"
+          fi
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            FLAGS="$FLAGS --force"
+          fi
+          python3 scripts/ar_typing_sync.py $FLAGS

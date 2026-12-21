@@ -1,0 +1,26 @@
+{
+    "version": "1.0",
+    "configurations": [
+        {
+            "name": "Compile & Run C++ (typing_maestro_hud.cpp)",
+            "type": "terminal",
+            "command": "cd /data/user/0/ai.antigem/files/home/projects && ./run.sh",
+            "cwd": "${fileDirname}",
+            "isDefault": false
+        },
+        {
+            "name": "Execute Shell Script (vnc.sh)",
+            "type": "terminal",
+            "command": "cd /data/user/0/ai.antigem/files/home/projects && ./vnc.sh",
+            "cwd": "${fileDirname}",
+            "isDefault": false
+        },
+        {
+            "name": "Push to GitHub (main)",
+            "type": "terminal",
+            "command": "cd /data/user/0/ai.antigem/files/home/projects && ./push.sh",
+            "cwd": "${fileDirname}",
+            "isDefault": false
+        }
+    ]
+}

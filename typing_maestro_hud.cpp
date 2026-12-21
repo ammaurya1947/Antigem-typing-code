@@ -1,0 +1,2924 @@
+/*
+ ============================================================================
+  Typing Maestro - Unified Desktop HUD   (SDL3 + SDL3_ttf, single file)  v5
+ ============================================================================
+  C++ / SDL3 port of the HTML HUD prototype, then redesigned. All data is
+  hard-coded sample data so you can review the look before integrating.
+
+  BUILD
+  -----
+  Linux / macOS (SDL3 + SDL3_ttf installed, pkg-config available):
+      g++ -std=c++17 -O2 typing_maestro_hud.cpp -o typing_maestro_hud \
+          $(pkg-config --cflags --libs sdl3 sdl3-ttf)
+  Windows (MSYS2 / MinGW-w64): same command, output typing_maestro_hud.exe
+  Windows (MSVC, vcpkg):  vcpkg install sdl3 sdl3-ttf ; then
+      cl /std:c++17 /O2 /EHsc typing_maestro_hud.cpp /link SDL3.lib SDL3_ttf.lib
+  CMake:
+      cmake_minimum_required(VERSION 3.16)
+      project(typing_maestro_hud CXX)
+      set(CMAKE_CXX_STANDARD 17)
+      find_package(SDL3 REQUIRED)
+      find_package(SDL3_ttf REQUIRED)
+      add_executable(typing_maestro_hud typing_maestro_hud.cpp)
+      target_link_libraries(typing_maestro_hud PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
+  Android: build as the SDL3 app's main source; put optional fonts in assets/fonts/.
+
+  CARD SYSTEM (v4)
+  ----------------
+  Every card defines its silhouette once as a Shape (shapeRR / shapeRRc per-corner radii / shapeCut / rrRot ...).
+  drawCard() then draws shadow, ambient glow, tinted glass base, gloss, hairline, gradient border and the bottom
+  colour strip THROUGH that same Shape, and geom() clips every triangle to it (gClip) - so there are no
+  rectangular artifacts at any corner, whatever the shape. Training-mode tiles use the same clipping.
+  Training-mode / Create / Race icons only animate while hovered or clicked (each has its own clock).
+
+  PERFORMANCE (v5)
+  ----------------
+  * All geometry of a frame is batched (flushed only before text draws) -> ~10x fewer SDL_RenderGeometry calls.
+  * Shapes use fixed storage, scratch buffers are static, colour functions are templates: no heap allocation per draw.
+  * Silhouette clipping runs on the CPU only for triangles touching rounded corners (safe bands/inner rect pass through).
+  * Background grid is built once per window size; aurora orbs are a pre-baked gaussian mesh (set kCyberGrid=false
+    for the pure-orb look of e.html).
+
+  RENDERING NOTES
+  ---------------
+  * Every shape (rounded rects, circles, lines, arcs, polygons) is drawn with
+    SDL_RenderGeometry plus a 1px alpha "feather" fringe -> smooth anti-aliased
+    edges, and NO per-frame texture generation, so animation stays smooth.
+  * Text uses SDL3_ttf with light hinting (even glyph spacing, no ragged text).
+    Fonts are auto-found in ./fonts, Android /system/fonts (Devanagari is scanned
+    by name), Windows, Linux and macOS font folders. Override on the command line:
+        ./typing_maestro_hud --font ui.ttf --mono mono.ttf --deva devanagari.ttf
+    Hindi needs a Devanagari font; best results with SDL3_ttf built with HarfBuzz.
+
+  CONTROLS
+  --------
+    Mouse   hover / click everything     Shift (hold) or SHIFT button: shifted keys
+    Esc     close the 50-day calendar popup
+ ============================================================================
+*/
+
+#include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include "typing_backend.hpp"
+#include "keymap_heatmap.hpp"
+#include "review_page.hpp"
+#include "typing_arcade.hpp"
+#include "hindi_keymap.hpp"
+#include "learn_typing.hpp"
+#include "typing_race.hpp"
+#include "instant_sprint.hpp"
+#include "profile_page.hpp"
+#include "typing_test_setup.hpp"
+#include "typing_test_session.hpp"
+#include "custom_typing_config.hpp"
+#include "notebook_session.hpp"
+#include "online_test_hub.hpp"
+#include "exam_config.hpp"
+#include "exam_typing.hpp"
+#include "test_history_page.hpp"
+#include "paragraph_bank.hpp"
+#include "firebase_client.hpp"
+#include "english_words.hpp"
+#include "hindi_words.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// ============================================================================
+//  Math helpers
+// ============================================================================
+static constexpr float PI = 3.14159265358979f;
+static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
+static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+static float easeOut(float t) { t = clampf(t, 0, 1); return 1 - std::pow(1 - t, 3.f); }
+static float easeExpo(float t) { t = clampf(t, 0, 1); return t >= 1 ? 1.f : 1 - std::pow(2.f, -10 * t); }
+static float smoothTo(float cur, float tgt, float k, float dt) { return cur + (tgt - cur) * (1.f - std::exp(-k * dt)); }
+static std::string fmt(const char* f, ...) {
+    char buf[256]; va_list ap; va_start(ap, f); vsnprintf(buf, sizeof buf, f, ap); va_end(ap); return buf;
+}
+
+// ============================================================================
+//  Colors
+// ============================================================================
+struct Col { uint8_t r, g, b; float a; };
+static Col hx(uint32_t rgb, float a = 1.f) { return Col{(uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, a}; }
+static Col mixc(Col a, Col b, float t) {
+    return Col{(uint8_t)lerpf(a.r, b.r, t), (uint8_t)lerpf(a.g, b.g, t), (uint8_t)lerpf(a.b, b.b, t), lerpf(a.a, b.a, t)};
+}
+static Col A(Col c, float a) { c.a *= a; return c; }
+static const Col BG = hx(0x060510), CYAN = hx(0x00F2FE), MAGENTA = hx(0xFF2A85), VIOLET = hx(0x9D4EDD),
+                 NEON = hx(0x00F5A0), TXT = hx(0xF8FAFC), TXT2 = hx(0xB4C0D6), WHITE = hx(0xFFFFFF);
+
+static void flushGeom();
+static SDL_Window*   WIN = nullptr;
+static SDL_Renderer* REN = nullptr;
+static float W = 1280, H = 720, SC = 1.f;   // output pixel size, UI scale
+static float gA = 1.f;                      // global alpha (panel fade-ins)
+static float gT = 0.f;                      // global animation clock (seconds)
+static float FS(float px) { return px * SC * 1.28f; }   // font size scale
+
+// Keep the window covering the whole X11 screen/display. Xvnc's framebuffer can
+// be resized dynamically by a VNC client (RandR) after connecting; re-fit the
+// window whenever the display bounds change so the HUD never stays at the old
+// size in a corner of the new framebuffer.
+static int gFitW = -1, gFitH = -1, gFitX = -999999, gFitY = -999999;
+static void fitWindowToDisplay() {
+    if (!WIN) return;
+    SDL_DisplayID did = SDL_GetDisplayForWindow(WIN);
+    if (!did) did = SDL_GetPrimaryDisplay();
+    SDL_Rect db{};
+    if (!SDL_GetDisplayBounds(did, &db) || db.w <= 0 || db.h <= 0) return;
+    if (db.w == gFitW && db.h == gFitH && db.x == gFitX && db.y == gFitY) return;
+    bool sizeChanged = (db.w != gFitW || db.h != gFitH);
+    bool posChanged = (db.x != gFitX || db.y != gFitY);
+    gFitW = db.w; gFitH = db.h; gFitX = db.x; gFitY = db.y;
+    if (posChanged) SDL_SetWindowPosition(WIN, db.x, db.y);
+    if (sizeChanged) SDL_SetWindowSize(WIN, db.w, db.h);
+    if (sizeChanged || posChanged) SDL_SyncWindow(WIN);
+}
+
+// ============================================================================
+//  Fonts + text cache
+// ============================================================================
+struct FontFam {
+    std::string mainPath, devaPath; bool bold = false;
+    std::map<int, TTF_Font*> sizes;
+    TTF_Font* get(int px) {
+        auto it = sizes.find(px);
+        if (it != sizes.end()) return it->second;
+        TTF_Font* f = mainPath.empty() ? nullptr : TTF_OpenFont(mainPath.c_str(), (float)px);
+        if (!f && !mainPath.empty()) SDL_Log("TTF_OpenFont('%s') failed: %s", mainPath.c_str(), SDL_GetError());
+        if (f) {
+            TTF_SetFontHinting(f, TTF_HINTING_LIGHT);   // even glyph advances, crisp but not ragged
+            if (bold) { TTF_SetFontStyle(f, TTF_STYLE_BOLD); }   // regular-weight system fonts look thin on dark UI
+            if (!devaPath.empty()) {
+                if (TTF_Font* fb = TTF_OpenFont(devaPath.c_str(), (float)px)) {
+                    TTF_SetFontHinting(fb, TTF_HINTING_LIGHT); if (bold) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
+                    if (!TTF_AddFallbackFont(f, fb)) SDL_Log("AddFallbackFont failed: %s", SDL_GetError());
+                } else SDL_Log("Devanagari font '%s' failed: %s", devaPath.c_str(), SDL_GetError());
+            }
+        }
+        sizes[px] = f;
+        return f;
+    }
+};
+static FontFam FF[2];  // 0 = UI, 1 = mono
+
+static std::string firstExisting(const std::vector<const char*>& l) {
+    for (auto p : l) { if (SDL_IOStream* io = SDL_IOFromFile(p, "rb")) { SDL_CloseIO(io); return p; } }
+    return "";
+}
+struct ScanCtx { std::string want; std::vector<std::string> avoid; std::string found; };
+static SDL_EnumerationResult SDLCALL scanCb(void* ud, const char* dir, const char* fn) {
+    ScanCtx* c = (ScanCtx*)ud; std::string f = fn;
+    bool ext = f.size() > 4 && (f.compare(f.size() - 4, 4, ".ttf") == 0 || f.compare(f.size() - 4, 4, ".otf") == 0 || f.compare(f.size() - 4, 4, ".ttc") == 0);
+    if (ext && f.find(c->want) != std::string::npos) {
+        for (auto& a : c->avoid) if (f.find(a) != std::string::npos) return SDL_ENUM_CONTINUE;
+        if (c->found.empty()) { std::string d = dir; if (!d.empty() && d.back() != '/' && d.back() != '\\') d += '/'; c->found = d + f; }
+    }
+    return SDL_ENUM_CONTINUE;
+}
+static std::string scanFonts(const char* want, const std::vector<std::string>& avoid) {   // Android system font folders
+    for (const char* d : {"/system/fonts/", "/product/fonts/", "/system_ext/fonts/", "/data/fonts/"}) {
+        ScanCtx c{want, avoid, ""}; SDL_EnumerateDirectory(d, scanCb, &c);
+        if (!c.found.empty()) return c.found;
+    }
+    return "";
+}
+
+static void setupFonts(int argc, char** argv) {
+    std::string ui, mono, deva;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!std::strcmp(argv[i], "--font")) ui = argv[i + 1];
+        if (!std::strcmp(argv[i], "--mono")) mono = argv[i + 1];
+        if (!std::strcmp(argv[i], "--deva")) deva = argv[i + 1];
+    }
+    if (ui.empty()) ui = firstExisting({
+        "fonts/Inter-Bold.ttf", "fonts/Inter-SemiBold.ttf", "fonts/Inter.ttf",
+        "/system/fonts/Roboto-Bold.ttf", "/system/fonts/Roboto-Medium.ttf", "/system/fonts/Roboto-Regular.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/Library/Fonts/Arial Bold.ttf"});
+    if (ui.empty()) ui = scanFonts("Roboto", {"Mono", "Condensed", "Slab", "Serif"});
+    if (ui.empty()) ui = scanFonts("NotoSans-", {"Serif", "Mono"});
+    if (ui.empty()) ui = scanFonts("DroidSans", {"Mono", "Fallback"});
+    if (mono.empty()) mono = firstExisting({
+        "fonts/JetBrainsMono-Bold.ttf", "/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf", "C:/Windows/Fonts/consolab.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf", "/System/Library/Fonts/Menlo.ttc"});
+    if (mono.empty()) mono = ui;
+    if (deva.empty()) deva = firstExisting({
+        "fonts/NotoSansDevanagari-Bold.ttf", "fonts/NotoSansDevanagari-Regular.ttf",
+        "C:/Windows/Fonts/Nirmalab.ttf", "C:/Windows/Fonts/Nirmala.ttf", "C:/Windows/Fonts/mangalb.ttf", "C:/Windows/Fonts/mangal.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf", "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        "/System/Library/Fonts/Kohinoor.ttc", "/System/Library/Fonts/Supplemental/DevanagariMT.ttc"});
+    if (deva.empty()) deva = scanFonts("Devanagari", {"Serif", "Mono"});      // Android: NotoSansDevanagari*.ttf/.otf/-VF
+    if (deva.empty()) deva = scanFonts("Hindi", {});
+    if (deva.empty()) deva = scanFonts("Mukta", {});
+    auto heavy = [](std::string p) { for (auto& c : p) if (c >= 'A' && c <= 'Z') c += 32; return p.find("bold") != std::string::npos || p.find("medium") != std::string::npos || p.find("black") != std::string::npos; };
+    FF[0].bold = !heavy(ui); FF[1].bold = !heavy(mono);
+    FF[0].mainPath = ui;   FF[0].devaPath = deva;
+    FF[1].mainPath = mono; FF[1].devaPath = deva;
+    SDL_Log("Fonts -> ui:'%s' mono:'%s' deva:'%s'", ui.c_str(), mono.c_str(), deva.c_str());
+    if (ui.empty()) SDL_Log("WARNING: no UI font found - using built-in debug font. Use --font or ./fonts (assets/fonts on Android)");
+    if (deva.empty()) SDL_Log("WARNING: no Devanagari font found - Hindi keys will show boxes. Use --deva or put NotoSansDevanagari-*.ttf in ./fonts");
+}
+
+struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; bool dbg = false; };
+static std::unordered_map<std::string, TextTex> tcache;
+static TextTex& tex(int fam, int px, const std::string& s) {
+    static std::string key; key.clear(); key += (char)('0' + fam); key += '|'; key += std::to_string(px); key += '|'; key += s;   // reused buffer: no allocation per lookup
+    auto it = tcache.find(key);
+    if (it != tcache.end()) return it->second;
+    TextTex tt;
+    TTF_Font* f = FF[fam].get(px);
+    if (f && !s.empty()) {
+        SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, SDL_Color{255, 255, 255, 255});
+        if (sf) { tt.t = SDL_CreateTextureFromSurface(REN, sf); tt.w = sf->w; tt.h = sf->h; SDL_DestroySurface(sf); }
+    }
+    if (!f && !s.empty()) { tt.dbg = true; tt.w = (int)s.size() * px; tt.h = px; }
+    return tcache.emplace(key, tt).first->second;
+}
+static int ipx(float px) { return std::max(8, (int)std::lround(px)); }
+static float textW(const std::string& s, float px, int fam = 0) { return (float)tex(fam, ipx(px), s).w; }
+
+// (x, yc): yc is the vertical centre. align 0 left / 1 centre / 2 right. Returns drawn width.
+static float text(const std::string& s, float x, float yc, float px, Col c, int fam = 0, int align = 0, float maxW = 0) {
+    int p = ipx(px);
+    std::string tmp; const std::string* ts = &s;
+    TextTex* tt = &tex(fam, p, *ts);
+    if (maxW > 0 && tt->w > maxW) {   // shrink the font first so the value stays fully visible; "..." only as a last resort
+        int minp = std::max(8, (int)(p * .62f));
+        while (tt->w > maxW && p > minp) { p--; tt = &tex(fam, p, *ts); }
+        if (tt->w > maxW) {
+            tmp = s;
+            while (!tmp.empty() && tt->w > maxW) {
+                while (!tmp.empty() && (tmp.back() & 0xC0) == 0x80) tmp.pop_back();
+                if (!tmp.empty()) tmp.pop_back();
+                tt = &tex(fam, p, tmp + "...");
+            }
+            ts = &tmp;
+        }
+    }
+    float dx = align == 1 ? x - tt->w / 2.f : (align == 2 ? x - tt->w : x);
+    if (tt->dbg) {
+        flushGeom();
+        float k = p / 8.f;
+        SDL_SetRenderDrawColor(REN, c.r, c.g, c.b, (Uint8)(clampf(c.a * gA, 0, 1) * 255.f + 0.5f));
+        SDL_SetRenderScale(REN, k, k);
+        SDL_RenderDebugText(REN, std::roundf(dx) / k, std::roundf(yc - tt->h / 2.f) / k, ts->c_str());
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        return (float)tt->w;
+    }
+    if (!tt->t) return 0;
+    flushGeom();   // keep z-order: geometry queued so far is drawn before this text
+    SDL_FRect d{std::roundf(dx), std::roundf(yc - tt->h / 2.f), (float)tt->w, (float)tt->h};
+    SDL_SetTextureColorMod(tt->t, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(tt->t, (Uint8)(clampf(c.a * gA, 0, 1) * 255.f + 0.5f));
+    SDL_RenderTexture(REN, tt->t, nullptr, &d);
+    return (float)tt->w;
+}
+
+// ============================================================================
+//  Anti-aliased geometry primitives (triangles + 1px alpha feather)
+// ============================================================================
+struct P2 { float x, y; };
+static SDL_Vertex vtx(float x, float y, Col c) {
+    SDL_Vertex v; v.position = {x, y};
+    v.color = {c.r / 255.f, c.g / 255.f, c.b / 255.f, clampf(c.a * gA, 0, 1)};
+    v.tex_coord = {0, 0}; return v;
+}
+struct Shape {
+    P2 p[64], n[64]; int cnt = 0;                                  // fixed storage: shapes never touch the heap
+    float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;                      // bounds
+    float ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0; bool hasInner = false;   // conservative inner rectangle (no clipping needed inside)
+    float hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0, vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0; bool hasBands = false;   // "cross" safe bands: only corners need polygon clipping
+    void add(P2 q) { if (cnt < 64) p[cnt++] = q; }
+};
+// When set, every triangle drawn through geom() is clipped to this convex silhouette. Only triangles that touch the
+// rounded corners are clipped on the CPU; everything inside the safe bands passes straight through.
+static const Shape* gClip = nullptr;
+static void tri(std::vector<int>& id, int a, int b, int c) { id.push_back(a); id.push_back(b); id.push_back(c); }
+
+// ---- draw-call batching: all geometry of a frame is accumulated and submitted in as few SDL_RenderGeometry calls as
+//      possible; the batch is flushed only before text/texture draws, so z-order is preserved. ----
+struct Batch { std::vector<SDL_Vertex> v; std::vector<int> id; };
+static Batch gBatch;
+static int gGeomCalls = 0;   // perf counter (--perf)
+static void flushGeom() {
+    if (gBatch.id.empty()) return;
+    gGeomCalls++;
+    SDL_RenderGeometry(REN, nullptr, gBatch.v.data(), (int)gBatch.v.size(), gBatch.id.data(), (int)gBatch.id.size());
+    gBatch.v.clear(); gBatch.id.clear();
+}
+static void batchAdd(const SDL_Vertex* v, int nv, const int* idx, int ni) {
+    if (gBatch.v.size() + (size_t)nv > 60000) flushGeom();
+    int base = (int)gBatch.v.size();
+    gBatch.v.insert(gBatch.v.end(), v, v + nv);
+    size_t s0 = gBatch.id.size(); gBatch.id.resize(s0 + (size_t)ni);
+    for (int i = 0; i < ni; i++) gBatch.id[s0 + i] = idx[i] + base;
+}
+struct CV { float x, y, r, g, b, a; };
+static int clipEdge(const CV* in, int n, CV* out, float ax, float ay, float bx, float by) {
+    int m = 0; float dx = bx - ax, dy = by - ay;
+    for (int i = 0; i < n; i++) {
+        const CV& P = in[i]; const CV& Q = in[(i + 1) % n];
+        float dp = dx * (P.y - ay) - dy * (P.x - ax), dq = dx * (Q.y - ay) - dy * (Q.x - ax);
+        bool pin = dp >= 0, qin = dq >= 0;
+        if (pin) out[m++] = P;
+        if (pin != qin) {
+            float t = dp / (dp - dq); CV R;
+            R.x = P.x + (Q.x - P.x) * t; R.y = P.y + (Q.y - P.y) * t; R.r = P.r + (Q.r - P.r) * t;
+            R.g = P.g + (Q.g - P.g) * t; R.b = P.b + (Q.b - P.b) * t; R.a = P.a + (Q.a - P.a) * t; out[m++] = R;
+        }
+    }
+    return m;
+}
+static void geomRaw(const SDL_Vertex* v, int nv, const int* idx, int ni) {
+    if (nv <= 0 || ni <= 0) return;
+    if (!gClip) { batchAdd(v, nv, idx, ni); return; }
+    const Shape& S = *gClip; int ne = S.cnt;
+    static std::vector<SDL_Vertex> ov; static std::vector<int> oi; ov.clear(); oi.clear();
+    for (int i = 0; i + 2 < ni; i += 3) {
+        const SDL_Vertex& a = v[idx[i]]; const SDL_Vertex& b = v[idx[i + 1]]; const SDL_Vertex& c = v[idx[i + 2]];
+        float mnx = std::min(a.position.x, std::min(b.position.x, c.position.x)), mxx = std::max(a.position.x, std::max(b.position.x, c.position.x));
+        float mny = std::min(a.position.y, std::min(b.position.y, c.position.y)), mxy = std::max(a.position.y, std::max(b.position.y, c.position.y));
+        if (mxx < S.bx0 || mnx > S.bx1 || mxy < S.by0 || mny > S.by1) continue;
+        bool pass = (S.hasInner && mnx >= S.ix0 && mxx <= S.ix1 && mny >= S.iy0 && mxy <= S.iy1) ||
+                    (S.hasBands && ((mnx >= S.hx0 && mxx <= S.hx1 && mny >= S.hy0 && mxy <= S.hy1) || (mnx >= S.vx0 && mxx <= S.vx1 && mny >= S.vy0 && mxy <= S.vy1)));
+        if (pass) { int b0 = (int)ov.size(); ov.push_back(a); ov.push_back(b); ov.push_back(c); tri(oi, b0, b0 + 1, b0 + 2); continue; }
+        CV bufA[160], bufB[160]; CV* cur = bufA; CV* nxt = bufB; int n = 3; const SDL_Vertex* tv[3] = {&a, &b, &c};
+        for (int k = 0; k < 3; k++) cur[k] = {tv[k]->position.x, tv[k]->position.y, tv[k]->color.r, tv[k]->color.g, tv[k]->color.b, tv[k]->color.a};
+        for (int e = 0; e < ne && n >= 3 && n < 120; e++) {
+            const P2& ea = S.p[e]; const P2& eb = S.p[(e + 1) % ne];
+            if (ea.x == eb.x && ea.y == eb.y) continue;
+            n = clipEdge(cur, n, nxt, ea.x, ea.y, eb.x, eb.y); std::swap(cur, nxt);
+        }
+        if (n >= 3) {
+            int base = (int)ov.size();
+            for (int k = 0; k < n; k++) { SDL_Vertex o; o.position = {cur[k].x, cur[k].y}; o.color = {cur[k].r, cur[k].g, cur[k].b, cur[k].a}; o.tex_coord = {0, 0}; ov.push_back(o); }
+            for (int k = 1; k + 1 < n; k++) tri(oi, base, base + k, base + k + 1);
+        }
+    }
+#ifdef TM_CLIPCHECK
+    TM_CLIPCHECK(ov.data(), (int)ov.size());   // test hook: compiled out in normal builds
+#endif
+    if (!ov.empty()) batchAdd(ov.data(), (int)ov.size(), oi.data(), (int)oi.size());
+}
+static void geom(const std::vector<SDL_Vertex>& v, const std::vector<int>& idx) { geomRaw(v.data(), (int)v.size(), idx.data(), (int)idx.size()); }
+static void stripIdx(std::vector<int>& id, int a0, int b0, int M) {   // closed strip between two rings of M verts
+    for (int i = 0; i < M; i++) { int j = (i + 1) % M; tri(id, a0 + i, b0 + i, a0 + j); tri(id, b0 + i, b0 + j, a0 + j); }
+}
+
+static void rrPath(std::vector<P2>& out, float x, float y, float w, float h, float r, float d, int N) {
+    x += d; y += d; w -= 2 * d; h -= 2 * d;
+    if (w < .01f) w = .01f;
+    if (h < .01f) h = .01f;
+    float rr = std::min(std::max(r - d, 0.f), std::min(w, h) / 2.f);
+    const float cxs[4] = {x + w - rr, x + w - rr, x + rr, x + rr}, cys[4] = {y + rr, y + h - rr, y + h - rr, y + rr};
+    const float a0[4] = {-PI / 2, 0, PI / 2, PI};
+    out.clear();
+    for (int c = 0; c < 4; c++) for (int i = 0; i <= N; i++) { float a = a0[c] + PI / 2 * i / N; out.push_back({cxs[c] + std::cos(a) * rr, cys[c] + std::sin(a) * rr}); }
+}
+static int rrN(float r) { return std::max(2, std::min(6, (int)std::ceil(r / 3.2f))); }
+static void rrRing(std::vector<SDL_Vertex>& v, float x, float y, float w, float h, float r, float d, int N, Col c) {
+    static std::vector<P2> pts; rrPath(pts, x, y, w, h, r, d, N);
+    for (auto& p : pts) v.push_back(vtx(p.x, p.y, c));
+}
+// bw <= 0: filled rounded rect;  bw > 0: outline of width bw drawn inside the rect
+static void rrDraw(float x, float y, float w, float h, float r, float bw, Col c) {
+    if (w < 1 || h < 1 || c.a * gA < .003f) return;
+    r = std::min(r, std::min(w, h) / 2.f);
+    int N = rrN(r), M = 4 * (N + 1);
+    Col z = c; z.a = 0;
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear(); v.reserve(M * 4 + 1);
+    if (bw <= 0) {
+        v.push_back(vtx(x + w / 2, y + h / 2, c));
+        rrRing(v, x, y, w, h, r, .5f, N, c);
+        rrRing(v, x, y, w, h, r, -.5f, N, z);
+        for (int i = 0; i < M; i++) tri(id, 0, 1 + i, 1 + ((i + 1) % M));
+        stripIdx(id, 1, M + 1, M);
+    } else {
+        float al = 1.f; bw = std::max(.3f, std::min(bw, std::min(w, h) / 2.f - 1.f));
+        if (bw < 1.f) { al = bw; bw = 1.f; }
+        Col cc = c; cc.a *= al; Col zz = cc; zz.a = 0;
+        rrRing(v, x, y, w, h, r, -.5f, N, zz); rrRing(v, x, y, w, h, r, .5f, N, cc);
+        rrRing(v, x, y, w, h, r, bw - .5f, N, cc); rrRing(v, x, y, w, h, r, bw + .5f, N, zz);
+        stripIdx(id, 0, M, M); stripIdx(id, M, 2 * M, M); stripIdx(id, 2 * M, 3 * M, M);
+    }
+    geom(v, id);
+}
+static void fillRR(float x, float y, float w, float h, float r, Col c) { rrDraw(x, y, w, h, r, 0, c); }
+static void strokeRR(float x, float y, float w, float h, float r, float bw, Col c) { rrDraw(x, y, w, h, r, bw, c); }
+static void card(float x, float y, float w, float h, float r, Col fill, Col border, float bw) {
+    fillRR(x, y, w, h, r, fill);
+    if (bw > 0 && border.a > 0) strokeRR(x, y, w, h, r, bw, border);
+}
+static void circle(float cx, float cy, float r, Col c) { fillRR(cx - r, cy - r, 2 * r, 2 * r, r, c); }
+static void ringC(float cx, float cy, float r, float bw, Col c) { strokeRR(cx - r, cy - r, 2 * r, 2 * r, r, bw, c); }
+static void fillRect(float x, float y, float w, float h, Col c) {
+    SDL_Vertex v[4] = {vtx(x, y, c), vtx(x + w, y, c), vtx(x + w, y + h, c), vtx(x, y + h, c)}; static const int id[6] = {0, 1, 2, 0, 2, 3}; geomRaw(v, 4, id, 6);
+}
+
+// vertical gradient rounded rect (feathered on all sides)
+static void fillRRGrad(float x, float y, float w, float h, float r, Col top, Col bot) {
+    if (w < 2 || h < 2 || gA < .003f) return;
+    r = std::min(r, std::min(w, h) / 2.f);
+    const int N = std::max(2, std::min(6, (int)std::ceil(r / 2.6f))); struct L { float y, in; }; L rows[14]; int nr = 0;
+    for (int i = 0; i <= N; i++) { float th = PI / 2 * i / N; rows[nr++] = {y + r * (1 - std::cos(th)), r * (1 - std::sin(th))}; }
+    for (int i = N; i >= 0; i--) { float th = PI / 2 * i / N; rows[nr++] = {y + h - r * (1 - std::cos(th)), r * (1 - std::sin(th))}; }
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    for (int i = 0; i < nr; i++) {
+        Col c = mixc(top, bot, clampf((rows[i].y - y) / h, 0, 1)); Col z = c; z.a = 0;
+        float lx = x + rows[i].in + .5f, rx = x + w - rows[i].in - .5f;
+        v.push_back(vtx(lx, rows[i].y, c)); v.push_back(vtx(rx, rows[i].y, c));
+        v.push_back(vtx(lx - 1.f, rows[i].y, z)); v.push_back(vtx(rx + 1.f, rows[i].y, z));
+    }
+    for (int i = 0; i + 1 < nr; i++) {
+        int b = 4 * i;
+        tri(id, b, b + 1, b + 4); tri(id, b + 1, b + 5, b + 4);
+        tri(id, b, b + 2, b + 4); tri(id, b + 2, b + 6, b + 4);
+        tri(id, b + 1, b + 3, b + 5); tri(id, b + 3, b + 7, b + 5);
+    }
+    Col ct = top; ct.a = 0; Col cb = bot; cb.a = 0; int T = (int)v.size(), lb = 4 * (nr - 1);
+    v.push_back(vtx(v[0].position.x, y - 1.f, ct)); v.push_back(vtx(v[1].position.x, y - 1.f, ct));
+    v.push_back(vtx(v[lb].position.x, y + h + 1.f, cb)); v.push_back(vtx(v[lb + 1].position.x, y + h + 1.f, cb));
+    tri(id, 0, 1, T + 1); tri(id, 0, T + 1, T); tri(id, lb, lb + 1, T + 3); tri(id, lb, T + 3, T + 2);
+    geom(v, id);
+}
+
+static void fillPoly(const std::vector<P2>& p, Col c) {   // convex polygon, feathered
+    int n = (int)p.size(); if (n < 3) return;
+    float cx = 0, cy = 0; for (auto& q : p) { cx += q.x; cy += q.y; } cx /= n; cy /= n;
+    Col z = c; z.a = 0;
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    v.push_back(vtx(cx, cy, c));
+    for (int pass = 0; pass < 2; pass++)
+        for (auto& q : p) {
+            float dx = q.x - cx, dy = q.y - cy, L = std::hypot(dx, dy); if (L < .001f) { dx = dy = 0; L = 1; }
+            float off = pass == 0 ? -.5f : .5f;
+            v.push_back(vtx(q.x + dx / L * off, q.y + dy / L * off, pass == 0 ? c : z));
+        }
+    for (int i = 0; i < n; i++) tri(id, 0, 1 + i, 1 + (i + 1) % n);
+    stripIdx(id, 1, 1 + n, n);
+    geom(v, id);
+}
+static void line(float x1, float y1, float x2, float y2, float w, Col c, bool round = true) {
+    float dx = x2 - x1, dy = y2 - y1, L = std::hypot(dx, dy);
+    if (L < .001f) { if (round) circle(x1, y1, w / 2, c); return; }
+    float nx = -dy / L, ny = dx / L, hw = std::max(w, 1.f) / 2.f;
+    if (w < 1.f) c.a *= w;
+    float ci = std::max(hw - .5f, 0.f), co = hw + .5f; Col z = c; z.a = 0;
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    for (int e = 0; e < 2; e++) {
+        float px = e ? x2 : x1, py = e ? y2 : y1;
+        v.push_back(vtx(px + nx * co, py + ny * co, z)); v.push_back(vtx(px + nx * ci, py + ny * ci, c));
+        v.push_back(vtx(px - nx * ci, py - ny * ci, c)); v.push_back(vtx(px - nx * co, py - ny * co, z));
+    }
+    for (int k = 0; k < 3; k++) { tri(id, k, k + 1, k + 4); tri(id, k + 1, k + 5, k + 4); }
+    geom(v, id);
+    if (round && w > 1.6f) { circle(x1, y1, w / 2, c); circle(x2, y2, w / 2, c); }
+}
+// Polyline drawn up to `frac` of its length; optional dashing (on/off in px; 0 = solid)
+static void polyline(const std::vector<P2>& pts, float w, Col c, float frac = 1.f, float on = 0, float off = 0) {
+    float total = 0;
+    for (size_t i = 1; i < pts.size(); i++) total += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    float limit = total * clampf(frac, 0, 1), walked = 0, period = on + off, ph = 0;
+    bool caps = c.a * gA >= .95f;
+    for (size_t i = 1; i < pts.size() && walked < limit; i++) {
+        P2 a = pts[i - 1], b = pts[i];
+        float L = std::hypot(b.x - a.x, b.y - a.y);
+        if (L < .001f) continue;
+        float segLimit = std::min(L, limit - walked);
+        if (on <= 0) {
+            line(a.x, a.y, a.x + (b.x - a.x) * segLimit / L, a.y + (b.y - a.y) * segLimit / L, w, c, caps);
+        } else {
+            float p = 0;
+            while (p < segLimit) {
+                bool onPhase = ph < on;
+                float step = std::max(.01f, std::min(onPhase ? on - ph : period - ph, segLimit - p));
+                if (onPhase) line(a.x + (b.x - a.x) * p / L, a.y + (b.y - a.y) * p / L, a.x + (b.x - a.x) * (p + step) / L, a.y + (b.y - a.y) * (p + step) / L, w, c, false);
+                p += step; ph += step; if (ph >= period - .0001f) ph -= period;
+            }
+        }
+        walked += L;
+    }
+}
+template <class F> static void annulus(float cx, float cy, float r0, float r1, float a0, float a1, F&& cf) {
+    if (r1 - r0 < 1.f) { r0 = r1 - 1.f; }
+    int n = std::max(8, (int)std::ceil(std::fabs(a1 - a0) / (2 * PI) * 72));
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    for (int i = 0; i <= n; i++) {
+        float a = a0 + (a1 - a0) * i / n, c = std::cos(a), s = std::sin(a); Col col = cf(a); Col z = col; z.a = 0;
+        v.push_back(vtx(cx + c * (r1 + .5f), cy + s * (r1 + .5f), z)); v.push_back(vtx(cx + c * (r1 - .5f), cy + s * (r1 - .5f), col));
+        v.push_back(vtx(cx + c * (r0 + .5f), cy + s * (r0 + .5f), col)); v.push_back(vtx(cx + c * (r0 - .5f), cy + s * (r0 - .5f), z));
+    }
+    for (int i = 0; i < n; i++) { int b = 4 * i; for (int k = 0; k < 3; k++) { tri(id, b + k, b + k + 1, b + k + 4); tri(id, b + k + 1, b + k + 5, b + k + 4); } }
+    geom(v, id);
+}
+static void radial(float cx, float cy, float rad, Col c, float op) {   // soft glow orb
+    const int seg = 32, rings = 5;
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    Col cc = c; cc.a = op; v.push_back(vtx(cx, cy, cc));
+    for (int r = 1; r <= rings; r++) {
+        float f = r / (float)rings; Col rc = c; rc.a = op * (1 - f) * (1 - f);
+        for (int i = 0; i < seg; i++) { float a = 2 * PI * i / seg; v.push_back(vtx(cx + std::cos(a) * rad * f, cy + std::sin(a) * rad * f, rc)); }
+    }
+    for (int i = 0; i < seg; i++) tri(id, 0, 1 + i, 1 + (i + 1) % seg);
+    for (int r = 1; r < rings; r++) {
+        int b = 1 + (r - 1) * seg, nb = 1 + r * seg;
+        for (int i = 0; i < seg; i++) { int j = (i + 1) % seg; tri(id, b + i, nb + i, nb + j); tri(id, b + i, nb + j, b + j); }
+    }
+    geom(v, id);
+}
+
+
+// ============================================================================
+//  Reusable SHAPE system: define a silhouette once, then fill / stroke / glow /
+//  clip every card layer to that same silhouette (any convex shape).
+//  Fixed-size storage + template colour functions => zero heap allocations per call.
+// ============================================================================
+static auto solidFn(Col c) { return [c](float, float) { return c; }; }
+static auto linG(float x0, float y0, float x1, float y1, Col c0, Col c1) {
+    float dx = x1 - x0, dy = y1 - y0, L2 = std::max(1e-4f, dx * dx + dy * dy);
+    return [=](float x, float y) { float t = clampf(((x - x0) * dx + (y - y0) * dy) / L2, 0, 1); return mixc(c0, c1, t); };
+}
+static void shapeFinish(Shape& s) {
+    int n = s.cnt;
+    s.bx0 = s.by0 = 1e9f; s.bx1 = s.by1 = -1e9f;
+    for (int i = 0; i < n; i++) { const P2& q = s.p[i]; s.bx0 = std::min(s.bx0, q.x); s.bx1 = std::max(s.bx1, q.x); s.by0 = std::min(s.by0, q.y); s.by1 = std::max(s.by1, q.y); }
+    for (int i = 0; i < n; i++) {
+        const P2& c = s.p[i]; const P2& a = s.p[(i + n - 1) % n]; const P2& b = s.p[(i + 1) % n];
+        float e1x = c.x - a.x, e1y = c.y - a.y, l1 = std::hypot(e1x, e1y), e2x = b.x - c.x, e2y = b.y - c.y, l2 = std::hypot(e2x, e2y), nx = 0, ny = 0;
+        if (l1 > 1e-4f) { nx += e1y / l1; ny -= e1x / l1; }
+        if (l2 > 1e-4f) { nx += e2y / l2; ny -= e2x / l2; }
+        float L = std::hypot(nx, ny); if (L > 1e-5f) { nx /= L; ny /= L; }
+        s.n[i] = {nx, ny};
+    }
+}
+// rounded rect with an independent radius per corner (TL, TR, BR, BL)
+static Shape shapeRRc(float x, float y, float w, float h, float rTL, float rTR, float rBR, float rBL) {
+    float mr = std::min(w, h) / 2.f; rTL = clampf(rTL, 0, mr); rTR = clampf(rTR, 0, mr); rBR = clampf(rBR, 0, mr); rBL = clampf(rBL, 0, mr);
+    const float cx[4] = {x + rTL, x + w - rTR, x + w - rBR, x + rBL}, cy[4] = {y + rTL, y + rTR, y + h - rBR, y + h - rBL};
+    const float r[4] = {rTL, rTR, rBR, rBL}, a0[4] = {PI, 1.5f * PI, 0.f, .5f * PI};
+    Shape s;
+    for (int c = 0; c < 4; c++) {
+        int N = r[c] < .5f ? 0 : std::max(2, std::min(8, (int)std::ceil(r[c] / 3.2f)));
+        for (int i = 0; i <= N; i++) { float a = a0[c] + (N ? PI / 2 * i / N : 0.f); s.add({cx[c] + std::cos(a) * r[c], cy[c] + std::sin(a) * r[c]}); }
+    }
+    shapeFinish(s);
+    s.ix0 = x + .3f * std::max(rTL, rBL); s.iy0 = y + .3f * std::max(rTL, rTR); s.ix1 = x + w - .3f * std::max(rTR, rBR); s.iy1 = y + h - .3f * std::max(rBL, rBR); s.hasInner = true;
+    s.hx0 = x; s.hx1 = x + w; s.hy0 = y + std::max(rTL, rTR); s.hy1 = y + h - std::max(rBL, rBR);      // full-width band between the top and bottom corners
+    s.vx0 = x + std::max(rTL, rBL); s.vx1 = x + w - std::max(rTR, rBR); s.vy0 = y; s.vy1 = y + h; s.hasBands = true;   // full-height band between left and right corners
+    return s;
+}
+static std::unordered_map<uint64_t, Shape> gShapeCache;   // silhouettes are cached: static cards cost nothing per frame
+static void shapeCacheTick() { if (gShapeCache.size() > 700) gShapeCache.clear(); }
+static const Shape& shapeRR(float x, float y, float w, float h, float r) {
+    uint64_t k = 1469598103934665603ULL; const float vals[5] = {x, y, w, h, r};
+    for (float v : vals) { k ^= (uint64_t)(int64_t)std::llround(v * 4.f); k *= 1099511628211ULL; }
+    auto it = gShapeCache.find(k); if (it != gShapeCache.end()) return it->second;
+    return gShapeCache.emplace(k, shapeRRc(x, y, w, h, r, r, r, r)).first->second;
+}
+static Shape shapeCut(float x, float y, float w, float h, float c) {   // chamfered-corner silhouette
+    Shape s; const P2 pts[8] = {{x + c, y}, {x + w - c, y}, {x + w, y + c}, {x + w, y + h - c}, {x + w - c, y + h}, {x + c, y + h}, {x, y + h - c}, {x, y + c}};
+    for (const P2& q : pts) s.add(q);
+    shapeFinish(s); s.ix0 = x + .5f * c; s.iy0 = y + .5f * c; s.ix1 = x + w - .5f * c; s.iy1 = y + h - .5f * c; s.hasInner = true; return s;
+}
+static Shape rrRot(float cx, float cy, float w, float h, float r, float ang) {
+    Shape s = shapeRRc(-w / 2, -h / 2, w, h, r, r, r, r); float c = std::cos(ang), sn = std::sin(ang);
+    for (int i = 0; i < s.cnt; i++) { float x = s.p[i].x, y = s.p[i].y; s.p[i].x = cx + x * c - y * sn; s.p[i].y = cy + x * sn + y * c; }
+    s.hasInner = false; s.hasBands = false; shapeFinish(s); return s;
+}
+static Shape shapeClipRect(const Shape& s, float x0, float y0, float x1, float y1) {
+    P2 bufA[96], bufB[96]; P2* cur = bufA; P2* nx = bufB; int n = s.cnt;
+    for (int i = 0; i < n; i++) cur[i] = s.p[i];
+    auto clip = [&](int axis, float val, bool keepGE) {
+        int m = 0;
+        for (int i = 0; i < n && m < 90; i++) {
+            P2 a = cur[i], b = cur[(i + 1) % n]; float av = axis ? a.y : a.x, bv = axis ? b.y : b.x;
+            bool ai = keepGE ? av >= val : av <= val, bi = keepGE ? bv >= val : bv <= val;
+            if (ai) nx[m++] = a;
+            if (ai != bi) { float t = (val - av) / (bv - av); nx[m++] = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}; }
+        }
+        std::swap(cur, nx); n = m;
+    };
+    clip(0, x0, true); clip(0, x1, false); clip(1, y0, true); clip(1, y1, false);
+    Shape r; for (int i = 0; i < n && i < 64; i++) r.add(cur[i]);
+    if (r.cnt >= 3) shapeFinish(r);
+    return r;
+}
+template <class F> static void shapeFill(const Shape& s, F&& cf, bool feather) {
+    int n = s.cnt; if (n < 3) return;
+    float cx = 0, cy = 0; for (int i = 0; i < n; i++) { cx += s.p[i].x; cy += s.p[i].y; } cx /= n; cy /= n;
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear(); float ins = feather ? .5f : 0.f;
+    v.push_back(vtx(cx, cy, cf(cx, cy)));
+    for (int i = 0; i < n; i++) { float px = s.p[i].x - s.n[i].x * ins, py = s.p[i].y - s.n[i].y * ins; v.push_back(vtx(px, py, cf(px, py))); }
+    for (int i = 0; i < n; i++) tri(id, 0, 1 + i, 1 + (i + 1) % n);
+    if (feather) {
+        for (int i = 0; i < n; i++) { Col c = cf(s.p[i].x, s.p[i].y); c.a = 0; v.push_back(vtx(s.p[i].x + s.n[i].x * .5f, s.p[i].y + s.n[i].y * .5f, c)); }
+        stripIdx(id, 1, 1 + n, n);
+    }
+    geom(v, id);
+}
+template <class F> static void shapeStroke(const Shape& s, float w, F&& cf) {   // border drawn inside the silhouette
+    int n = s.cnt; if (n < 3) return; w = std::max(w, 1.f);
+    const float off[4] = {.5f, -.5f, -(w - .5f), -(w + .5f)}, al[4] = {0, 1, 1, 0};
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    for (int k = 0; k < 4; k++) for (int i = 0; i < n; i++) { float px = s.p[i].x + s.n[i].x * off[k], py = s.p[i].y + s.n[i].y * off[k]; Col c = cf(px, py); c.a *= al[k]; v.push_back(vtx(px, py, c)); }
+    stripIdx(id, 0, n, n); stripIdx(id, n, 2 * n, n); stripIdx(id, 2 * n, 3 * n, n);
+    geom(v, id);
+}
+static void shapeGlow(const Shape& s, float spread, Col c, float a, float dy = 0) {   // outside-only soft glow / shadow
+    int n = s.cnt; if (n < 3 || a < .003f) return;
+    static const float fo[4] = {0, .33f, .66f, 1}, fa[4] = {1, .42f, .1f, 0};
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    for (int k = 0; k < 4; k++) for (int i = 0; i < n; i++) v.push_back(vtx(s.p[i].x + s.n[i].x * spread * fo[k], s.p[i].y + s.n[i].y * spread * fo[k] + dy * fo[k], A(c, a * fa[k])));
+    stripIdx(id, 0, n, n); stripIdx(id, n, 2 * n, n); stripIdx(id, 2 * n, 3 * n, n);
+    geom(v, id);
+}
+static void sFill(const Shape& s, Col c) { shapeFill(s, solidFn(c), true); }
+static void sFillV(const Shape& s, Col t, Col b) { shapeFill(s, linG(0, s.by0, 0, s.by1, t, b), true); }
+static void sStroke(const Shape& s, float w, Col c) { shapeStroke(s, w, solidFn(c)); }
+static void sShadow(const Shape& s, float dx, float dy, Col c) {   // soft drop-shadow copy of a shape
+    Shape t = s; for (int i = 0; i < t.cnt; i++) { t.p[i].x += dx; t.p[i].y += dy; }
+    t.bx0 += dx; t.bx1 += dx; t.by0 += dy; t.by1 += dy; t.hasInner = false; t.hasBands = false; shapeFill(t, solidFn(c), true);
+}
+static void drawTexturedShape(SDL_Texture* tex, const Shape& s, float x0, float y0, float w, float h, float alpha) {
+    int n = s.cnt; if (!tex || n < 3 || w < 1.f || h < 1.f || alpha < .003f) return;
+    float cx = 0, cy = 0; for (int i = 0; i < n; i++) { cx += s.p[i].x; cy += s.p[i].y; } cx /= n; cy /= n;
+    auto makeV = [&](float px, float py, float a) {
+        SDL_Vertex vt; vt.position = {px, py};
+        vt.color = {1.f, 1.f, 1.f, clampf(a, 0.f, 1.f)};
+        vt.tex_coord = {clampf((px - x0) / w, 0.f, 1.f), clampf((py - y0) / h, 0.f, 1.f)};
+        return vt;
+    };
+    static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear();
+    v.push_back(makeV(cx, cy, alpha));
+    for (int i = 0; i < n; i++) v.push_back(makeV(s.p[i].x - s.n[i].x * .5f, s.p[i].y - s.n[i].y * .5f, alpha));
+    for (int i = 0; i < n; i++) tri(id, 0, 1 + i, 1 + (i + 1) % n);
+    for (int i = 0; i < n; i++) v.push_back(makeV(s.p[i].x + s.n[i].x * .5f, s.p[i].y + s.n[i].y * .5f, 0.f));
+    stripIdx(id, 1, 1 + n, n);
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureColorMod(tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(tex, 255);
+    SDL_RenderGeometry(REN, tex, v.data(), (int)v.size(), id.data(), (int)id.size());
+}
+
+// ============================================================================
+//  Embellishments: reel2-style glass cards (shadow, tint, gloss, hairline, gradient border, bottom strip)
+//  Every layer is drawn through the card's own Shape, so nothing ever leaves the silhouette.
+// ============================================================================
+static void glowRR(float x, float y, float w, float h, float r, Col c, float spread, float k) {
+    if (k <= .003f) return;
+    const Shape& s = shapeRR(x, y, w, h, r); shapeGlow(s, spread, c, k * .62f, 0);
+}
+static void shadow(float x, float y, float w, float h, float r, float a) { const Shape& s = shapeRR(x, y, w, h, r); shapeGlow(s, 18 * SC, hx(0x000000), a * .8f, 6 * SC); }
+static void hLine4(float x0, float x1, float y, float hgt, const Col c[4]) {
+    SDL_Vertex v[8]; static const int id[18] = {0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6, 5, 7, 6}; float xs[4] = {x0, lerpf(x0, x1, .33f), lerpf(x0, x1, .66f), x1};
+    for (int k = 0; k < 4; k++) { v[2 * k] = vtx(xs[k], y, c[k]); v[2 * k + 1] = vtx(xs[k], y + hgt, c[k]); }
+    geomRaw(v, 8, id, 18);
+}
+static void sheenShape(const Shape& s, float p, float a) {
+    if (p <= 0 || p >= 1 || a <= .003f) return;
+    const Shape* old = gClip; gClip = &s;
+    float x = s.bx0, y = s.by0, w = s.bx1 - s.bx0, h = s.by1 - s.by0, bw = w * .22f, sk = h * .45f, cx = lerpf(x - bw - sk, x + w + bw, p);
+    Col z = hx(0xFFFFFF, 0), m = hx(0xFFFFFF, a);
+    SDL_Vertex v[6] = {vtx(cx - bw + sk, y, z), vtx(cx + sk, y, m), vtx(cx + bw + sk, y, z), vtx(cx - bw, y + h, z), vtx(cx, y + h, m), vtx(cx + bw, y + h, z)};
+    static const int id[12] = {0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4}; geomRaw(v, 6, id, 12);
+    gClip = old;
+}
+static void sheen(float x, float y, float w, float h, float p, float a) { const Shape& s = shapeRR(x, y, w, h, 0); sheenShape(s, p, a); }
+static float sheenPhase(float t, float off) { float p = std::fmod(t / 6.f + off, 1.f); return p < .3f ? p / .3f : 0.f; }
+
+struct CardStyle {
+    Col top, bot, border, hot, ambient; Col strip = hx(0, 0);
+    float ambK = 0, bw = 1.2f, gloss = .07f; bool flatBorder = false, hairline = true;
+};
+static void drawCardLive(const Shape& sh, const CardStyle& st, float hv, float sheenP) {
+    float s = SC, x = sh.bx0, y = sh.by0, w = sh.bx1 - sh.bx0, h = sh.by1 - sh.by0;
+    shapeGlow(sh, 22 * s, hx(0x000000), .40f, 6 * s);                                  // soft shadow (outside only)
+    float amb = st.ambK * .55f + hv * .20f; if (amb > .003f) shapeGlow(sh, 16 * s, st.ambient, amb);
+    shapeFill(sh, linG(x, y, x + w, y + h, st.top, st.bot), true);                      // tinted glass base
+    if (st.gloss > 0) {                                                                 // top gloss, clipped to silhouette
+        float gh = std::min(h * .5f, 96 * s); Shape g = shapeClipRect(sh, x - 2, y - 2, x + w + 2, y + gh);
+        if (g.cnt >= 3) shapeFill(g, linG(0, y, 0, y + gh, hx(0xFFFFFF, st.gloss), hx(0xFFFFFF, 0)), false);
+    }
+    const Shape* old = gClip; gClip = &sh;
+    if (st.hairline) { Col hc[4] = {hx(0x00F2FE, 0), hx(0x00F2FE, .5f), hx(0xFF2A85, .5f), hx(0xFF2A85, 0)}; hLine4(x + w * .12f, x + w * .88f, y + .5f, 1.f, hc); }
+    if (st.strip.a > .01f) { Col sc[4] = {A(st.strip, 0), st.strip, st.strip, A(st.strip, 0)}; hLine4(x, x + w, y + h - 3.2f * s, 3.2f * s, sc); }   // bottom colour strip follows the shape
+    gClip = old;
+    sheenShape(sh, sheenP, .22f);
+    Col bc = mixc(st.border, st.hot, hv);
+    if (st.flatBorder) shapeStroke(sh, st.bw * s, solidFn(bc));
+    else shapeStroke(sh, st.bw * s, [=](float, float py) { float t = clampf((py - y) / h, 0, 1); Col c = bc; c.a = clampf(bc.a * lerpf(1.6f, .5f, t), 0, 1); return c; });
+}
+// ---- static card cache ----------------------------------------------------------------------------------------------
+// A card at rest (no hover, no sheen) is identical every frame, so its shadow + glass + gloss + border are rendered ONCE
+// into a texture and blitted with a single draw call (instead of ~600 triangles per card per frame). Hovered / animating
+// cards still use the live path, so interaction looks exactly the same.
+struct CardTex { SDL_Texture* t = nullptr; int ox = 0, oy = 0, w = 0, h = 0; bool premul = false; };
+static std::unordered_map<uint64_t, CardTex> gCardCache; static float gCardCacheSC = 0; static bool gCardCacheOK = true;
+static void hashF(uint64_t& k, float v) { k ^= (uint32_t)(int32_t)std::lround(v * 8.f); k *= 1099511628211ULL; }
+static void hashC(uint64_t& k, const Col& c) { hashF(k, c.r); hashF(k, c.g); hashF(k, c.b); hashF(k, c.a * 100.f); }
+static void shapeShift(Shape& s, float dx, float dy) {
+    for (int i = 0; i < s.cnt; i++) { s.p[i].x += dx; s.p[i].y += dy; }
+    s.bx0 += dx; s.bx1 += dx; s.by0 += dy; s.by1 += dy; s.ix0 += dx; s.ix1 += dx; s.iy0 += dy; s.iy1 += dy;
+    s.hx0 += dx; s.hx1 += dx; s.hy0 += dy; s.hy1 += dy; s.vx0 += dx; s.vx1 += dx; s.vy0 += dy; s.vy1 += dy;
+}
+static void cardCacheClear() { for (auto& p : gCardCache) if (p.second.t) SDL_DestroyTexture(p.second.t); gCardCache.clear(); }
+static void drawCard(const Shape& sh, const CardStyle& st, float hv, float sheenP) {
+    if (!gCardCacheOK || hv > .004f || sheenP > 0.f || gClip) { drawCardLive(sh, st, hv, sheenP); return; }
+    if (gCardCacheSC != SC) { cardCacheClear(); gCardCacheSC = SC; }
+    uint64_t k = 1469598103934665603ULL; hashF(k, (float)sh.cnt);
+    for (int i = 0; i < sh.cnt; i++) { hashF(k, sh.p[i].x); hashF(k, sh.p[i].y); }
+    hashC(k, st.top); hashC(k, st.bot); hashC(k, st.border); hashC(k, st.hot); hashC(k, st.ambient); hashC(k, st.strip);
+    hashF(k, st.ambK * 100.f); hashF(k, st.bw * 100.f); hashF(k, st.gloss * 1000.f); k ^= (st.flatBorder ? 1u : 0u) | (st.hairline ? 2u : 0u); k *= 1099511628211ULL;
+    auto it = gCardCache.find(k);
+    if (it == gCardCache.end()) {
+        if (gCardCache.size() > 160) cardCacheClear();
+        CardTex ct; float m = std::ceil(32.f * SC);
+        ct.ox = (int)std::floor(sh.bx0 - m); ct.oy = (int)std::floor(sh.by0 - m); ct.w = (int)std::ceil(sh.bx1 + m) - ct.ox; ct.h = (int)std::ceil(sh.by1 + m) - ct.oy;
+        if (ct.w > 4096 || ct.h > 4096 || !(ct.t = SDL_CreateTexture(REN, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, ct.w, ct.h))) { gCardCacheOK = ct.w <= 4096 && ct.h <= 4096 ? false : gCardCacheOK; drawCardLive(sh, st, hv, sheenP); return; }
+        ct.premul = SDL_SetTextureBlendMode(ct.t, SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD));
+        if (!ct.premul) SDL_SetTextureBlendMode(ct.t, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(ct.t, SDL_SCALEMODE_NEAREST);
+        flushGeom(); SDL_SetRenderTarget(REN, ct.t); SDL_SetRenderDrawColor(REN, 0, 0, 0, 0); SDL_RenderClear(REN);
+        Shape ts = sh; shapeShift(ts, (float)-ct.ox, (float)-ct.oy); float oldA = gA; gA = 1.f;
+        drawCardLive(ts, st, 0.f, 0.f); flushGeom(); gA = oldA; SDL_SetRenderTarget(REN, nullptr);
+        it = gCardCache.emplace(k, ct).first;
+    }
+    const CardTex& c = it->second; if (gA < .003f) return;
+    flushGeom(); Uint8 a = (Uint8)(clampf(gA, 0, 1) * 255.f + .5f);
+    SDL_SetTextureAlphaMod(c.t, a); SDL_SetTextureColorMod(c.t, c.premul ? a : 255, c.premul ? a : 255, c.premul ? a : 255);
+    SDL_FRect d{(float)c.ox, (float)c.oy, (float)c.w, (float)c.h}; SDL_RenderTexture(REN, c.t, nullptr, &d);
+}
+[[maybe_unused]] static void fancyCard(float x, float y, float w, float h, float r, Col top, Col bot, Col border, Col glow, float glowK, float sheenP) {
+    const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st; st.top = top; st.bot = bot; st.border = border; st.hot = mixc(border, WHITE, .4f);
+    st.ambient = glow; st.ambK = glowK; st.strip = A(mixc(border, WHITE, .25f), .55f); drawCard(sh, st, 0, sheenP);
+}
+static void gcard(float x, float y, float w, float h, float r, Col top, Col bot, Col border, float bw) {
+    const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st; st.top = top; st.bot = bot; st.border = border; st.hot = mixc(border, WHITE, .4f); st.ambient = border; st.bw = bw; drawCard(sh, st, 0, 0);
+}
+static void clipOn(float x, float y, float w, float h) { flushGeom(); SDL_Rect cr{(int)std::ceil(x), (int)std::ceil(y), std::max(1, (int)(w - 1)), std::max(1, (int)(h - 1))}; SDL_SetRenderClipRect(REN, &cr); }
+static void clipOff() { flushGeom(); SDL_SetRenderClipRect(REN, nullptr); }
+
+static std::vector<P2> catmull(const std::vector<P2>& p, int sub) {
+    std::vector<P2> out; int n = (int)p.size();
+    for (int i = 0; i + 1 < n; i++) {
+        P2 p0 = p[std::max(i - 1, 0)], p1 = p[i], p2 = p[i + 1], p3 = p[std::min(i + 2, n - 1)];
+        for (int k = 0; k < sub; k++) {
+            float u = (float)k / sub, u2 = u * u, u3 = u2 * u;
+            out.push_back({.5f * ((2 * p1.x) + (-p0.x + p2.x) * u + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * u2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * u3),
+                           .5f * ((2 * p1.y) + (-p0.y + p2.y) * u + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * u2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * u3)});
+        }
+    }
+    if (n) out.push_back(p.back());
+    return out;
+}
+
+// ============================================================================
+//  Animated art: mode tiles, race / online cards, hero icons
+// ============================================================================
+static void boltPoly(float cx, float cy, float u, Col c) {
+    auto B = [&](float x, float y) { return P2{cx + x * u, cy + y * u}; };
+    fillPoly({B(.2f, -1), B(-.5f, .1f), B(-.05f, .1f)}, c); fillPoly({B(.2f, -1), B(-.05f, .1f), B(.05f, -.2f)}, c);
+    fillPoly({B(.05f, -.2f), B(-.05f, .1f), B(-.2f, 1)}, c); fillPoly({B(.05f, -.2f), B(-.2f, 1), B(.5f, -.2f)}, c);
+}
+static void flameShape(float cx, float cy, float u, float t) {
+    float f1 = .5f + .5f * std::sin(t * 9.f), f2 = .5f + .5f * std::sin(t * 13.f + 1.f), sw = std::sin(t * 6.f) * .12f, k = 1 + .07f * f1;
+    auto Q = [&](float x, float y) { return P2{cx + x * u, cy + y * u}; };
+    radial(cx, cy + .2f * u, u * 2.4f, hx(0xFB923C), .30f + .18f * f1);
+    circle(cx, cy + .3f * u, .62f * u * k, hx(0xFFE08A));
+    fillPoly({Q(-.52f, .05f), Q(sw + .05f, -1.05f - .12f * f2), Q(.56f, .05f)}, hx(0xFFE08A));
+    circle(cx, cy + .45f * u, .38f * u * k, hx(0xFFF3C4));
+    fillPoly({Q(-.3f, .2f), Q(sw * .6f, -.55f - .1f * f1), Q(.32f, .2f)}, hx(0xFFF3C4));
+    circle(cx, cy + .55f * u, .2f * u, WHITE);
+    for (int i = 0; i < 2; i++) { float ph = std::fmod(t * 1.1f + i * .5f, 1.f); circle(cx + (i ? .4f : -.35f) * u + std::sin(t * 4 + i) * .15f * u, cy - (.5f + ph * 1.1f) * u, std::max(.6f, 1.2f * SC * (1 - ph)), A(hx(0xFFE08A), 1 - ph)); }
+}
+// streak icon changes with the streak length
+static void streakIcon(int n, float cx, float cy, float u, float t) {
+    if (n <= 0) {   // sleeping ember
+        circle(cx, cy + .5f * u, .55f * u, hx(0x7F1D1D)); circle(cx, cy + .5f * u, .3f * u * (.8f + .2f * std::sin(t * 2)), A(hx(0xFB923C), .9f));
+        float ph = std::fmod(t * .5f, 1.f); text("z", cx + .8f * u, cy - (.2f + ph) * u, u * .9f, A(WHITE, 1 - ph), 0, 1); return;
+    }
+    flameShape(cx, cy, u * (n < 3 ? .72f : 1.f), t);
+    if (n >= 7) for (int i = 0; i < 3; i++) { float a = t * 1.8f + i * 2.094f, px = cx + std::cos(a) * u * 1.55f, py = cy + std::sin(a) * u * 1.1f; radial(px, py, u * .5f, hx(0xFFF3C4), .5f); circle(px, py, .13f * u, WHITE); }
+    if (n >= 14) for (int i = 0; i < 8; i++) { float a = t * .6f + i * PI / 4; line(cx + std::cos(a) * 1.5f * u, cy + std::sin(a) * 1.5f * u, cx + std::cos(a) * 1.9f * u, cy + std::sin(a) * 1.9f * u, .16f * u, A(hx(0xFFE08A), .8f), false); }
+    if (n >= 30) {   // crown
+        Col g = hx(0xFDE047); float by = cy - 1.45f * u;
+        fillRR(cx - .6f * u, by, 1.2f * u, .3f * u, .08f * u, g);
+        for (int i = -1; i <= 1; i++) fillPoly({{cx + (i * .45f - .2f) * u, by + .02f * u}, {cx + i * .45f * u, by - .55f * u}, {cx + (i * .45f + .2f) * u, by + .02f * u}}, g);
+    }
+}
+[[maybe_unused]] static void clockBig(float cx, float cy, float u, float t) {
+    radial(cx, cy, u * 2.6f, hx(0xBEF264), .22f + .1f * std::sin(t * 2));
+    circle(cx, cy, u, A(WHITE, .16f)); ringC(cx, cy, u, std::max(1.5f, .13f * u), A(WHITE, .95f));
+    float sa = t * 1.3f; annulus(cx, cy, u * .74f, u * .9f, sa, sa + 1.7f, [&](float a) { return A(hx(0xF7FEE7), (a - sa) / 1.7f * .85f); });
+    float as = t * 2.4f - PI / 2; int lit = ((int)std::floor((as + PI / 2) / (PI / 6)) % 12 + 12) % 12;
+    for (int i = 0; i < 12; i++) { float a = i * PI / 6 - PI / 2; line(cx + std::cos(a) * .6f * u, cy + std::sin(a) * .6f * u, cx + std::cos(a) * (i % 3 == 0 ? .5f : .54f) * u, cy + std::sin(a) * (i % 3 == 0 ? .5f : .54f) * u, i == lit ? .1f * u : .06f * u, i == lit ? WHITE : A(WHITE, .6f), false); }
+    float ah = t * .05f - PI / 2, am = t * .6f - PI / 2; float lw = std::max(1.6f, .09f * u);
+    line(cx, cy, cx + std::cos(ah) * .34f * u, cy + std::sin(ah) * .34f * u, lw * 1.3f, WHITE); line(cx, cy, cx + std::cos(am) * .5f * u, cy + std::sin(am) * .5f * u, lw, WHITE);
+    line(cx, cy, cx + std::cos(as) * .62f * u, cy + std::sin(as) * .62f * u, lw * .7f, hx(0xFDE047)); circle(cx, cy, .1f * u, hx(0xFDE047));
+    float oa = t * .9f; float px = cx + std::cos(oa) * u * 1.4f, py = cy + std::sin(oa) * u * 1.4f; radial(px, py, u * .6f, WHITE, .4f); circle(px, py, .1f * u, WHITE);
+}
+static void trendIcon(float x, float y, float w, float h, float t, Col tc = WHITE) {   // AVG WPM
+    const float base[5] = {.3f, .46f, .62f, .8f, 1.f}; float bw = w / 6.6f, gp = bw * .4f; P2 tops[5];
+    for (int i = 0; i < 5; i++) {
+        float hh = h * base[i] * (.9f + .1f * std::sin(t * 2.2f + i * .8f)), bx = x + i * (bw + gp), by = y + h - hh;
+        fillRRGrad(bx, by, bw, hh, bw * .3f, A(tc, .55f + .08f * i), A(tc, .16f)); tops[i] = {bx + bw / 2, by - h * .12f};
+    }
+    std::vector<P2> pts(tops, tops + 5); std::vector<P2> sm = catmull(pts, 8);
+    polyline(sm, 7 * SC, A(tc, .12f)); polyline(sm, 2.4f * SC, tc);
+    float ang = std::atan2(tops[4].y - tops[3].y, tops[4].x - tops[3].x), hl = 7 * SC;
+    line(tops[4].x, tops[4].y, tops[4].x + std::cos(ang + 2.55f) * hl, tops[4].y + std::sin(ang + 2.55f) * hl, 2.4f * SC, tc);
+    line(tops[4].x, tops[4].y, tops[4].x + std::cos(ang - 2.55f) * hl, tops[4].y + std::sin(ang - 2.55f) * hl, 2.4f * SC, tc);
+    float pp = std::fmod(t * .9f, 1.f); ringC(tops[4].x, tops[4].y, (3 + 10 * pp) * SC, 1.3f * SC, A(tc, .7f * (1 - pp)));
+    float d = std::fmod(t * .5f, 1.f) * (float)(sm.size() - 1); int i0 = std::min((int)d, (int)sm.size() - 2); float f = d - i0;
+    P2 q{lerpf(sm[i0].x, sm[i0 + 1].x, f), lerpf(sm[i0].y, sm[i0 + 1].y, f)}; radial(q.x, q.y, 7 * SC, tc, .6f); circle(q.x, q.y, 1.8f * SC, tc);
+}
+static void keysIcon(float x, float y, float w, float h, float t) {   // KEYSTROKES
+    const char* L[6] = {"A", "S", "D", "J", "K", "L"}; float gp = 3 * SC, kw = (w - 2 * gp) / 3, kh = (h - gp) / 2;
+    for (int r = 0; r < 2; r++) for (int c = 0; c < 3; c++) {
+        int idx = r * 3 + c; float press = std::max(0.f, std::sin(t * 4.2f - idx * .9f)), dip = 2.2f * SC * press;
+        float kx = x + c * (kw + gp), ky = y + r * (kh + gp);
+        fillRR(kx, ky + 2.4f * SC, kw, kh - 1.f, 5 * SC, hx(0x26101B, .9f));
+        glowRR(kx, ky + dip, kw, kh - 2.4f * SC, 4 * SC, hx(0xF87171), 6 * SC, .22f * press);
+        fillRRGrad(kx, ky + dip, kw, kh - 2.4f * SC, 4 * SC, mixc(hx(0xE6BCC4), WHITE, press * .5f), mixc(hx(0xC78C99), WHITE, press * .3f));
+        text(L[idx], kx + kw / 2, ky + dip + (kh - 2.4f * SC) / 2, std::min(FS(9), kh * .6f), hx(0x6B2D3D), 1, 1);
+    }
+}
+
+// ============================================================================
+//  v4 art: illustrated mode tiles (animate ONLY when active), minimal action cards, hero badges
+// ============================================================================
+static void sparkle(float cx, float cy, float r, Col c) {
+    fillPoly({{cx, cy - r}, {cx + r * .28f, cy}, {cx, cy + r}, {cx - r * .28f, cy}}, c);
+    fillPoly({{cx - r, cy}, {cx, cy - r * .28f}, {cx + r, cy}, {cx, cy + r * .28f}}, c);
+}
+struct Rot { float cx, cy, c, s; P2 at(float lx, float ly) const { return {cx + lx * c - ly * s, cy + lx * s + ly * c}; } };
+static Rot mkRot(float cx, float cy, float a) { return {cx, cy, std::cos(a), std::sin(a)}; }
+
+// One tile per training mode. `tt` is that tile's own clock: it only advances while the mode is hovered/clicked,
+// so at rest every illustration is a perfectly still pose.
+static void modeArt(int kind, float x, float y, float w, float h, float tt, float act) {
+    static const uint32_t TOP[6] = {0x4FD3EE, 0x3FCB93, 0xF8B53E, 0xF05468, 0x6D74E4, 0xB56FEA};
+    static const uint32_t BOT[6] = {0x1C86B1, 0x137A58, 0xC77A14, 0xA8203E, 0x30378F, 0x6A2FB8};
+    const float s = SC; const Shape& tile = shapeRR(x, y, w, h, 12 * s);
+    shapeGlow(tile, 12 * s, hx(TOP[kind]), .22f + .30f * std::min(act, 1.f), 3 * s);
+    sFillV(tile, hx(TOP[kind]), hx(BOT[kind]));
+    const Shape* old = gClip; gClip = &tile;
+    const float tx0 = x, ty0 = y, tw0 = w;   // tile rect; the artwork is re-centred and scaled down to 90% inside it
+    { float cxT = x + w * .5f, cyT = y + h * .5f; h *= .9f; x = cxT - .85f * h; y = cyT - .5f * h; }
+    auto X = [&](float u) { return x + u * h; }; auto Y = [&](float v) { return y + v * h; };
+    switch (kind) {
+    case 0: {   // Instant Sprint: speed lines + keyboard + bolt
+        for (int i = 0; i < 4; i++) { float v = .27f + .15f * i, L = (.46f - .05f * i) * (1 + .22f * std::sin(tt * 9 + i * 1.7f)), th = .02f; fillPoly({{X(.05f), Y(v - th)}, {X(.05f + L), Y(v)}, {X(.05f), Y(v + th)}}, A(WHITE, .85f)); }
+        Rot R = mkRot(X(.98f), Y(.5f), -.14f); Shape kb = rrRot(R.cx, R.cy, .92f * h, .56f * h, .07f * h, -.14f);
+        sShadow(kb, 0, .035f * h, A(hx(0x0B3550), .35f)); sFillV(kb, A(hx(0xEAF9FF), .45f), A(hx(0xBFEBFF), .2f)); sStroke(kb, 1.8f * s, A(WHITE, .9f));
+        int hi = tt > .001f ? (int)(tt * 7.f) % 21 : -1;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 7; c++) { P2 q = R.at((-.36f + c * .12f) * h, (-.17f + r * .17f) * h); sFill(rrRot(q.x, q.y, .095f * h, .1f * h, .025f * h, -.14f), (r * 7 + c) == hi ? hx(0xFFE066) : A(WHITE, .96f)); }
+        float pu = std::sin(tt * 7.f), bs = .52f * h * (1 + .07f * pu);
+        radial(X(1.22f), Y(.5f), h * .8f, hx(0xFFD23F), .22f + .12f * pu);
+        boltPoly(X(1.22f) + .015f * h, Y(.5f) + .02f * h, bs * 1.08f, hx(0xF59E0B)); boltPoly(X(1.22f), Y(.5f), bs, hx(0xFFD23F)); boltPoly(X(1.2f), Y(.47f), bs * .55f, A(hx(0xFFF3A0), .8f));
+        break; }
+    case 1: {   // Typing Test: stopwatch + keyboard
+        float cx = X(.58f), cy = Y(.56f), Rr = .31f * h;
+        sFill(rrRot(cx, cy - Rr - .04f * h, .12f * h, .08f * h, .02f * h, 0), hx(0xE6FFF4));
+        sFill(rrRot(cx - Rr * .78f, cy - Rr * .78f, .1f * h, .05f * h, .02f * h, -.78f), hx(0xE6FFF4)); sFill(rrRot(cx + Rr * .78f, cy - Rr * .78f, .1f * h, .05f * h, .02f * h, .78f), hx(0xE6FFF4));
+        circle(cx, cy, Rr, hx(0xDDF7EB)); circle(cx, cy, Rr * .88f, hx(0x0F6B4D));
+        for (int i = 0; i < 12; i++) { float a = i * PI / 6; line(cx + std::cos(a) * Rr * .72f, cy + std::sin(a) * Rr * .72f, cx + std::cos(a) * Rr * .8f, cy + std::sin(a) * Rr * .8f, 1.4f * s, A(WHITE, .8f), false); }
+        annulus(cx, cy, Rr * .5f, Rr * .64f, -PI * .82f, -PI * .12f, [&](float a) { return mixc(hx(0x6EE7B7), hx(0xFDE047), clampf((a + PI * .82f) / (PI * .7f), 0, 1)); });
+        float na = -PI * .38f + tt * 2.6f; line(cx, cy, cx + std::cos(na) * Rr * .62f, cy + std::sin(na) * Rr * .62f, 2.4f * s, WHITE); circle(cx, cy, Rr * .09f, WHITE);
+        Shape kb = rrRot(X(1.3f), Y(.64f), .68f * h, .4f * h, .05f * h, 0); sFillV(kb, A(WHITE, .2f), A(WHITE, .1f)); sStroke(kb, 1.6f * s, A(WHITE, .85f));
+        int hi = tt > .001f ? (int)(tt * 6.f) % 15 : -1;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 5; c++) sFill(rrRot(X(1.3f) + (-.26f + c * .13f) * h, Y(.64f) + (-.11f + r * .11f) * h, .09f * h, .075f * h, .02f * h, 0), (r * 5 + c) == hi ? hx(0xFDE047) : A(WHITE, .92f));
+        break; }
+    case 2: {   // Learn Typing: keys + pointing hand
+        for (int c = 0; c < 5; c++) sFill(rrRot(X(.34f + c * .255f), Y(.2f), .2f * h, .15f * h, .04f * h, 0), A(hx(0xFFE2A8), .45f));
+        const char* L = "ASDJKL"; int act2 = tt > .001f ? (int)(tt * 3.2f) % 6 : -1;
+        for (int c = 0; c < 6; c++) {
+            float kx = X(.30f + c * .22f), ky = Y(.5f) + (c == act2 ? .03f * h : 0.f); Shape k = rrRot(kx, ky, .19f * h, .19f * h, .04f * h, 0);
+            if (c == act2) shapeGlow(k, 6 * s, hx(0xFFF3C4), .7f);
+            sShadow(k, 0, .03f * h, A(hx(0x7A4300), .45f)); sFillV(k, hx(c == act2 ? 0xFFE9A8 : 0xFFD27A), hx(0xE58A12)); sStroke(k, 1.3f * s, A(hx(0x9A5200), .6f));
+            text(std::string(1, L[c]), kx, ky, h * .13f, WHITE, 1, 1);
+        }
+        float bob = std::sin(tt * 6.f) * .02f * h; Col skinT = hx(0xFFE4CC), skinB = hx(0xF2BE92), skinD = A(hx(0xC98B5E), .5f);
+        Shape thumb = rrRot(X(.70f), Y(1.04f), .085f * h, .27f * h, .042f * h, .75f), palm = rrRot(X(.98f), Y(1.16f), .36f * h, .34f * h, .11f * h, 0.f);
+        Shape pinky = rrRot(X(1.15f), Y(1.04f), .065f * h, .13f * h, .032f * h, .05f), ring = rrRot(X(1.07f), Y(1.0f), .075f * h, .16f * h, .037f * h, .03f);
+        Shape mid = rrRot(X(1.0f), Y(.86f) + bob * .8f, .08f * h, .36f * h, .04f * h, 0.f), idx = rrRot(X(.90f), Y(.80f) + bob, .085f * h, .44f * h, .042f * h, -.03f);
+        for (const Shape* p : {&thumb, &palm, &pinky, &ring, &mid, &idx}) { sFillV(*p, skinT, skinB); sStroke(*p, 1.1f * s, skinD); }
+        break; }
+    case 3: {   // Practice for Exam: clipboard + stopwatch
+        float scx = X(1.3f), scy = Y(.6f), sR = .24f * h; sFill(rrRot(scx, scy - sR - .03f * h, .09f * h, .06f * h, .015f * h, 0), hx(0xFFC9D0));
+        circle(scx, scy, sR, hx(0xFF9FB0)); circle(scx, scy, sR * .82f, hx(0xFFF1F3));
+        for (int i = 0; i < 12; i++) { float a = i * PI / 6; line(scx + std::cos(a) * sR * .62f, scy + std::sin(a) * sR * .62f, scx + std::cos(a) * sR * .74f, scy + std::sin(a) * sR * .74f, 1.2f * s, hx(0xB4455A), false); }
+        float ha = -.9f + tt * 3.f; line(scx, scy, scx + std::cos(ha) * sR * .62f, scy + std::sin(ha) * sR * .62f, 2.f * s, hx(0xD62048)); circle(scx, scy, sR * .09f, hx(0xD62048));
+        float cb = -.08f; Rot R = mkRot(X(.66f), Y(.6f), cb);
+        Shape board = rrRot(X(.66f), Y(.56f), .7f * h, .9f * h, .06f * h, cb); sShadow(board, 0, .035f * h, A(hx(0x400010), .4f)); sFillV(board, hx(0x7A3A44), hx(0x4A1F28)); sStroke(board, 1.2f * s, A(WHITE, .25f));
+        sFill(rrRot(R.cx, R.cy, .6f * h, .76f * h, .03f * h, cb), hx(0xFAFAFB));
+        for (int j = 0; j < 3; j++) {
+            float ly = (-.22f + .2f * j) * h, pop = 1.f + .3f * std::max(0.f, std::sin(tt * 4.f - j * 1.3f)), k = .05f * h * pop;
+            P2 a = R.at(-.2f * h - k * .8f, ly), b = R.at(-.2f * h, ly + k * .8f), c2 = R.at(-.2f * h + k * 1.6f, ly - k * 1.1f);
+            line(a.x, a.y, b.x, b.y, 2.f * s, hx(0x16A34A)); line(b.x, b.y, c2.x, c2.y, 2.f * s, hx(0x16A34A));
+            P2 g0 = R.at(-.06f * h, ly), g1 = R.at(.2f * h, ly); line(g0.x, g0.y, g1.x, g1.y, 1.8f * s, A(hx(0x94A3B8), .8f), false);
+        }
+        P2 bq = R.at(-.2f * h, .26f * h); sStroke(rrRot(bq.x, bq.y, .06f * h, .06f * h, .012f * h, cb), 1.2f * s, hx(0x94A3B8));
+        P2 ap = R.at(.1f * h, .26f * h); text("A+", ap.x, ap.y, h * .15f, hx(0xE11D48), 0, 1);
+        sFill(rrRot(R.at(0, -.4f * h).x, R.at(0, -.4f * h).y, .26f * h, .1f * h, .03f * h, cb), hx(0xCBD5E1)); P2 hp = R.at(0, -.4f * h); circle(hp.x, hp.y, .018f * h, hx(0x64748B));
+        break; }
+    case 4: {   // Custom Typing Test: open book + pencil + gear
+        Shape lp = rrRot(X(.62f), Y(.56f), .62f * h, .74f * h, .04f * h, -.05f), rp = rrRot(X(1.1f), Y(.56f), .62f * h, .74f * h, .04f * h, .05f);
+        sShadow(lp, 0, .035f * h, A(hx(0x1A1F70), .4f)); sShadow(rp, 0, .035f * h, A(hx(0x1A1F70), .4f)); sFillV(lp, WHITE, hx(0xDDE0FF)); sFillV(rp, WHITE, hx(0xDDE0FF)); sStroke(lp, 1.2f * s, A(hx(0x2B3190), .35f)); sStroke(rp, 1.2f * s, A(hx(0x2B3190), .35f));
+        line(X(.86f), Y(.2f), X(.86f), Y(.92f), 1.6f * s, A(hx(0x6A6FE0), .45f), false);
+        Col rb = hx(0x3B6FE0); fillPoly({{X(.42f), Y(.17f)}, {X(.46f), Y(.17f)}, {X(.46f), Y(.31f)}, {X(.42f), Y(.36f)}}, rb); fillPoly({{X(.46f), Y(.17f)}, {X(.5f), Y(.17f)}, {X(.5f), Y(.36f)}, {X(.46f), Y(.31f)}}, rb);
+        float ox = std::sin(tt * 4.f) * .03f * h, oy = std::cos(tt * 6.f) * .015f * h; Rot pr = mkRot(X(.64f) + ox, Y(.54f) + oy, .75f);
+        line(X(.44f), Y(.72f), X(.44f + .1f + .04f * std::sin(tt * 4.f)), Y(.72f), 1.8f * s, A(hx(0x4F5FE0), .8f), false);
+        sFill(rrRot(pr.cx, pr.cy, .09f * h, .4f * h, .02f * h, .75f), hx(0x4F5FE0));
+        { P2 a = pr.at(-.045f * h, .2f * h), b = pr.at(.045f * h, .2f * h), c = pr.at(0, .31f * h); fillPoly({a, b, c}, hx(0xF8E1C0)); P2 e = pr.at(0, -.2f * h); sFill(rrRot(e.x, e.y, .09f * h, .05f * h, .015f * h, .75f), hx(0xF9A8C0)); }
+        float gx = X(1.12f), gy = Y(.55f), gR = .17f * h, rot = tt * 1.2f;
+        for (int i = 0; i < 8; i++) { float a = rot + i * PI / 4; sFill(rrRot(gx + std::cos(a) * gR * .95f, gy + std::sin(a) * gR * .95f, .08f * h, .1f * h, .02f * h, a + PI / 2), hx(0x353AA5)); }
+        circle(gx, gy, gR * .88f, hx(0x353AA5)); circle(gx, gy, gR * .46f, hx(0xEEF0FF)); circle(gx, gy, gR * .24f, hx(0x353AA5));
+        break; }
+    case 5: {   // Typing Game: lavender gamepad + floating keycaps + sparkles
+        float cx = X(.85f), cy = Y(.64f); Col b0 = hx(0xE3D6FF), b1 = hx(0xA487EE), dk = hx(0x5B3FA8), dk2 = hx(0x3E2A7E), sh0 = A(hx(0x2A0F66), .4f), rim = A(hx(0x6B3FC8), .45f);
+        Shape gl = rrRot(cx - .37f * h, cy + .22f * h, .27f * h, .36f * h, .12f * h, .28f), gr = rrRot(cx + .37f * h, cy + .22f * h, .27f * h, .36f * h, .12f * h, -.28f);
+        sShadow(gl, 0, .03f * h, sh0); sShadow(gr, 0, .03f * h, sh0); sFillV(gl, b0, b1); sFillV(gr, b0, b1); sStroke(gl, 1.2f * s, rim); sStroke(gr, 1.2f * s, rim);
+        Shape body = rrRot(cx, cy, 1.0f * h, .5f * h, .23f * h, 0); sShadow(body, 0, .04f * h, sh0); sFillV(body, b0, b1); sStroke(body, 1.4f * s, rim);
+        sFill(rrRot(cx, cy - .17f * h, .78f * h, .05f * h, .025f * h, 0), A(WHITE, .35f));
+        float dx0 = cx - .31f * h, dy0 = cy - .01f * h;   // D-pad
+        sFill(rrRot(dx0, dy0, .17f * h, .055f * h, .015f * h, 0), dk); sFill(rrRot(dx0, dy0, .055f * h, .17f * h, .015f * h, 0), dk);
+        const uint32_t bc[4] = {0x34D399, 0xFBBF24, 0xF43F5E, 0x60A5FA}; const float bdx[4] = {0, .07f, 0, -.07f}, bdy[4] = {-.07f, 0, .07f, 0};
+        for (int i = 0; i < 4; i++) { float bxp = cx + .31f * h + bdx[i] * h, byp = cy - .01f * h + bdy[i] * h; circle(bxp, byp, .036f * h, hx(bc[i])); circle(bxp - .01f * h, byp - .01f * h, .012f * h, A(WHITE, .5f)); }
+        for (int i = 0; i < 2; i++) { float sxp = cx + (i ? .13f : -.13f) * h, syp = cy + .12f * h; circle(sxp, syp, .075f * h, dk); circle(sxp, syp, .05f * h, dk2); circle(sxp - .012f * h, syp - .012f * h, .018f * h, A(WHITE, .35f)); }
+        sFill(rrRot(cx, cy - .08f * h, .22f * h, .06f * h, .02f * h, 0), dk);
+        const char* KL = "SADLB"; const float kx[5] = {.85f, .42f, 1.28f, 1.5f, .28f}, ky[5] = {.13f, .3f, .26f, .58f, .8f}, ka[5] = {0, -.35f, .35f, .5f, -.4f};
+        for (int i = 0; i < 5; i++) {
+            float bobv = std::sin(tt * 3.f + i * 1.3f) * .02f * h; Shape k = rrRot(X(kx[i]), Y(ky[i]) + bobv, .2f * h, .2f * h, .045f * h, ka[i]);
+            sShadow(k, 0, .03f * h, sh0); sFillV(k, WHITE, hx(0xD7C8FF)); sStroke(k, 1.2f * s, A(hx(0x6B3FC8), .35f)); text(std::string(1, KL[i]), X(kx[i]), Y(ky[i]) + bobv, h * .13f, hx(0x6B2FB8), 1, 1);
+        }
+        const float sxs[3] = {1.38f, .2f, .92f}, sys[3] = {.16f, .5f, .94f};
+        for (int i = 0; i < 3; i++) sparkle(X(sxs[i]), Y(sys[i]), (.07f + .02f * std::sin(tt * 5.f + i)) * h * 1.3f, hx(0xFFD23F));
+        break; }
+    }
+    gClip = old;
+    shapeStroke(tile, 2.6f * s, solidFn(A(mixc(hx(BOT[kind]), hx(0x0B1020), .5f), .9f)));   // darker bezel rim
+    gClip = &tile; fillRect(tx0 + 8 * s, ty0 + 3.2f * s, tw0 - 16 * s, 1.2f * s, A(WHITE, .3f)); gClip = old;
+}
+
+// ---- minimal action cards (animate only when hovered / clicked) ----
+static void createCard(float x, float y, float w, float h, float tt, float hv, float act) {
+    const float s = SC; const Shape& sh = shapeRR(x, y, w, h, 14 * s); CardStyle st;
+    st.top = hx(0x6B4E16, .68f); st.bot = hx(0x2E1F08, .82f); st.border = hx(0xFACC15, .45f); st.hot = hx(0xFDE68A, .8f); st.ambient = hx(0xFACC15); st.ambK = .10f * hv; st.gloss = .05f; st.hairline = false;
+    drawCard(sh, st, hv, hv > .02f ? std::fmod(gT * 1.2f, 1.f) : 0.f);
+    const Shape* old = gClip; gClip = &sh;
+    float cx = x + w / 2, cy = y + h * .34f, R = std::min(w * .17f, h * .23f); Col dk = hx(0xFDE68A);
+    if (act > .02f) for (int k = 0; k < 2; k++) { float p = std::fmod(tt * .8f + k * .5f, 1.f); ringC(cx, cy, R * (1.05f + .9f * p), 1.3f * s, A(dk, .35f * (1 - p) * std::min(act, 1.f))); }
+    circle(cx, cy, R, A(hx(0x38BDF8), .30f)); ringC(cx, cy, R, 2.2f * s, hx(0x7DD3FC));
+    float rx = R * (.45f + .3f * (.5f + .5f * std::sin(tt * 2.2f - 1.5708f)));
+    static std::vector<P2> e; e.clear(); for (int i = 0; i <= 28; i++) { float a = i * 2 * PI / 28; e.push_back({cx + rx * std::cos(a), cy + R * std::sin(a)}); }
+    polyline(e, 1.4f * s, A(hx(0xA7F3D0), .9f)); line(cx - R, cy, cx + R, cy, 1.4f * s, A(hx(0xFDE68A), .9f), false);
+    for (float lat : {-.5f, .5f}) { float hw = std::sqrt(1 - lat * lat) * R; line(cx - hw, cy + lat * R, cx + hw, cy + lat * R, 1.2f * s, A(hx(0xFDBA74), .8f), false); }
+    float br = R * .46f, bx = cx + R * .84f, by = cy + R * .8f, ang = 0.0f;
+    circle(bx, by, br + 2.4f * s, hx(0xFACC15)); circle(bx, by, br, hx(0x22C55E));
+    for (int k = 0; k < 2; k++) { float a = ang + k * PI / 2; line(bx - std::cos(a) * br * .55f, by - std::sin(a) * br * .55f, bx + std::cos(a) * br * .55f, by + std::sin(a) * br * .55f, 2.2f * s, WHITE); }
+    gClip = old;
+    text("Online Test", x + w / 2, y + h - 24 * s, FS(15.f), hx(0xFEF3C7), 0, 1, w - 10 * s);
+}
+static void miniFlag(float px, float py, float cs, float tt) {
+    for (int c = 0; c < 3; c++) for (int r = 0; r < 2; r++) {
+        float w0 = 1.6f * SC * std::sin(tt * 6.f + c * .9f) * (c + 1) / 3.f, w1 = 1.6f * SC * std::sin(tt * 6.f + (c + 1) * .9f) * (c + 2) / 3.f; Col col = ((c + r) % 2) ? hx(0x111827) : WHITE;
+        fillPoly({{px + c * cs, py + r * cs + w0}, {px + (c + 1) * cs, py + r * cs + w1}, {px + (c + 1) * cs, py + (r + 1) * cs + w1}, {px + c * cs, py + (r + 1) * cs + w0}}, col);
+    }
+}
+static void raceCard(float x, float y, float w, float h, float tt, float hv, float act) {
+    (void)act; const float s = SC; const Shape& sh = shapeRR(x, y, w, h, 14 * s); CardStyle st;
+    st.top = hx(0x6E2C12, .68f); st.bot = hx(0x2E1208, .82f); st.border = hx(0xFB923C, .45f); st.hot = hx(0xFDBA74, .8f); st.ambient = hx(0xFB923C); st.ambK = .10f * hv; st.gloss = .05f; st.hairline = false;
+    drawCard(sh, st, hv, hv > .02f ? std::fmod(gT * 1.2f + .5f, 1.f) : 0.f);
+    const Shape* old = gClip; gClip = &sh;
+    float ry = y + h * .48f, rx0 = x + 12 * s, rx1 = x + w - 12 * s; float flagX = x + w - 24 * s;
+    fillRR(rx0, ry, rx1 - rx0, 5 * s, 2.5f * s, A(hx(0x94A3B8), .45f));
+    float off = std::fmod(tt * 40.f * s, 12 * s);
+    for (float dx = -off; dx < rx1 - rx0 - 8 * s; dx += 12 * s) { float a = rx0 + 4 * s + std::max(dx, 0.f), b = rx0 + 4 * s + dx + 6 * s; if (b > a && b < rx1 - 4 * s) line(a, ry + 2.5f * s, b, ry + 2.5f * s, 1.1f * s, hx(0xFDE047, .9f), false); }
+    float p = std::fmod(tt * .34f, 1.f), carW = 24 * s, carH = 9.5f * s, cx = lerpf(rx0 + 2 * s, flagX - carW - 6 * s, p), al = p > .88f ? (1 - p) / .12f : 1.f, cy = ry - carH + 3 * s;
+    fillRRGrad(cx, cy + 3 * s, carW, carH - 3 * s, 4 * s, A(hx(0xFB7185), al), A(hx(0xE11D48), al)); fillRRGrad(cx + carW * .22f, cy, carW * .5f, carH * .55f, 3.5f * s, A(hx(0xFDA4AF), al), A(hx(0xFB7185), al));
+    fillRR(cx + carW * .3f, cy + 1.6f * s, carW * .34f, carH * .32f, 1.6f * s, A(hx(0x7DD3FC), .95f * al));
+    for (int k = 0; k < 2; k++) { float wx = cx + carW * (k ? .76f : .24f), wy = cy + carH + .5f * s; circle(wx, wy, 2.7f * s, A(hx(0x111827), al)); float a = tt * 16.f; line(wx - std::cos(a) * 2 * s, wy - std::sin(a) * 2 * s, wx + std::cos(a) * 2 * s, wy + std::sin(a) * 2 * s, 1.f * s, A(WHITE, .8f * al), false); }
+    line(flagX, ry + 5 * s, flagX, ry - 21 * s, 1.6f * s, hx(0xFFF7ED)); miniFlag(flagX, ry - 21 * s, 4.4f * s, tt);
+    gClip = old;
+    text("Typing Race", x + w / 2, y + h - 35 * s, FS(15.f), WHITE, 0, 1, w - 10 * s); text("Arena", x + w / 2, y + h - 14 * s, FS(15.f), WHITE, 0, 1, w - 10 * s);
+}
+
+// ---- calm glass cards + minimal outline icons (target dashboard look) ----
+static void tintCard(float x, float y, float w, float h, float r, Col top, Col bot, Col border) {
+    const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st;
+    st.top = top; st.bot = bot; st.border = border; st.hot = border; st.ambient = hx(0, 0); st.ambK = 0.f; st.gloss = .05f; st.hairline = false;
+    drawCard(sh, st, 0.f, 0.0f);
+}
+static void statGlass(float x, float y, float w, float h, float r, float hvv) {   // STREAK / TOTAL HOURS / TESTS base
+    const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st;
+    st.top = hx(0x182235, .78f); st.bot = hx(0x0F172A, .84f); st.border = hx(0xFFFFFF, .14f); st.hot = hx(0xFFFFFF, .30f);
+    st.ambient = hx(0, 0); st.ambK = 0.f; st.bw = 1.2f; st.gloss = .05f; st.hairline = false;
+    drawCard(sh, st, hvv, 0.f);
+}
+static void iconFlame(float cx, float cy, float u, Col c) {
+    static std::vector<P2> outerN, innerN, tmp; static bool init = false;   // symmetric teardrop built once, transformed into a reused scratch buffer
+    if (!init) {
+        init = true; const int N = 20;
+        auto build = [&](std::vector<P2>& out, float k, float oy) {
+            auto hw = [&](float v) { return .62f * std::sin(PI * std::pow(v, 1.5f)); };
+            out.clear();
+            for (int i = 0; i <= N; i++) { float v = (float)i / N; out.push_back({hw(v) * k, (-1.f + 2.f * v) * k + oy}); }
+            for (int i = N - 1; i >= 1; i--) { float v = (float)i / N; out.push_back({-hw(v) * k, (-1.f + 2.f * v) * k + oy}); }
+        };
+        build(outerN, 1.f, 0.f); build(innerN, .5f, .42f);
+    }
+    tmp.clear(); for (const P2& q : outerN) tmp.push_back({cx + q.x * u, cy + q.y * u});
+    fillPoly(tmp, A(c, .22f)); tmp.push_back(tmp.front()); polyline(tmp, 1.8f * SC, c);
+    tmp.clear(); for (const P2& q : innerN) tmp.push_back({cx + q.x * u, cy + q.y * u});
+    fillPoly(tmp, hx(0xFDE68A));
+}
+static void iconClock(float cx, float cy, float u, Col c) {
+    const float s = SC; ringC(cx, cy, u, 1.8f * s, c);
+    line(cx, cy, cx, cy - u * .55f, 1.6f * s, c); line(cx, cy, cx + u * .42f, cy + u * .26f, 1.6f * s, c);
+}
+static void iconChecklist(float cx, float cy, float u, Col c) {
+    const float s = SC;
+    for (int i = 0; i < 3; i++) {
+        float ry = cy + (i - 1) * u * .72f, bx = cx - u * .95f;
+        strokeRR(bx, ry - u * .17f, u * .34f, u * .34f, 1.6f * s, 1.3f * s, c);
+        line(cx - u * .38f, ry, cx + u, ry, 1.5f * s, c);
+    }
+}
+
+// ---- hero badges (streak / hours): large, redesigned ----
+[[maybe_unused]] static void streakBadge(int n, float cx, float cy, float R, float t) {
+    const float s = SC; radial(cx, cy, R * 2.3f, hx(0xFB7185), .32f);
+    circle(cx, cy, R, A(hx(0x3B0213), .35f)); ringC(cx, cy, R, 2.4f * s, A(WHITE, .28f));
+    int target = n < 7 ? 7 : n < 14 ? 14 : n < 30 ? 30 : 100; float frac = clampf((float)n / target, 0, 1);
+    if (frac > .01f) {
+        annulus(cx, cy, R - 1.3f * s, R + 1.3f * s, -PI / 2, -PI / 2 + frac * 2 * PI, [&](float a) { return mixc(hx(0xFDE68A), WHITE, clampf((a + PI / 2) / std::max(frac * 2 * PI, .01f), 0, 1)); });
+        float ea = -PI / 2 + frac * 2 * PI; radial(cx + std::cos(ea) * R, cy + std::sin(ea) * R, R * .35f, WHITE, .55f); circle(cx + std::cos(ea) * R, cy + std::sin(ea) * R, 2.4f * s, WHITE);
+    }
+    streakIcon(n, cx, cy + R * .06f, R * .52f, t);
+}
+[[maybe_unused]] static void hoursDial(float cx, float cy, float R, float t, float frac) {
+    const float s = SC; radial(cx, cy, R * 2.4f, hx(0xBEF264), .26f + .08f * std::sin(t * 2));
+    circle(cx, cy, R, A(hx(0x1A2E05), .38f)); ringC(cx, cy, R, 2.4f * s, A(WHITE, .25f));
+    annulus(cx, cy, R - 1.5f * s, R + 1.5f * s, -PI / 2, -PI / 2 + frac * 2 * PI, [&](float a) { return mixc(hx(0xECFCCB), WHITE, clampf((a + PI / 2) / (frac * 2 * PI), 0, 1)); });
+    for (int i = 0; i < 60; i++) { float a = i * PI / 30 - PI / 2, maj = i % 5 == 0; line(cx + std::cos(a) * R * (maj ? .72f : .8f), cy + std::sin(a) * R * (maj ? .72f : .8f), cx + std::cos(a) * R * .88f, cy + std::sin(a) * R * .88f, maj ? 1.5f * s : 1.f * s, A(WHITE, maj ? .85f : .4f), false); }
+    float sa = t * 1.3f; annulus(cx, cy, R * .3f, R * .66f, sa, sa + 1.4f, [&](float a) { return A(hx(0xF7FEE7), (a - sa) / 1.4f * .28f); });
+    float as = t * 2.4f - PI / 2, am = t * .4f - PI / 2, ah = t * .035f - PI / 2, lw = std::max(1.6f, .06f * R);
+    line(cx, cy, cx + std::cos(ah) * R * .34f, cy + std::sin(ah) * R * .34f, lw * 1.5f, WHITE); line(cx, cy, cx + std::cos(am) * R * .52f, cy + std::sin(am) * R * .52f, lw * 1.1f, WHITE);
+    line(cx, cy, cx + std::cos(as) * R * .66f, cy + std::sin(as) * R * .66f, lw * .75f, hx(0xFDE047)); circle(cx, cy, R * .08f, hx(0xFDE047));
+    float oa = t * .9f; float px = cx + std::cos(oa) * R * 1.22f, py = cy + std::sin(oa) * R * 1.22f; radial(px, py, R * .5f, WHITE, .4f); circle(px, py, 2.2f * s, WHITE);
+}
+
+
+// ============================================================================
+//  Unified Live Telemetry & Keymap Deck Adapters (zero hard-coded fake data)
+// ============================================================================
+static const float WIDE_FLEX[4] = {1.f, 1.35f, 1.65f, 1.95f};
+struct Stats { float wpm = 0, peak = 0, ks = 0, kpm = 0, clean = 0, acc = 0, gross = 0, cons = 0, err = 0; };
+static const char* SUBTITLE[2] = {"English typing velocity, rhythm & keymap diagnostics", "Hindi typing velocity, rhythm & keymap diagnostics"};
+static const float CURVE_X[8] = {0, 85, 170, 255, 340, 425, 510, 600};
+
+static std::vector<TypingBackend::PracticeDay> DAYS;
+static const char* MONTHS[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+static void buildLayouts() {
+    TypingBackend::loadAllPersistent();
+}
+static void buildCalendar() {
+    DAYS = TypingBackend::buildCalendar50();
+}
+static int trailingStreak() {
+    int s = 0;
+    for (int i = (int)DAYS.size() - 1; i >= 0 && DAYS[i].done; i--) s++;
+    return s;
+}
+
+// ============================================================================
+//  UI state
+// ============================================================================
+enum {
+    ID_PROFILE = 95, ID_PROFILE_BTN = 96,
+    ID_MODE = 100, ID_SOLID = 120, ID_LANG = 130, ID_RANGE = 140, ID_SHIFTBTN = 150, ID_VIEWALL = 160, ID_HOURS = 161,
+    ID_TESTS = 162, ID_RECALL = 163, ID_REVIEW = 170, ID_BAR = 200, ID_CALCLOSE = 250, ID_CALBLOCK = 251, ID_CAL = 300, ID_KEY = 1000
+};
+struct Hit { SDL_FRect r; int id; };
+static std::vector<Hit> hits;
+static void addHit(int id, float x, float y, float w, float h) { hits.push_back({{x, y, w, h}, id}); }
+static int topHit(float mx, float my) {
+    for (int i = (int)hits.size() - 1; i >= 0; --i) { const SDL_FRect& r = hits[i].r; if (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h) return hits[i].id; }
+    return -1;
+}
+static float mx = -9999, my = -9999; static bool mouseDown = false;
+static int hoverId = -1, prevHover = -1, pressedId = -1;
+static std::unordered_map<int, float> hovA;
+static float hv(int id) { return hovA[id]; }
+
+static int  lang = 0, range = 0;
+static bool shiftOn = false, calOpenT = false;
+static float langPos = 0, rangePos = 0, shiftAnim = 0, calOpen = 0;
+static Stats cur;
+static float curY[8] = {88,88,88,88,88,88,88,88};
+static float accCurveY[8] = {88,88,88,88,88,88,88,88};
+static TypingBackend::HomeStats gLiveHS;
+static float barAnimClock = 0, curveClock = 0;
+static int   inspId = ID_KEY + 2 * 20 + 4;
+static float iAcc = 0, iWpm = 0, iErr = 0;
+struct ModeDef { const char* title; const char* sub; uint32_t titleCol; uint32_t glow; };
+static const ModeDef MODES[6] = {
+    {"Instant Sprint", "Jump straight into fast typing", 0x0E7490, 0x38D6F5}, {"Typing Test", "Standard speed benchmark", 0x047857, 0x34D399},
+    {"Learn Typing", "Row-wise muscle memory", 0xB45309, 0xFBBF24},           {"Practice for Exam", "Strict exam simulation", 0xBE123C, 0xFB7185},
+    {"Custom Typing Test", "Practice your own text", 0x4338CA, 0x818CF8},    {"Typing Game", "Reflex & burst arcade", 0x7E22CE, 0xC084FC}};
+static float toastTimer = 0, toastShow = 0; static std::string toastMsg;
+static float modeAct[6] = {}, modeT[6] = {}, modeClick[6] = {}, dualAct[2] = {}, dualT[2] = {}, dualClick[2] = {};   // icons animate only when active
+static SDL_Texture* gamePanelTex = nullptr; static int gamePanelW = 0, gamePanelH = 0;
+static SDL_FRect gamePanelRect{0, 0, 0, 0};
+static SDL_Texture* midPanelTex = nullptr; static int midPanelW = 0, midPanelH = 0;
+static SDL_FRect midPanelRect{0, 0, 0, 0};
+static SDL_Texture* rightPanelTex = nullptr; static int rightPanelW = 0, rightPanelH = 0;
+static SDL_FRect rightPanelRect{0, 0, 0, 0};
+static bool gReviewEmbedded = false, gReviewPtrCaptured = false;
+static int gReviewPx = 0, gReviewPy = 0, gReviewPw = 0, gReviewPh = 0;
+// Compute the embedded Review panel pixel rect inside the unified mid+right game panel area.
+static void hudReviewPanelGeom(int fw, int fh, int& px, int& py, int& pw, int& ph) {
+    float w = std::max(1, fw), h = std::max(1, fh);
+    float s = clampf(std::min(w / 1280.f, h / 720.f), 0.45f, 4.f);
+    float padX = 20 * s, padY = 14 * s, gap = 18 * s;
+    float fr = (w - 2 * padX - 2 * gap) / 3.f;
+    float w1 = fr * .72f, w2 = fr * 1.33f, w3 = fr * .95f;
+    float x1 = padX, x2 = x1 + w1 + gap, x3 = x2 + w2 + gap, y0 = padY, Hc = h - 2 * padY;
+    float gx = x2, gy = y0, gw = (x3 + w3) - x2, gh = Hc;
+    px = (int)std::lround(gx + 2 * s);
+    py = (int)std::lround(gy + 2 * s);
+    pw = std::max(64, (int)std::lround(gw - 4 * s));
+    ph = std::max(64, (int)std::lround(gh - 4 * s));
+}
+static void closeEmbeddedReview() {
+    if (gReviewEmbedded && ReviewPage::Embed::isOpen()) ReviewPage::Embed::close();
+    gReviewEmbedded = false;
+    gReviewPtrCaptured = false;
+}
+static bool gamePanelOpen() { return TypingArcade::Embed::isOpen() || LearnTyping::Embed::isOpen() || TestHistoryPage::Embed::isOpen(); }
+static void closeActivePanel() {
+    if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+    if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+    if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
+    if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+    if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+    if (TypingTestSetup::isOpen()) TypingTestSetup::close();
+    if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+    if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+    closeEmbeddedReview();
+}
+
+template <typename DrawFn>
+static void drawRoundedTargetPanel(SDL_Texture*& tex, int& tw, int& th, const SDL_FRect& rect,
+                                   Col border, float s, DrawFn drawFn) {
+    float gx = rect.x, gy = rect.y, gw = rect.w, gh = rect.h;
+    float r = 16 * s, inset = 2 * s;
+    const Shape& outerSh = shapeRR(gx, gy, gw, gh, r);
+    shapeGlow(outerSh, 22 * s, hx(0x000000), .52f, 6 * s);
+    flushGeom();
+    int pw = std::max(64, (int)std::lround(gw - 2 * inset));
+    int ph = std::max(64, (int)std::lround(gh - 2 * inset));
+    if (!tex || tw != pw || th != ph) {
+        if (tex) SDL_DestroyTexture(tex);
+        tex = SDL_CreateTexture(REN, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, pw, ph);
+        tw = pw; th = ph;
+        if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    }
+    if (!tex) return;
+    SDL_SetRenderTarget(REN, tex);
+    SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderClipRect(REN, nullptr);
+    SDL_SetRenderScale(REN, 1.f, 1.f);
+    SDL_SetRenderDrawColor(REN, 8, 10, 28, 255);
+    SDL_RenderClear(REN);
+    bool keepOpen = drawFn(pw, ph);
+    SDL_SetRenderTarget(REN, nullptr);
+    SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderClipRect(REN, nullptr);
+    SDL_SetRenderScale(REN, 1.f, 1.f);
+    if (keepOpen) {
+        float ix = std::round(gx + inset), iy = std::round(gy + inset);
+        float iw = (float)pw, ih = (float)ph;
+        const Shape& innerSh = shapeRR(ix, iy, iw, ih, std::max(2.f, r - inset));
+        drawTexturedShape(tex, innerSh, ix, iy, iw, ih, gA);
+        sStroke(outerSh, 1.6f * s, border);
+        flushGeom();
+    }
+}
+static void showToast(const std::string& m) { toastMsg = m; toastTimer = 2.2f; }
+static void resetInspect() { inspId = ID_KEY + 2 * 20 + 4; }
+
+static void openEmbeddedReview(const TypingBackend::SessionResult& sr) {
+    int fw = 1280, fh = 720;
+    SDL_GetRenderOutputSize(REN, &fw, &fh);
+    int px = 0, py = 0, pw = 0, ph = 0;
+    hudReviewPanelGeom(fw, fh, px, py, pw, ph);
+    ReviewPage::Embed::open(WIN, REN, pw, ph, sr, true, true, px, py);
+    gReviewEmbedded = true;
+    gReviewPtrCaptured = false;
+    gReviewPx = px; gReviewPy = py; gReviewPw = pw; gReviewPh = ph;
+}
+
+static void openReviewById(uint64_t sid) {
+    const TypingBackend::SessionResult* sr = TypingBackend::findSessionById(sid);
+    if (!sr) {
+        showToast("Session details unavailable");
+        return;
+    }
+    closeActivePanel();
+    calOpenT = false;
+    openEmbeddedReview(*sr);
+}
+
+static void activate(int id) {
+    if (gReviewEmbedded && ReviewPage::Embed::isOpen()) closeEmbeddedReview();
+    if (id == ID_PROFILE || id == ID_PROFILE_BTN) {
+        if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
+        if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+        if (TypingTestSetup::isOpen()) TypingTestSetup::close();
+        if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!ProfilePage::Embed::isOpen()) {
+            int mw = std::max(260, (int)std::lround(midPanelRect.w > 0 ? midPanelRect.w - 4 * SC : W * 0.42f));
+            int mh = std::max(240, (int)std::lround(midPanelRect.h > 0 ? midPanelRect.h - 4 * SC : H - 28 * SC));
+            int rw = std::max(240, (int)std::lround(rightPanelRect.w > 0 ? rightPanelRect.w - 4 * SC : W * 0.30f));
+            int rh = std::max(240, (int)std::lround(rightPanelRect.h > 0 ? rightPanelRect.h - 4 * SC : H - 28 * SC));
+            TypingBackend::HomeStats hs0 = TypingBackend::computeHomeStats(0, TypingBackend::TimeRange::ALL);
+            TypingBackend::HomeStats hs1 = TypingBackend::computeHomeStats(1, TypingBackend::TimeRange::ALL);
+            int pk = std::max((int)std::lround(hs0.peakWpm), (int)std::lround(hs1.peakWpm));
+            int tcnt = (int)TypingBackend::allSavedSessions().size();
+            int accAvg = tcnt > 0 ? (int)std::lround((hs0.testCount > 0 && hs1.testCount > 0) ? (hs0.avgAcc + hs1.avgAcc) * 0.5f : (hs0.testCount > 0 ? hs0.avgAcc : hs1.avgAcc)) : 0;
+            ProfilePage::Embed::syncFromHud("", pk, accAvg, hs0.streakDays, tcnt);
+            ProfilePage::Embed::open(WIN, REN, mw, mh, rw, rh);
+            showToast("Profile opened");
+        } else {
+            ProfilePage::Embed::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id == ID_MODE) {
+        closeActivePanel();
+        modeClick[0] = 1.5f;
+        int fw = 1280, fh = 720;
+        SDL_GetRenderOutputSize(REN, &fw, &fh);
+        InstantSprint::Embed::open(WIN, REN, fw, fh, ProfilePage::Embed::userName());
+        showToast("Instant Sprint opened");
+    }
+    else if (id == ID_MODE + 1) {
+        modeClick[1] = 1.5f;
+        if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+        if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+        if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!TypingTestSetup::isConfigOpen()) {
+            float totalRightW = (midPanelRect.w > 0 && rightPanelRect.w > 0)
+                ? ((rightPanelRect.x + rightPanelRect.w) - midPanelRect.x)
+                : (W * 0.72f);
+            float gpx = 18.f * SC;
+            int eqW = std::max(260, (int)std::lround((totalRightW - gpx) * 0.5f - 4 * SC));
+            int eqH = std::max(240, (int)std::lround(midPanelRect.h > 0 ? midPanelRect.h - 4 * SC : H - 28 * SC));
+            TypingTestSetup::open(WIN, REN, eqW, eqH, eqW, eqH, ProfilePage::Embed::userName(), "typing-test");
+            showToast("Typing Test setup opened");
+        } else {
+            TypingTestSetup::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id == ID_MODE + 2) {
+        modeClick[2] = 1.5f;
+        if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+        if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+        if (TypingTestSetup::isOpen()) TypingTestSetup::close();
+        if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!LearnTyping::Embed::isOpen()) {
+            int pw = std::max(320, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w : W * 0.68f));
+            int ph = std::max(240, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h : H - 28 * SC));
+            LearnTyping::Embed::open(WIN, REN, pw, ph, (int)W, (int)H, ProfilePage::Embed::userName());
+            showToast("Learn Typing opened");
+        } else if (!LearnTyping::Embed::inMenu()) {
+            LearnTyping::Embed::close();
+            int pw = std::max(320, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w : W * 0.68f));
+            int ph = std::max(240, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h : H - 28 * SC));
+            LearnTyping::Embed::open(WIN, REN, pw, ph, (int)W, (int)H, ProfilePage::Embed::userName());
+        } else {
+            LearnTyping::Embed::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id == ID_MODE + 3) {
+        modeClick[3] = 1.5f;
+        if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+        if (TypingTestSetup::isConfigOpen()) TypingTestSetup::close();
+        if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!ExamConfig::Embed::isOpen()) {
+            float totalRightW = (midPanelRect.w > 0 && rightPanelRect.w > 0)
+                ? ((rightPanelRect.x + rightPanelRect.w) - midPanelRect.x)
+                : (W * 0.72f);
+            float gpx = 18.f * SC;
+            int eqW = std::max(260, (int)std::lround((totalRightW - gpx) * 0.5f - 4 * SC));
+            int eqH = std::max(240, (int)std::lround(midPanelRect.h > 0 ? midPanelRect.h - 4 * SC : H - 28 * SC));
+            ExamConfig::Embed::open(WIN, REN, eqW, eqH, ProfilePage::Embed::userName());
+            showToast("Practice for Exam opened");
+        } else {
+            ExamConfig::Embed::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id == ID_MODE + 4) {
+        modeClick[4] = 1.5f;
+        if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
+        if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+        if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+        if (TypingTestSetup::isOpen()) TypingTestSetup::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!CustomTypingConfig::isOpen()) {
+            int mw = std::max(260, (int)std::lround(midPanelRect.w > 0 ? midPanelRect.w - 4 * SC : W * 0.42f));
+            int mh = std::max(240, (int)std::lround(midPanelRect.h > 0 ? midPanelRect.h - 4 * SC : H - 28 * SC));
+            CustomTypingConfig::open(WIN, REN, mw, mh);
+            showToast("Custom Typing Test setup opened");
+        } else {
+            CustomTypingConfig::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id == ID_MODE + 5) {
+        modeClick[5] = 1.5f;
+        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
+        if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
+        if (TypingTestSetup::isOpen()) TypingTestSetup::close();
+        if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
+        if (OnlineTestHub::isFullscreenOpen()) OnlineTestHub::close();
+        if (!TypingArcade::Embed::isOpen()) {
+            int pw = std::max(320, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w : W * 0.68f));
+            int ph = std::max(240, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h : H - 28 * SC));
+            TypingArcade::Embed::open(REN, pw, ph, (int)W, (int)H, ProfilePage::Embed::userName());
+            showToast("Typing Arcade opened");
+        } else if (!TypingArcade::Embed::inHub()) {
+            TypingArcade::Embed::close();
+            int pw = std::max(320, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w : W * 0.68f));
+            int ph = std::max(240, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h : H - 28 * SC));
+            TypingArcade::Embed::open(REN, pw, ph, (int)W, (int)H, ProfilePage::Embed::userName());
+        } else {
+            TypingArcade::Embed::close();
+            showToast("Returned to Home");
+        }
+    }
+    else if (id >= ID_MODE && id < ID_MODE + 5) {
+        closeActivePanel();
+        modeClick[id - ID_MODE] = 1.5f; showToast(std::string("Launching ") + MODES[id - ID_MODE].title + "...");
+    }
+    else if (id == ID_SOLID) {
+        closeActivePanel();
+        dualClick[0] = 1.5f;
+        int fw = 1280, fh = 720;
+        SDL_GetRenderOutputSize(REN, &fw, &fh);
+        OnlineTestHub::open(WIN, REN, fw, fh, ProfilePage::Embed::userName(), false, false);
+        showToast("Online Typing Test opened");
+    }
+    else if (id == ID_SOLID + 1) {
+        closeActivePanel();
+        dualClick[1] = 1.5f;
+        int fw = 1280, fh = 720;
+        SDL_GetRenderOutputSize(REN, &fw, &fh);
+        TypingRace::Embed::open(WIN, REN, fw, fh, ProfilePage::Embed::userName());
+        showToast("Typing Race Arena opened");
+    }
+    else if (id == ID_LANG || id == ID_LANG + 1) { lang = id - ID_LANG; resetInspect(); showToast(lang == 0 ? "Language: English" : "Language: Hindi"); }
+    else if (id >= ID_RANGE && id < ID_RANGE + 3) { range = id - ID_RANGE; static const char* n[3] = {"7D", "30D", "ALL"}; showToast(std::string("Telemetry range: ") + n[range]); }
+    else if (id == ID_SHIFTBTN) { shiftOn = !shiftOn; resetInspect(); showToast(shiftOn ? "Shift active" : "Shift off"); }
+    else if (id >= ID_KEY && id < ID_KEY + 100) {
+        int row = (id - ID_KEY) / 20, col = (id - ID_KEY) % 20;
+        const auto& rSpec = KeymapHeatmap::rowLayout(lang, shiftOn ? 1 : 0, row);
+        if (col >= 0 && col < (int)rSpec.size()) {
+            const auto& k = rSpec[(size_t)col];
+            if (k.shift) { shiftOn = !shiftOn; resetInspect(); showToast(shiftOn ? "Shift active" : "Shift off"); }
+            else {
+                inspId = id;
+                const auto& ks = KeymapHeatmap::persistentStat(lang, shiftOn ? 1 : 0, row, col);
+                if (ks.hasData()) showToast(fmt("Key \"%s\": %d%% Acc | %lu hits | %lu err", k.label.c_str(), ks.acc(), (unsigned long)ks.hits, (unsigned long)ks.errors));
+                else showToast(fmt("Key \"%s\": Untyped yet (%s%s)", k.label.c_str(), lang ? "HI" : "EN", shiftOn ? " + Shift" : ""));
+            }
+        }
+    }
+    else if (id == ID_VIEWALL) { DAYS = TypingBackend::buildCalendar50(); calOpenT = true; }
+    else if (id == ID_CALCLOSE) calOpenT = false;
+    else if (id == ID_HOURS) showToast(fmt("Total Practice Time: %.1f hours", gLiveHS.totalHours));
+    else if (id == ID_TESTS || id == ID_RECALL) {
+        if (TestHistoryPage::Embed::isOpen()) {
+            TestHistoryPage::Embed::close();
+            showToast("Returned to Home");
+        } else {
+            closeActivePanel();
+            int pw = std::max(320, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w - 4 * SC : W * 0.68f));
+            int ph = std::max(240, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h - 4 * SC : H - 28 * SC));
+            TestHistoryPage::Embed::open(WIN, REN, pw, ph);
+            showToast("All Test History opened");
+        }
+    }
+    else if (id >= ID_REVIEW && id < ID_REVIEW + 10) {
+        int ri = id - ID_REVIEW;
+        const auto& recs = TestHistoryPage::Embed::records();
+        if (ri >= 0 && ri < (int)recs.size()) {
+            openReviewById(recs[(size_t)ri].sessionId);
+        }
+    }
+    else if (id >= ID_CAL && id < ID_CAL + 100) {
+        int di = id - ID_CAL;
+        if (di >= 0 && di < (int)DAYS.size()) {
+            showToast(DAYS[(size_t)di].done ? fmt("%02d %s %d: Active practice day", DAYS[di].day, MONTHS[DAYS[di].month], DAYS[di].year)
+                                             : fmt("%02d %s %d: No activity recorded", DAYS[di].day, MONTHS[DAYS[di].month], DAYS[di].year));
+        }
+    }
+}
+
+static float segWidth(const std::vector<std::string>& n, float px) { float w = 4 * SC; for (auto& s : n) w += textW(s, px) + 18 * SC + 2 * SC; return w - 2 * SC; }
+static void segDraw(float x, float y, const std::vector<std::string>& n, float pos, Col pill, int idBase, float px) {
+    float s = SC, th = 24 * s, gw = segWidth(n, px);
+    card(x, y, gw, th + 4 * s, (th + 4 * s) / 2, hx(0x131A2A, .92f), hx(0x334155, .9f), 1);
+    static std::vector<SDL_FRect> rc; rc.clear(); float tx = x + 2 * s;
+    for (auto& str : n) { float w = textW(str, px) + 18 * s; rc.push_back({tx, y + 2 * s, w, th}); tx += w + 2 * s; }
+    int i0 = std::min((int)pos, (int)n.size() - 1), i1 = std::min(i0 + 1, (int)n.size() - 1); float f = pos - i0;
+    float pxx = lerpf(rc[i0].x, rc[i1].x, f), pw = lerpf(rc[i0].w, rc[i1].w, f);
+    fillRRGrad(pxx, y + 2 * s, pw, th, th / 2, mixc(pill, WHITE, .22f), pill); strokeRR(pxx, y + 2 * s, pw, th, th / 2, 1.f, A(WHITE, .4f));
+    for (size_t i = 0; i < n.size(); i++) {
+        float wgt = clampf(1.f - std::fabs(pos - (float)i), 0, 1);
+        text(n[i], rc[i].x + rc[i].w / 2, rc[i].y + th / 2, px, mixc(hx(0xC8D2E6), WHITE, wgt), 0, 1);
+        addHit(idBase + (int)i, rc[i].x, rc[i].y, rc[i].w, rc[i].h);
+    }
+}
+
+static void heatCols(const KeymapHeatmap::KeySpec& k, const KeymapHeatmap::KeyStats& ks, Col& fill, Col& brd, Col& tc) {
+    KeymapHeatmap::HeatPalette hp = KeymapHeatmap::heatColors(k.special, ks.hasData(), ks.acc());
+    fill = hx(hp.fill);
+    tc   = hx(hp.text);
+    brd  = mixc(fill, WHITE, .10f);
+}
+// dark translucent glass panel (matches the target dashboard): blends with the aurora/grid background behind it
+static void glassPanel(float x, float y, float w, float h, float r, Col ambient, float ambK) {
+    const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st;
+    st.top = hx(0x182235, .78f); st.bot = hx(0x0F172A, .84f); st.border = hx(0xFFFFFF, .14f); st.hot = hx(0xFFFFFF, .3f);
+    st.ambient = ambient; st.ambK = ambK; st.bw = 1.2f; st.gloss = .06f; st.hairline = false; drawCard(sh, st, 0, 0);
+}
+
+// ============================================================================
+//  Background (matches e.html): #060510 base, 4 blurred aurora orbs drifting on a 14s ease-in-out alternate loop,
+//  plus the optional faint 42px cyber grid (radially masked). The grid is built once and cached; the orbs are a
+//  pre-baked gaussian mesh (the closed form of "radial-gradient + blur(125px)") re-used every frame.
+// ============================================================================
+static const bool kCyberGrid = false;  // target look: smooth gradient wash, no grid lines
+static void drawBackground(float s, float t) {
+    if (kCyberGrid) {
+        static float gSC = -1, gWd = -1, gHt = -1; static std::vector<SDL_Vertex> gv; static std::vector<int> gi;
+        if (gSC != s || gWd != W || gHt != H) {
+            gSC = s; gWd = W; gHt = H; gv.clear(); gi.clear();
+            float step = 42 * s, cxm = W / 2, cym = H / 2, rad = std::hypot(W, H) / 2; const int seg = 24;
+            auto mask = [&](float px, float py) { float d = std::hypot(px - cxm, py - cym) / rad; return d <= .35f ? 1.f : d >= .88f ? 0.f : (.88f - d) / .53f; };
+            auto quad = [&](P2 a, P2 b, P2 c, P2 d, float a0, float a1) {
+                int base = (int)gv.size(); gv.push_back(vtx(a.x, a.y, hx(0xFFFFFF, .028f * a0))); gv.push_back(vtx(b.x, b.y, hx(0xFFFFFF, .028f * a0)));
+                gv.push_back(vtx(c.x, c.y, hx(0xFFFFFF, .028f * a1))); gv.push_back(vtx(d.x, d.y, hx(0xFFFFFF, .028f * a1))); tri(gi, base, base + 1, base + 2); tri(gi, base, base + 2, base + 3);
+            };
+            for (float gx = 0; gx <= W; gx += step) for (int k = 0; k < seg; k++) { float ya = H * k / seg, yb = H * (k + 1) / seg; quad({gx, ya}, {gx + 1, ya}, {gx + 1, yb}, {gx, yb}, mask(gx, ya), mask(gx, yb)); }
+            for (float gy = 0; gy <= H; gy += step) for (int k = 0; k < seg; k++) { float xa = W * k / seg, xb = W * (k + 1) / seg; quad({xa, gy}, {xa, gy + 1}, {xb, gy + 1}, {xb, gy}, mask(xa, gy), mask(xb, gy)); }
+        }
+        geomRaw(gv.data(), (int)gv.size(), gi.data(), (int)gi.size());   // one batched submission
+    }
+    static const int SEG = 32, NR = 6;                         // rings at 0.5, 1, ... 3 sigma
+    static const float RK[NR] = {.5f, 1.f, 1.5f, 2.f, 2.5f, 3.f};
+    static float cs[SEG], sn[SEG], RA[NR]; static std::vector<int> oidx; static bool init = false;
+    if (!init) {
+        init = true;
+        for (int i = 0; i < SEG; i++) { cs[i] = std::cos(2 * PI * i / SEG); sn[i] = std::sin(2 * PI * i / SEG); }
+        for (int r = 0; r < NR; r++) RA[r] = std::exp(-RK[r] * RK[r] / 2.f);
+        for (int i = 0; i < SEG; i++) tri(oidx, 0, 1 + i, 1 + (i + 1) % SEG);
+        for (int r = 0; r + 1 < NR; r++) for (int i = 0; i < SEG; i++) { int j = (i + 1) % SEG, a = 1 + r * SEG, b = 1 + (r + 1) * SEG; tri(oidx, a + i, b + i, b + j); tri(oidx, a + i, b + j, a + j); }
+    }
+    struct Orb { float cx, cy, size, op, delay; Col c; };
+    // target palette: deep plum-burgundy (left) -> midnight navy-indigo (centre) -> muted ocean-teal (right / lower-right)
+    const Orb orbs[5] = {{W * .20f, H * .32f, 1150, .62f, 0, hx(0x5A1838)}, {W * .56f, H * .74f, 1000, .55f, 6, hx(0x24407F)},
+                         {W * .90f, H * .82f, 1100, .60f, 3, hx(0x127585)},
+                         {W * .94f, H * .08f, 900, .50f, 9, hx(0x2D3A9E)},     // upper-right: muted indigo-blue / cyan-violet wash
+                         {W * .06f, H * .94f, 900, .50f, 4, hx(0x155E55)}};    // lower-left: muted emerald-teal / plum-indigo wash
+    static std::vector<SDL_Vertex> ov;
+    for (const Orb& o : orbs) {
+        float u = std::fmod((t + o.delay) / 14.f, 2.f); if (u > 1) u = 2 - u; u = u * u * (3 - 2 * u);     // ease-in-out alternate
+        float r0 = .495f * o.size, sg0 = std::sqrt((.387f * r0) * (.387f * r0) + 125.f * 125.f);          // gradient cone (+) blur(125px) => gaussian
+        float peak = o.op * r0 * r0 / (6.f * sg0 * sg0), sg = sg0 * s * (1 + .14f * u);
+        float cx = o.cx + 45 * s * u, cy = o.cy - 30 * s * u;
+        ov.clear(); ov.push_back(vtx(cx, cy, A(o.c, peak)));
+        for (int r = 0; r < NR; r++) for (int i = 0; i < SEG; i++) ov.push_back(vtx(cx + cs[i] * sg * RK[r], cy + sn[i] * sg * RK[r], A(o.c, peak * RA[r])));
+        geomRaw(ov.data(), (int)ov.size(), oidx.data(), (int)oidx.size());
+    }
+}
+
+// The background is static, so it is rendered once into a texture (re-baked only when the window size / UI scale changes)
+// and blitted with one draw call per frame instead of re-rasterising 5 full-screen gaussian meshes every frame.
+static SDL_Texture* gBgTex = nullptr; static int gBgW = 0, gBgH = 0; static float gBgSC = 0;
+static void drawBackgroundCached(float s) {
+    if (!gBgTex || gBgW != (int)W || gBgH != (int)H || gBgSC != s) {
+        if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
+        gBgW = (int)W; gBgH = (int)H; gBgSC = s;
+        gBgTex = SDL_CreateTexture(REN, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, gBgW, gBgH);
+        if (gBgTex) {
+            SDL_SetTextureBlendMode(gBgTex, SDL_BLENDMODE_NONE);
+            flushGeom(); SDL_SetRenderTarget(REN, gBgTex);
+            SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN);
+            float oldA = gA; gA = 1.f; drawBackground(s, 0.f); flushGeom(); gA = oldA;
+            SDL_SetRenderTarget(REN, nullptr);
+        }
+    }
+    if (gBgTex) SDL_RenderTexture(REN, gBgTex, nullptr, nullptr);
+    else { float oldA = gA; gA = 1.f; drawBackground(s, 0.f); gA = oldA; }
+}
+
+// ============================================================================
+//  One full frame
+// ============================================================================
+static void frame(float t, float dt) {
+    if (gReviewEmbedded && !ReviewPage::Embed::isOpen()) gReviewEmbedded = false;
+    int ow = 0, oh = 0; SDL_GetRenderOutputSize(REN, &ow, &oh); W = (float)ow; H = (float)oh;
+    SC = clampf(std::min(W / 1280.f, H / 720.f), 0.45f, 4.f);
+    const float s = SC; gT = t; shapeCacheTick();
+    auto F = [&](float px) { return FS(px); };
+    if (tcache.size() > 3000) { for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t); tcache.clear(); }
+
+    hoverId = topHit(mx, my);
+    if (hoverId != prevHover) { if (hoverId >= ID_KEY && hoverId < ID_KEY + 100) inspId = hoverId; prevHover = hoverId; }
+    hovA[hoverId];
+    for (auto& p : hovA) p.second = smoothTo(p.second, p.first == hoverId ? 1.f : 0.f, 32.f, dt);
+    hits.clear();
+
+    // ---- live animated state (starts at 0 until real tests/drills complete) ----
+    gLiveHS = TypingBackend::computeHomeStats(lang, (TypingBackend::TimeRange)range);
+    Stats tg;
+    tg.wpm   = gLiveHS.avgWpm;
+    tg.peak  = gLiveHS.peakWpm;
+    tg.ks    = (float)gLiveHS.totalKeys;
+    tg.kpm   = (float)gLiveHS.kpm;
+    tg.clean = (float)gLiveHS.cleanPct;
+    tg.acc   = gLiveHS.avgAcc;
+    tg.gross = gLiveHS.grossWpm;
+    tg.cons  = (float)gLiveHS.consistency;
+    tg.err   = gLiveHS.errorRate;
+    float* cp = &cur.wpm; const float* tp = &tg.wpm;
+    for (int i = 0; i < 9; i++) cp[i] = smoothTo(cp[i], tp[i], 18.f, dt);
+    langPos = smoothTo(langPos, (float)lang, 28.f, dt); rangePos = smoothTo(rangePos, (float)range, 28.f, dt);
+    shiftAnim = smoothTo(shiftAnim, shiftOn ? 1.f : 0.f, 28.f, dt);
+    calOpen = smoothTo(calOpen, calOpenT ? 1.f : 0.f, 26.f, dt); if (calOpen < .003f && !calOpenT) calOpen = 0;
+    {
+        float maxW = 30.f;
+        for (float v : gLiveHS.curveWpm8) maxW = std::max(maxW, v);
+        for (int i = 0; i < 8; i++) {
+            float wNorm = (gLiveHS.testCount > 0) ? clampf(gLiveHS.curveWpm8[(size_t)i] / maxW, 0.f, 1.f) : 0.f;
+            float aNorm = (gLiveHS.testCount > 0) ? clampf(gLiveHS.curveAcc8[(size_t)i] / 100.f, 0.f, 1.f) : 0.f;
+            curY[i]      = smoothTo(curY[i],      88.f - wNorm * 72.f, 18.f, dt);
+            accCurveY[i] = smoothTo(accCurveY[i], 88.f - aNorm * 72.f, 18.f, dt);
+        }
+    }
+    for (int i = 0; i < 6; i++) { float tg2 = hoverId == ID_MODE + i ? 1.f : 0.f; modeClick[i] = std::max(0.f, modeClick[i] - dt * 1.1f); modeAct[i] = smoothTo(modeAct[i], std::max(tg2, std::min(1.5f, modeClick[i])), 12.f, dt); modeT[i] += dt * modeAct[i] * (1.f + modeClick[i]); }
+    for (int i = 0; i < 2; i++) { float tg2 = hoverId == ID_SOLID + i ? 1.f : 0.f; dualClick[i] = std::max(0.f, dualClick[i] - dt * 1.1f); dualAct[i] = smoothTo(dualAct[i], std::max(tg2, std::min(1.5f, dualClick[i])), 12.f, dt); dualT[i] += dt * dualAct[i] * (1.f + dualClick[i]); }
+    barAnimClock += dt; curveClock += dt;
+    toastTimer -= dt; toastShow = smoothTo(toastShow, toastTimer > 0 ? 1.f : 0.f, 14.f, dt);
+    { std::string ttToast; if (TypingTestSetup::consumeNotification(ttToast)) showToast(ttToast); }
+
+    if (InstantSprint::Embed::isOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        InstantSprint::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (InstantSprint::Embed::isOpen()) return;
+    }
+
+    if (TypingRace::Embed::isOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        TypingRace::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        std::string editedRaceName;
+        if (TypingRace::Embed::consumeNameEdited(editedRaceName)) {
+            ProfilePage::Embed::setUserName(editedRaceName);
+        }
+        if (TypingRace::Embed::isOpen()) return;
+    }
+
+    if (TypingTestSession::isOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        TypingTestSession::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (TypingTestSession::isOpen()) return;
+    }
+
+    if (NotebookSession::Embed::isOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        NotebookSession::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (NotebookSession::Embed::isOpen()) return;
+    }
+
+    if (OnlineTestHub::isFullscreenOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        OnlineTestHub::stepAndDrawFullscreen(REN, dt, (int)W, (int)H);
+        if (OnlineTestHub::isFullscreenOpen()) return;
+    }
+
+    if (ExamTyping::Embed::isOpen()) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        ExamTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (ExamTyping::Embed::isOpen()) return;
+    }
+
+    if (ReviewPage::Embed::isOpen() && !gReviewEmbedded) {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        bool keep = ReviewPage::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (!keep) {
+            ReviewPage::CloseAction act = ReviewPage::Embed::consumeCloseAction();
+            TypingBackend::AttemptConfig retryCfg = ReviewPage::Embed::session().replayConfig;
+            ReviewPage::Embed::close();
+            DAYS = TypingBackend::buildCalendar50();
+            if (act == ReviewPage::CloseAction::Retry) {
+                TypingBackend::triggerRetry(retryCfg);
+            } else {
+                closeActivePanel();
+                showToast("Returned to Home");
+            }
+        }
+        return;
+    }
+
+    if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) {
+        bool isArcade = TypingArcade::Embed::inFullscreenGame();
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        if (isArcade) TypingArcade::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        else LearnTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) return;
+    }
+
+    SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN);
+    gA = 1.f;
+    drawBackgroundCached(s);
+
+    // ---- 3-column layout ----
+    float padX = 20 * s, padY = 14 * s, gap = 18 * s, g8 = 8 * s;
+    float fr = (W - 2 * padX - 2 * gap) / 3.f, w1 = fr * .72f, w2 = fr * 1.33f, w3 = fr * .95f;
+    float x1 = padX, x2 = x1 + w1 + gap, x3 = x2 + w2 + gap, y0 = padY, Hc = H - 2 * padY;
+    const float row2 = y0 + 92 * s;   // shared top line: first mode card, stat cards and hero cards all start here
+    auto fade = [&](float delay) { return easeOut((t - delay) / 0.28f); };
+
+    // ========================================================================
+    //  PART 1 - LEFT
+    // ========================================================================
+    gA = fade(.05f);
+    {
+        float hh = 54 * s;
+        float profHv = std::max(hv(ID_PROFILE), hv(ID_PROFILE_BTN));
+        float btnHv = hv(ID_PROFILE_BTN);
+        bool profOpen = ProfilePage::Embed::isOpen();
+        if (profOpen) profHv = std::max(profHv, 0.85f);
+        {   // profile card: dark glass, own silhouette
+            const Shape& sh = shapeRR(x1, y0, w1, hh, 15 * s); CardStyle st;
+            st.top = hx(0x1B1638, .9f); st.bot = hx(0x0E0B22, .92f);
+            st.border = profOpen ? hx(0x34D399, .55f) : hx(0xFFFFFF, .18f);
+            st.hot = profOpen ? hx(0x34D399, .75f) : hx(0xFFFFFF, .3f);
+            st.ambient = NEON; st.ambK = profOpen ? .22f : .12f;
+            drawCard(sh, st, profHv, 0);
+        }
+        std::string profName = ProfilePage::Embed::userName();
+        if (profName.empty()) profName = "User";
+        std::string avInitial(1, (char)std::toupper((unsigned char)profName[0]));
+        float acx = x1 + 17 * s + 19 * s, acy = y0 + hh / 2, ar = 19 * s, pulse = .5f + .5f * std::sin(t * 3.49f);
+        radial(acx, acy, ar * 2.4f, NEON, .20f * (.7f + .3f * std::sin(t * 2)));
+        circle(acx, acy, ar, hx(0x090817));
+        float spin = t * 2 * PI / 6.f;
+        annulus(acx, acy, ar - 3.2f * s, ar, 0, 2 * PI, [&](float a) { float u = std::fmod(a - spin + 40 * PI, 2 * PI) / (2 * PI); Col st5[5] = {NEON, CYAN, VIOLET, MAGENTA, NEON}; float f = u * 4; int i = std::min((int)f, 3); return mixc(st5[i], st5[i + 1], f - i); });
+        circle(acx, acy, ar - 3.6f * s, hx(0x120E2A));
+        text(avInitial, acx, acy, F(15), NEON, 0, 1);
+        circle(acx + ar * .74f, acy + ar * .74f, 5 * s, hx(0x120E2A)); circle(acx + ar * .74f, acy + ar * .74f, 3.3f * s, A(NEON, .75f + .25f * pulse));
+
+        int unread = ProfilePage::Embed::unreadCount();
+        float ppx_lbl = F(9.8f), ptw = textW("Profile", ppx_lbl, 0);
+        std::string ustr = unread > 99 ? "99+" : std::to_string(unread);
+        float bpx = F(8.4f), bw = unread > 0 ? std::max(16 * s, textW(ustr, bpx, 1) + 9 * s) : 0.f, bh = 16 * s;
+        float pillW = (unread > 0) ? (10 * s + ptw + 6 * s + bw + 5 * s) : (12 * s + ptw + 12 * s);
+        float pillH = 24 * s, ppx = x1 + w1 - 11 * s - pillW, ppy = acy - pillH / 2;
+        if (btnHv > 0.02f || profOpen) radial(ppx + pillW / 2, acy, pillW * .75f, NEON, 0.14f * std::max(btnHv, profOpen ? .7f : 0.f));
+        Col pFill = profOpen ? hx(0x00F5A0, .24f) : mixc(hx(0x0F172A, .86f), hx(0x00F5A0, .22f), .32f + .50f * btnHv);
+        Col pEdge = profOpen ? hx(0x34D399, .92f) : mixc(hx(0x00F5A0, .55f), hx(0x7DD3FC, .90f), btnHv);
+        card(ppx, ppy, pillW, pillH, pillH / 2, pFill, pEdge, 1.3f);
+        float ptxtX = (unread > 0) ? (ppx + 10 * s) : (ppx + pillW / 2);
+        text("Profile", ptxtX, acy, ppx_lbl, profOpen ? WHITE : mixc(NEON, WHITE, btnHv * .45f), 0, (unread > 0) ? 0 : 1);
+        if (unread > 0) {
+            float bx = ppx + pillW - 5 * s - bw, by = acy - bh / 2;
+            radial(bx + bw / 2, acy, bh * .95f, hx(0xEF4444), .28f * (.75f + .25f * pulse));
+            fillRRGrad(bx, by, bw, bh, bh / 2, hx(0xF87171), hx(0xDC2626));
+            strokeRR(bx, by, bw, bh, bh / 2, 1.f, hx(0xFFFFFF, .35f));
+            text(ustr, bx + bw / 2, acy, bpx, WHITE, 1, 1);
+        }
+        float tx = acx + ar + 13 * s, tmax = ppx - tx - 8 * s;
+        text(std::string("Hi ") + profName, tx, acy - 8 * s, F(15), WHITE, 0, 0, tmax);
+        text(profOpen ? "Profile Open" : "Typing Maestro Home", tx, acy + 10 * s, F(9.8f), profOpen ? NEON : hx(0xAEBAD3), 0, 0, tmax);
+        addHit(ID_PROFILE, x1, y0, w1, hh);
+        addHit(ID_PROFILE_BTN, ppx, ppy, pillW, pillH);
+
+        float ty_ = y0 + hh + (row2 - y0 - hh) / 2;   // section title sits centred in the extra gap
+        circle(x1 + 5 * s, ty_, 2.2f * s, NEON); radial(x1 + 5 * s, ty_, 8 * s, NEON, .3f);
+        float tw_ = text("TRAINING MODES", x1 + 12 * s, ty_, F(9.5f), TXT2);
+        fillRect(x1 + 12 * s + tw_ + 8 * s, ty_, w1 - (12 * s + tw_ + 8 * s), 1, hx(0xFFFFFF, .10f));
+
+        float mgap = 7 * s;
+        float mh = clampf((Hc - 92 * s - 96 * s - g8 * 1.5f - 5 * mgap) / 6.f, 40 * s, 66 * s) - 5 * s;
+        float y = row2;
+        for (int i = 0; i < 6; i++) {
+            const ModeDef& m = MODES[i]; float hvv = hv(ID_MODE + i);
+            if ((i == 5 && TypingArcade::Embed::isOpen()) ||
+                (i == 4 && CustomTypingConfig::isOpen()) ||
+                (i == 3 && ExamConfig::Embed::isOpen()) ||
+                (i == 2 && LearnTyping::Embed::isOpen()) ||
+                (i == 1 && TypingTestSetup::isConfigOpen()))
+                hvv = std::max(hvv, 0.85f);
+            float dx = 3 * s * hvv; Col accent = hx(m.glow);
+            {   // light card, own silhouette (corner radius is part of the shape, not a rect mask)
+                const Shape& sh = shapeRR(x1 + dx, y, w1, mh, 15 * s); CardStyle st;
+                st.top = hx(0xEEF2F6, .86f); st.bot = A(mixc(hx(0xDCE3EC), accent, .10f + .12f * hvv), .86f); st.border = hx(0x8E97AE, .85f); st.hot = accent; st.ambient = accent;
+                st.gloss = 0; st.hairline = false; st.bw = 1.4f; drawCard(sh, st, hvv, hvv > .02f ? std::fmod(t * 1.3f, 1.f) : 0.f);
+            }
+            float th_ = mh - 16 * s, tw2 = th_ * 1.55f;
+            modeArt(i, x1 + dx + 8 * s, y + 8 * s, tw2, th_, modeT[i], modeAct[i]);
+            float tx2 = x1 + dx + 8 * s + tw2 + 12 * s, mw = x1 + dx + w1 - tx2 - 24 * s;
+            text(m.title, tx2, y + mh / 2 - F(6.5f), F(12.5f), hx(m.titleCol), 0, 0, mw);
+            text(m.sub, tx2, y + mh / 2 + F(6.5f), F(9.6f), hx(0x334155), 0, 0, mw);
+            text("\xE2\x80\xBA", x1 + dx + w1 - 11 * s + 3 * s * hvv, y + mh / 2, F(16), mixc(VIOLET, accent, hvv), 0, 2);
+            addHit(ID_MODE + i, x1, y, w1, mh);
+            y += mh + mgap;
+        }
+        y += g8 * 1.5f - mgap;
+        float dualH = clampf((y0 + Hc) - y, 84 * s, 124 * s), cw = (w1 - 8 * s) / 2;
+        for (int i = 0; i < 2; i++) {
+            float cx = x1 + i * (cw + 8 * s), lift = -1.5f * s * hv(ID_SOLID + i);
+            float hvc = (i == 0 && OnlineTestHub::isFullscreenOpen()) ? std::max(hv(ID_SOLID + i), 0.85f) : hv(ID_SOLID + i);
+            if (i == 0) createCard(cx, y + lift, cw, dualH, dualT[0], hvc, dualAct[0]);
+            else raceCard(cx, y + lift, cw, dualH, dualT[1], hv(ID_SOLID + 1), dualAct[1]);
+            addHit(ID_SOLID + i, cx, y, cw, dualH);
+        }
+    }
+
+    float heroBottom = row2 + 128 * s;
+    gamePanelRect = SDL_FRect{x2, y0, (x3 + w3) - x2, Hc};
+    if (TypingTestSetup::isConfigOpen() || ExamConfig::Embed::isOpen()) {
+        float eqW = ((x3 + w3) - x2 - gap) * 0.5f;
+        midPanelRect = SDL_FRect{x2, y0, eqW, Hc};
+        rightPanelRect = SDL_FRect{x2 + eqW + gap, y0, eqW, Hc};
+    } else {
+        midPanelRect = SDL_FRect{x2, y0, w2, Hc};
+        rightPanelRect = SDL_FRect{x3, y0, w3, Hc};
+    }
+    if (gReviewEmbedded && ReviewPage::Embed::isOpen()) {
+        gA = fade(.12f);
+        int rpx = 0, rpy = 0, rpw = 0, rph = 0;
+        hudReviewPanelGeom((int)W, (int)H, rpx, rpy, rpw, rph);
+        if (rpx != gReviewPx || rpy != gReviewPy || rpw != gReviewPw || rph != gReviewPh) {
+            TypingBackend::SessionResult srCopy = ReviewPage::Embed::session();
+            ReviewPage::Embed::open(WIN, REN, rpw, rph, srCopy, true, true, rpx, rpy);
+            gReviewPx = rpx; gReviewPy = rpy; gReviewPw = rpw; gReviewPh = rph;
+            gReviewPtrCaptured = false;
+        }
+        flushGeom();
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        bool keep = ReviewPage::Embed::stepAndDraw(REN, dt, rpw, rph);
+        if (!keep) {
+            ReviewPage::CloseAction act = ReviewPage::Embed::consumeCloseAction();
+            TypingBackend::AttemptConfig retryCfg = ReviewPage::Embed::session().replayConfig;
+            closeEmbeddedReview();
+            DAYS = TypingBackend::buildCalendar50();
+            if (act == ReviewPage::CloseAction::Retry) {
+                TypingBackend::triggerRetry(retryCfg);
+            } else {
+                closeActivePanel();
+                showToast("Returned to Home");
+            }
+        } else if (gamePanelRect.w > 0) {
+            const Shape& outerSh = shapeRR(gamePanelRect.x, gamePanelRect.y, gamePanelRect.w, gamePanelRect.h, 16 * s);
+            sStroke(outerSh, 1.6f * s, hx(0x38BDF8, .52f));
+            flushGeom();
+        }
+        return;
+    }
+
+    if (gamePanelOpen()) {
+        gA = fade(.12f);
+        Col border = LearnTyping::Embed::isOpen() ? hx(0x34D399, .50f)
+                   : TestHistoryPage::Embed::isOpen() ? hx(0x38BDF8, .52f)
+                   : hx(0xC084FC, .48f);
+        drawRoundedTargetPanel(gamePanelTex, gamePanelW, gamePanelH, gamePanelRect, border, s, [&](int pw, int ph) {
+            if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::stepAndDraw(REN, dt, pw, ph);
+            else if (TestHistoryPage::Embed::isOpen()) {
+                TestHistoryPage::Embed::stepAndDraw(REN, dt, pw, ph);
+                uint64_t revId = TestHistoryPage::Embed::consumeReviewSessionId();
+                std::string rev = TestHistoryPage::Embed::consumeReviewRequest();
+                if (revId > 0) {
+                    openReviewById(revId);
+                } else if (!rev.empty()) {
+                    showToast("Review unavailable for legacy item: " + rev);
+                }
+            }
+            else TypingArcade::Embed::stepAndDraw(REN, dt, pw, ph);
+            return gamePanelOpen();
+        });
+    } else {
+    // ========================================================================
+    //  PART 2 - CENTER
+    // ========================================================================
+    gA = fade(.12f);
+    if (ProfilePage::Embed::isOpen()) {
+        Col border = ProfilePage::Embed::maestroMode() ? hx(0xFB7185, .52f) : hx(0x38BDF8, .50f);
+        drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, border, s, [&](int pw, int ph) {
+            return ProfilePage::Embed::stepAndDrawMid(REN, dt, pw, ph);
+        });
+    } else if (ExamConfig::Embed::isOpen()) {
+        drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, hx(0x34D399, .50f), s, [&](int pw, int ph) {
+            return ExamConfig::Embed::stepAndDraw(REN, dt, pw, ph);
+        });
+    } else if (TypingTestSetup::isConfigOpen()) {
+        drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, hx(0x34D399, .50f), s, [&](int pw, int ph) {
+            return TypingTestSetup::stepAndDrawConfig(REN, dt, pw, ph);
+        });
+    } else if (CustomTypingConfig::isOpen()) {
+        drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, hx(0x34D399, .50f), s, [&](int pw, int ph) {
+            return CustomTypingConfig::stepAndDraw(REN, dt, pw, ph);
+        });
+    } else {
+    {
+        float y = y0;
+        float tw1 = text("Telemetry", x2, y + 11 * s, F(18), WHITE);
+        text(" Analytics", x2 + tw1, y + 11 * s, F(18), mixc(WHITE, CYAN, .75f));
+        circle(x2 + 4 * s, y + 31 * s, 2.2f * s * (.85f + .15f * std::sin(t * 4)), NEON); radial(x2 + 4 * s, y + 31 * s, 8 * s, NEON, .3f);
+        text(SUBTITLE[lang], x2 + 12 * s, y + 31 * s, F(10), TXT2, 0, 0, w2 - 12 * s);
+        y = y0 + 48 * s;
+        float ch = 36 * s; shadow(x2, y, w2, ch, 10 * s, .5f);
+        gcard(x2, y, w2, ch, 10 * s, hx(0x182235, .85f), hx(0x0F172A, .9f), hx(0x334155), 1.2f);
+        static const std::vector<std::string> ln = {"English", "Hindi"}, rn = {"7D", "30D", "ALL"}; float tpx = F(10), gh = 28 * s;
+        segDraw(x2 + 8 * s, y + (ch - gh) / 2, ln, langPos, hx(0x7C3AED), ID_LANG, tpx);
+        float rw = segWidth(rn, tpx); segDraw(x2 + w2 - 8 * s - rw, y + (ch - gh) / 2, rn, rangePos, hx(0x0284C7), ID_RANGE, tpx);
+
+        y = row2;
+        float mh = 84 * s, mg = 10 * s, avail3 = w2 - 2 * mg, pad = 11 * s;
+        float wa = avail3 * 1.22f / 3.18f, wb = avail3 / 3.18f, wc = avail3 * .96f / 3.18f;
+        {   // AVG WPM (blue)
+            tintCard(x2, y, wa, mh, 15 * s, hx(0x1E3A8A, .62f), hx(0x0F172A, .78f), hx(0x3B82F6, .50f));
+            text("AVG WPM", x2 + pad, y + 15 * s, F(9.2f), hx(0xE2E8F0));
+            { float nw = text(fmt("%d", (int)std::lround(cur.wpm)), x2 + pad, y + 41 * s, F(28), hx(0x60A5FA), 1, 0, wa * .42f); text("WPM", x2 + pad + nw + 5 * s, y + 46 * s, F(11), hx(0x60A5FA)); }
+            std::string pk = fmt("Peak: %d WPM", (int)std::lround(cur.peak)); float pw = std::min(textW(pk, F(9), 1) + 10 * s, wa * .5f);
+            fillRR(x2 + pad, y + mh - 10 * s - 15 * s, pw, 15 * s, 5 * s, hx(0x0F172A, .7f));
+            text(pk, x2 + pad + 5 * s, y + mh - 10 * s - 7.5f * s, F(9), hx(0xBFDBFE), 1, 0, pw - 8 * s);
+            float gw = std::min(66 * s, wa * .36f), gh2 = gw * .82f; trendIcon(x2 + wa - pad - gw, y + mh - pad - gh2 - 1 * s, gw, gh2, t, hx(0x93C5FD));
+        }
+        {   // KEYSTROKES (rose / pink)
+            float bx = x2 + wa + mg;
+            tintCard(bx, y, wb, mh, 15 * s, hx(0x5B2133, .62f), hx(0x26101B, .78f), hx(0xF43F5E, .42f));
+            text("KEYSTROKES", bx + pad, y + 15 * s, F(9.2f), hx(0xF1D5DA), 0, 0, wb * .5f);
+            std::string kp = fmt("%d/m", (int)std::lround(cur.kpm)); float kw = std::min(textW(kp, F(9), 1) + 10 * s, wb * .4f);
+            fillRR(bx + wb - pad - kw, y + 15 * s - 7 * s, kw, 14 * s, 4 * s, hx(0x7F2A3C, .55f));
+            text(kp, bx + wb - pad - kw / 2, y + 15 * s, F(9), hx(0xF87171), 1, 1, kw - 6 * s);
+            text(fmt("%d", (int)std::lround(cur.ks)), bx + pad, y + 42 * s, F(24), hx(0xF87171), 1, 0, wb * .55f);
+            text(fmt("%d%% Clean hits", (int)std::lround(cur.clean)), bx + pad, y + mh - 12 * s, F(9.2f), hx(0xE2B4BA), 1, 0, wb * .55f);
+            float gw = std::min(56 * s, wb * .3f), gh2 = gw * .62f; keysIcon(bx + wb - pad - gw, y + mh - pad - gh2, gw, gh2, t);
+        }
+        {   // ACCURACY (green)
+            float bx = x2 + wa + wb + 2 * mg;
+            tintCard(bx, y, wc, mh, 15 * s, hx(0x164E43, .62f), hx(0x0B2524, .78f), hx(0x34D399, .42f));
+            float dim = std::min(mh - 14 * s, 66 * s), cx = bx + wc - pad - dim / 2 - 3 * s, cy = y + mh / 2, rc = dim * .38f, th = dim * .11f;
+            Col mint = hx(0x6EE7B7), mintL = hx(0xD1FAE5);
+            for (int i = 0; i < 28; i++) { float a = i * 2 * PI / 28 + t * .35f; line(cx + std::cos(a) * (rc + th * 1.2f), cy + std::sin(a) * (rc + th * 1.2f), cx + std::cos(a) * (rc + th * 1.9f), cy + std::sin(a) * (rc + th * 1.9f), 1.2f * s, A(mintL, i % 4 == 0 ? .7f : .28f), false); }
+            annulus(cx, cy, rc - th / 2, rc + th / 2, 0, 2 * PI, [](float) { return hx(0x0B2524, .55f); });
+            float sweep = clampf(cur.acc / 100.f, 0, 1) * 2 * PI;
+            annulus(cx, cy, rc - th / 2, rc + th / 2, -PI / 2, -PI / 2 + sweep, [&](float a) { float u = clampf((a + PI / 2) / std::max(sweep, .001f), 0, 1); return mixc(hx(0x2FBF94), mintL, u); });
+            float ea = -PI / 2 + sweep, ex = cx + std::cos(ea) * rc, ey = cy + std::sin(ea) * rc;
+            radial(ex, ey, th * 2.8f, mintL, .5f * (.7f + .3f * std::sin(t * 4)));
+            circle(cx, cy - rc, th / 2, hx(0x2FBF94)); circle(ex, ey, th / 2, WHITE);
+            float tp_ = .5f + .5f * std::sin(t * 3.f);   // pulsing target in the middle
+            ringC(cx, cy, dim * .2f, 1.3f * s, A(WHITE, .85f)); ringC(cx, cy, dim * (.08f + .05f * tp_), 1.2f * s, A(mint, .9f)); circle(cx, cy, 1.8f * s, WHITE);
+            line(cx - dim * .27f, cy, cx - dim * .13f, cy, 1.2f * s, A(WHITE, .8f), false); line(cx + dim * .13f, cy, cx + dim * .27f, cy, 1.2f * s, A(WHITE, .8f), false);
+            line(cx, cy - dim * .27f, cx, cy - dim * .13f, 1.2f * s, A(WHITE, .8f), false); line(cx, cy + dim * .13f, cx, cy + dim * .27f, 1.2f * s, A(WHITE, .8f), false);
+            float txx = bx + pad, mw = cx - dim / 2 - 10 * s - txx;
+            text("ACCURACY", txx, y + mh * .70f, F(9.2f), hx(0xB7E4D3), 0, 0, mw);
+            text(fmt("%d%%", (int)std::lround(cur.acc)), txx, y + mh * .40f, F(26), mint, 1, 0, mw);
+        }
+        y += mh + g8;
+
+        // vertical budget: the curve card and keyboard card share what's left; keyboard never stretches to the bottom
+        float avail = (y0 + Hc) - y;
+        float chartH = clampf(avail - g8 - (128 * s + 4 * 30 * s) - 75 * s, 70 * s, 150 * s);
+        float keyH = clampf((avail - g8 - 75 * s - chartH - 128 * s) / 4.f, 18 * s, 36 * s);
+        {   // ---- curve card ----
+            float cardH = 75 * s + chartH, p = 12 * s;
+            glassPanel(x2, y, w2, cardH, 15 * s, hx(0x38BDF8), 0.f);
+            text("WPM & Accuracy Curve", x2 + p, y + 18 * s, F(12), WHITE, 0, 0, w2 * .5f);
+            float lx = x2 + w2 - p;
+            float aw = textW("Accuracy", F(9.5f), 1); text("Accuracy", lx, y + 18 * s, F(9.5f), hx(0xB6C6DA), 1, 2);
+            fillRR(lx - aw - 14 * s, y + 18 * s - 1.5f * s, 9 * s, 3 * s, 1.5f * s, hx(0x6EE7B7));
+            float lx2 = lx - aw - 14 * s - 12 * s, ww = textW("WPM", F(9.5f), 1); text("WPM", lx2, y + 18 * s, F(9.5f), hx(0xB6C6DA), 1, 2);
+            fillRR(lx2 - ww - 14 * s, y + 18 * s - 1.5f * s, 9 * s, 3 * s, 1.5f * s, hx(0x38BDF8));
+
+            float cx = x2 + p, cy = y + 32 * s, cw = w2 - 2 * p;
+            fillRRGrad(cx, cy, cw, chartH, 9 * s, hx(0x060B18, .55f), hx(0x0A1426, .55f)); strokeRR(cx, cy, cw, chartH, 9 * s, 1, A(WHITE, .10f));
+            float ip = 8 * s, ix0 = cx + ip, iw = cw - 2 * ip, iy0 = cy + ip, ih0 = chartH - 2 * ip;
+            auto MX = [&](float X) { return ix0 + X / 600.f * iw; };
+            auto MY = [&](float Y) { return iy0 + Y / 96.f * ih0; };
+            for (float gy : {0.f, 24.f, 48.f, 72.f, 96.f}) line(ix0, MY(gy), ix0 + iw, MY(gy), 1.f, hx(0xFFFFFF, .07f), false);
+            for (int k = 0; k <= 6; k++) line(MX(k * 100.f), iy0, MX(k * 100.f), iy0 + ih0, 1.f, hx(0xFFFFFF, .05f), false);
+            static std::vector<P2> wp, ap; wp.clear(); ap.clear();
+            for (int i = 0; i < 8; i++) { wp.push_back({MX(CURVE_X[i]), MY(curY[i])}); ap.push_back({MX(CURVE_X[i]), MY(accCurveY[i])}); }
+            {   // gradient area under WPM line
+                static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear(); float bot = iy0 + ih0, top = MY(10);
+                for (int i = 0; i < 8; i++) { float a = .15f * clampf(1.f - (wp[i].y - top) / (bot - top) * .9f, 0, 1); v.push_back(vtx(wp[i].x, wp[i].y, hx(0x38BDF8, a))); v.push_back(vtx(wp[i].x, bot, hx(0x38BDF8, 0))); }
+                for (int i = 0; i < 7; i++) { int b = 2 * i; tri(id, b, b + 1, b + 2); tri(id, b + 1, b + 3, b + 2); }
+                geom(v, id);
+            }
+            float prog = easeExpo(curveClock / 0.85f);
+            polyline(ap, 1.8f * s, hx(0x6EE7B7, .75f), prog);
+            polyline(wp, 2.2f * s, hx(0x38BDF8, .85f), prog);
+            const int mk[3] = {2, 4, 6}; Col mc[3] = {hx(0x38BDF8), hx(0x38BDF8), hx(0x7DD3FC)}; float mr[3] = {3.0f, 3.0f, 3.8f};
+            for (int i = 0; i < 3; i++) { circle(wp[mk[i]].x, wp[mk[i]].y, mr[i] * s, mc[i]); circle(wp[mk[i]].x, wp[mk[i]].y, (mr[i] - 1.8f) * s, hx(0x071328)); }
+            
+            float ry = cy + chartH + 7 * s, sw = (cw - 12 * s) / 3, sh = 20 * s;
+            const char* lb[3] = {"Gross WPM", "Consistency", "Error Rate"};
+            std::string vl[3] = {fmt("%.1f", cur.gross), fmt("%d%%", (int)std::lround(cur.cons)), fmt("%.1f%%", cur.err)}; Col vc[3] = {WHITE, hx(0x6EE7B7), hx(0xF87171)};
+            for (int i = 0; i < 3; i++) {
+                float bx = cx + i * (sw + 6 * s); fillRR(bx, ry, sw, sh, 6 * s, hx(0xFFFFFF, .06f)); fillRR(bx + 3 * s, ry + 5 * s, 2 * s, sh - 10 * s, 1 * s, vc[i]);
+                float vw = text(vl[i], bx + sw - 7 * s, ry + sh / 2, F(9), vc[i], 1, 2, sw * .5f); text(lb[i], bx + 9 * s, ry + sh / 2, F(9), hx(0xB6C6DA), 1, 0, sw - vw - 20 * s);
+            }
+            y += cardH + g8;
+        }
+
+        {   // ---- keymap deck ----
+            float kh = 128 * s + 4 * keyH, p = 11 * s;
+            glassPanel(x2, y, w2, kh, 15 * s, hx(0x94A3B8), 0.f);
+            text(KeymapHeatmap::deckTitle(lang, shiftOn ? 1 : 0), x2 + p, y + p + 9 * s, F(11.5f), hx(0xF1F5F9), 0, 0, w2 * .6f);
+            float bw = 44 * s, bh = 18 * s, bx = x2 + w2 - p - bw, by = y + p;
+            if (shiftAnim > .03f) glowRR(bx, by, bw, bh, bh / 2, hx(0x7DD3FC), 6 * s, .25f * shiftAnim);
+            card(bx, by, bw, bh, bh / 2, mixc(hx(0x151C2C, .9f), hx(0x25637A), clampf(shiftAnim + hv(ID_SHIFTBTN) * .25f, 0, 1)), mixc(hx(0x334155), hx(0x7DD3FC), shiftAnim), 1);
+            text("SHIFT", bx + bw / 2, by + bh / 2, F(9), mixc(hx(0xE2E8F0), hx(0xE0F2FE), shiftAnim), 1, 1); addHit(ID_SHIFTBTN, bx, by, bw, bh);
+
+            float iy = y + p + 25 * s, ih = 30 * s;
+            card(x2 + p, iy, w2 - 2 * p, ih, 8 * s, hx(0x070B1A, .6f), A(WHITE, .12f), 1);
+            int irow = std::clamp((inspId - ID_KEY) / 20, 0, KeymapHeatmap::NUM_ROWS - 1), icol = (inspId - ID_KEY) % 20;
+            int shIdx = shiftOn ? 1 : 0;
+            const auto& inspRow = KeymapHeatmap::rowLayout(lang, shIdx, irow);
+            int colClamped = std::clamp(icol, 0, std::max(0, (int)inspRow.size() - 1));
+            const auto& ik = inspRow[(size_t)colClamped];
+            const auto& iks = KeymapHeatmap::persistentStat(lang, shIdx, irow, colClamped);
+            std::string ikey = ik.label;
+            iAcc = smoothTo(iAcc, (float)iks.acc(), 18, dt); iWpm = smoothTo(iWpm, (float)iks.wpm(), 18, dt); iErr = smoothTo(iErr, (float)iks.errPct(), 18, dt);
+            float bdw = std::max(26 * s, textW(ikey, F(10.5f), 1) + 14 * s), bdx = x2 + p + 9 * s, bdy = iy + ih / 2 - 8 * s;
+            Col bf, bb, bt; heatCols(ik, iks, bf, bb, bt);   // badge uses the SAME heat tier as the key on the keyboard
+            glowRR(bdx, bdy, bdw, 16 * s, 4 * s, bb, 5 * s, .2f);
+            card(bdx, bdy, bdw, 16 * s, 4 * s, bf, bb, 1);
+            text(ikey, bdx + bdw / 2, iy + ih / 2, F(10.5f), bt, 1, 1, bdw - 4 * s);
+            text("Key Telemetry", bdx + bdw + 8 * s, iy + ih / 2, F(9.5f), hx(0xB6B9E6), 1, 0, w2 * .3f);
+            Col ac = !iks.hasData() ? hx(0x94A3B8) : (iAcc >= 95 ? hx(0x6EE7B7) : iAcc >= 88 ? hx(0x7DD3FC) : hx(0xF87171));
+            float rx = x2 + w2 - p - 9 * s, mcy = iy + ih / 2, mpx = F(9.5f);
+            auto metric = [&](const char* lbl, const std::string& val, Col vc) { float vw = text(val, rx, mcy, mpx, vc, 1, 2); text(lbl, rx - vw, mcy, mpx, hx(0xB6B9E6), 1, 2); rx -= vw + textW(lbl, mpx, 1) + 10 * s; };
+            if (iks.hasData()) {
+                metric("Miss: ", fmt("%d%%", (int)std::lround(iErr)), WHITE); metric("WPM: ", fmt("%d", (int)std::lround(iWpm)), WHITE); metric("Acc: ", fmt("%d%%", (int)std::lround(iAcc)), ac);
+            } else {
+                metric("Miss: ", "--", hx(0x94A3B8)); metric("WPM: ", "--", hx(0x94A3B8)); metric("Acc: ", "--", hx(0x94A3B8));
+            }
+
+            float chY = y + 78 * s, kg = 3 * s, chH = 4 * keyH + 3 * kg + 10 * s, chX = x2 + p, chW = w2 - 2 * p;
+            fillRRGrad(chX, chY, chW, chH, 10 * s, hx(0x0B101E, .85f), hx(0x0B101E, .85f)); strokeRR(chX, chY, chW, chH, 10 * s, 1.2f, hx(0x334155, .85f));
+            float rowW = chW - 10 * s;
+            for (int r = 0; r < KeymapHeatmap::NUM_ROWS; r++) {
+                const auto& row = KeymapHeatmap::rowLayout(lang, shIdx, r);
+                float sumF = 0; for (auto& k : row) sumF += WIDE_FLEX[k.wide];
+                float unit = (rowW - kg * (row.size() - 1)) / std::max(1.f, sumF), kx = chX + 5 * s, ky = chY + 5 * s + r * (keyH + kg);
+                for (size_t c = 0; c < row.size(); c++) {
+                    const auto& k = row[c]; int id = ID_KEY + r * 20 + (int)c; float kw = unit * WIDE_FLEX[k.wide];
+                    const auto& ks = KeymapHeatmap::persistentStat(lang, shIdx, r, (int)c);
+                    float hvv = hv(id), fy = ky - 1.5f * s * hvv, faceH = keyH - 2.5f * s;
+                    Col fill, brd, tc; heatCols(k, ks, fill, brd, tc);
+                    if ((k.shift && shiftOn) || (pressedId == id && mouseDown && hoverId == id)) { fill = hx(0x25637A); brd = mixc(fill, WHITE, .10f); tc = hx(0xE0F2FE); }
+                    brd = mixc(brd, WHITE, hvv * .8f);
+                    fillRR(kx, fy + 2.f * s, kw, faceH, 5 * s, hx(0x03040C, .9f));
+                    if (hvv > .02f) glowRR(kx, fy, kw, faceH, 5 * s, brd, 5 * s, .30f * hvv);
+                    fillRR(kx, fy, kw, faceH, 5 * s, brd);
+                    fillRR(kx + 1.1f * s, fy + 1.1f * s, kw - 2.2f * s, faceH - 2.2f * s, 4 * s, fill);
+                    text(k.label, kx + kw / 2, fy + faceH / 2, std::min(F(10), keyH * .5f), tc, 1, 1, kw - 3 * s);
+                    if (k.homing) { Col hc = tc; hc.a = .9f; fillRR(kx + kw / 2 - 4 * s, fy + faceH - 4.5f * s, 8 * s, 1.6f * s, .8f * s, hc); }
+                    addHit(id, kx, ky, kw, keyH);
+                    kx += kw + kg;
+                }
+            }
+            {   // legend
+                const auto& lg = KeymapHeatmap::legendItems();
+                float tot = 0, lpx = F(9); for (auto& l : lg) tot += 12 * s + textW(l.label, lpx) + 14 * s; tot -= 14 * s;
+                float lx2 = x2 + w2 / 2 - tot / 2, ly = chY + chH + 14 * s;
+                for (auto& l : lg) { circle(lx2 + 4 * s, ly, 3.2f * s, hx(l.dotRgb)); lx2 += 12 * s; lx2 += text(l.label, lx2, ly, lpx, hx(0xB6B9E6)) + 14 * s; }
+            }
+        }
+    }
+    }
+
+    // ========================================================================
+    //  PART 3 - RIGHT
+    // ========================================================================
+    gA = fade(.18f);
+    if (ProfilePage::Embed::isRightOpen()) {
+        Col border = ProfilePage::Embed::maestroMode() ? hx(0xFB7185, .52f) : hx(0x38BDF8, .50f);
+        drawRoundedTargetPanel(rightPanelTex, rightPanelW, rightPanelH, rightPanelRect, border, s, [&](int rw, int rh) {
+            return ProfilePage::Embed::stepAndDrawRight(REN, dt, rw, rh);
+        });
+    } else if (TypingTestSetup::isParagraphOpen()) {
+        drawRoundedTargetPanel(rightPanelTex, rightPanelW, rightPanelH, rightPanelRect, hx(0x34D399, .50f), s, [&](int rw, int rh) {
+            return TypingTestSetup::stepAndDrawParagraph(REN, dt, rw, rh);
+        });
+    } else {
+    {
+        float y = y0;
+        float tw1 = text("Typing", x3, y + 11 * s, F(18), WHITE);
+        text(" History", x3 + tw1, y + 11 * s, F(18), mixc(WHITE, hx(0xC4B5FD), .85f));
+        circle(x3 + 4 * s, y + 31 * s, 2.2f * s * (.85f + .15f * std::sin(t * 4)), hx(0xC084FC)); radial(x3 + 4 * s, y + 31 * s, 8 * s, hx(0xC084FC), .3f);
+        text("Streaks, sessions & recent runs", x3 + 12 * s, y + 31 * s, F(10), TXT2, 0, 0, w3 - 12 * s);
+        y = y0 + 48 * s; float sh_ = 36 * s;   // daily goal strip
+        shadow(x3, y, w3, sh_, 10 * s, .5f); gcard(x3, y, w3, sh_, 10 * s, hx(0x182235, .85f), hx(0x0F172A, .9f), hx(0x334155), 1.2f);
+        float lw0 = text("Daily goal", x3 + 12 * s, y + sh_ / 2, F(10), WHITE);
+        int dgMin = gLiveHS.todayMin;
+        std::string gt = fmt("%d / %d min", dgMin, gLiveHS.goalMin); float gtw = textW(gt, F(9.5f), 1);
+        text(gt, x3 + w3 - 12 * s, y + sh_ / 2, F(9.5f), hx(0xE2E8F0), 1, 2);
+        float bx0 = x3 + 12 * s + lw0 + 12 * s, bx1 = x3 + w3 - 12 * s - gtw - 12 * s, bw = std::max(10.f, bx1 - bx0), bh2 = 8 * s, by2 = y + sh_ / 2 - bh2 / 2;
+        fillRR(bx0, by2, bw, bh2, bh2 / 2, hx(0xFFFFFF, .12f));
+        float goalFrac = clampf((float)dgMin / std::max(1, gLiveHS.goalMin), 0.f, 1.f);
+        float fw = goalFrac > 0.005f ? std::max(bh2, bw * goalFrac * easeExpo(t / .7f)) : 0.f;
+        if (fw > 0.5f) fillRRGrad(bx0, by2, fw, bh2, bh2 / 2, hx(0xCBD5E1), hx(0x94A3B8));
+
+        y = row2;
+        float cw3 = (w3 - 2 * g8) / 3.f, heroH = clampf(cw3 * 1.08f, 112 * s, 128 * s); int stk = gLiveHS.streakDays;
+        {   // STREAK: dark glass card + coral outline flame
+            float x = x3, h_ = hv(ID_VIEWALL); statGlass(x, y, cw3, heroH, 16 * s, h_);
+            text("STREAK", x + cw3 / 2, y + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1);
+            iconFlame(x + cw3 / 2, y + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xF87171));
+            text(fmt("%d Days", stk), x + cw3 / 2, y + heroH * .68f, F(17), WHITE, 0, 1, cw3 - 8 * s);
+            text("View All", x + cw3 / 2, y + heroH - 12 * s, F(9.4f), mixc(hx(0xB4C0D6), WHITE, h_), 0, 1, cw3 - 8 * s);
+            addHit(ID_VIEWALL, x, y, cw3, heroH);
+        }
+        {   // TOTAL HOURS: dark glass card + silver outline clock
+            float x = x3 + cw3 + g8, lift = -1.5f * s * hv(ID_HOURS), yy = y + lift;
+            statGlass(x, yy, cw3, heroH, 16 * s, hv(ID_HOURS));
+            text("TOTAL HOURS", x + cw3 / 2, yy + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1, cw3 - 8 * s);
+            iconClock(x + cw3 / 2, yy + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xE2E8F0));
+            text(fmt("%.1fh", gLiveHS.totalHours), x + cw3 / 2, yy + heroH * .68f, F(17), WHITE, 0, 1, cw3 - 8 * s);
+            text("Practiced", x + cw3 / 2, yy + heroH - 12 * s, F(9.4f), hx(0xB4C0D6), 0, 1, cw3 - 8 * s); addHit(ID_HOURS, x, y, cw3, heroH);
+        }
+        {   // TESTS: dark glass card + silver checklist
+            float x = x3 + 2 * (cw3 + g8), lift = -2.f * s * hv(ID_TESTS), yy = y + lift;
+            statGlass(x, yy, cw3, heroH, 16 * s, hv(ID_TESTS));
+            text("TESTS", x + cw3 / 2, yy + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1);
+            iconChecklist(x + cw3 / 2, yy + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xE2E8F0));
+            text(fmt("%zu", TestHistoryPage::Embed::records().size()), x + cw3 / 2, yy + heroH * .68f, F(17), WHITE, 0, 1);
+            text("Tests", x + cw3 / 2, yy + heroH - 12 * s, F(9.4f), hx(0xB4C0D6), 0, 1);
+            addHit(ID_TESTS, x, y, cw3, heroH);
+        }
+        y += heroH + g8; heroBottom = y;
+
+        float R = (y0 + Hc) - y, chartH3 = clampf(R * .30f, 86 * s, 150 * s), cardH = clampf((R - chartH3 - g8 - 24 * s - 12 * s) / 3.f, 56 * s, 84 * s);
+        {   // ---- progress graph (live last 20 sessions) ----
+            glassPanel(x3, y, w3, chartH3, 15 * s, hx(0x94A3B8), 0.f);
+            float px_ = 11 * s, py_ = 9 * s;
+            text("Progress Graph", x3 + px_, y + py_ + 8 * s, F(11.5f), WHITE, 0, 0, w3 * .55f); text("Last 20 sessions", x3 + w3 - px_, y + py_ + 8 * s, F(9.5f), TXT2, 0, 2);
+            float wTop = y + py_ + 16 * s + 6 * s, wBot = y + chartH3 - py_, innerW = w3 - 2 * px_, cg = 2.5f * s;
+            float colW = (innerW - 19 * cg) / 20.f, barMaxH = (wBot - wTop) - 11 * s - 4 * s, base = wBot - 11 * s - 2 * s;
+            fillRect(x3 + px_, wBot, innerW, 1, hx(0xFFFFFF, .10f));
+            int maxBar = 30;
+            for (int v : gLiveHS.last20Wpm) maxBar = std::max(maxBar, v);
+            int hoverBar = -1;
+            for (int i = 0; i < 20; i++) {
+                int wv = (i < (int)gLiveHS.last20Wpm.size()) ? gLiveHS.last20Wpm[(size_t)i] : 0;
+                float cx = x3 + px_ + i * (colW + cg), grow = easeExpo((barAnimClock - i * .015f) / .4f), hvv = hv(ID_BAR + i), bw = std::min(7.5f * s, colW * .7f), bx = cx + (colW - bw) / 2;
+                float bh = std::max((float)wv / (float)maxBar * barMaxH * grow, wv == 0 ? 6 * s * grow : 0.f), by = base - bh - 2 * s * hvv;
+                if (bh > .5f) {
+                    if (wv == 0) fillRR(bx, by, bw, bh, bw / 2, hx(0xFFFFFF, .10f));
+                    else fillRRGrad(bx, by, bw, bh, 2.5f * s, mixc(hx(0xCBD5E1), hx(0x38BDF8), hvv), mixc(hx(0x94A3B8), hx(0x0284C7), hvv));
+                }
+                text(fmt("%d", wv), cx + colW / 2, wBot - 5 * s, (wv >= 100) ? F(6.8f) : F(8.4f), wv ? hx(0xCBD5E1) : hx(0x94A3B8, .6f), 1, 1);
+                addHit(ID_BAR + i, cx, wTop, colW, wBot - wTop); if (hoverId == ID_BAR + i) hoverBar = i;
+            }
+            if (hoverBar >= 0) {
+                int wv = (hoverBar < (int)gLiveHS.last20Wpm.size()) ? gLiveHS.last20Wpm[(size_t)hoverBar] : 0;
+                std::string tip = wv > 0 ? fmt("Session %d: %d WPM", hoverBar + 1, wv) : fmt("Session %d: No run", hoverBar + 1);
+                float tw = textW(tip, F(9)) + 14 * s, tx = clampf(mx - tw / 2, x3, x3 + w3 - tw), ty = my - 28 * s;
+                card(tx, ty, tw, 20 * s, 6 * s, hx(0x0F172A, .95f), hx(0x94A3B8, .5f), 1); text(tip, tx + tw / 2, ty + 10 * s, F(9), WHITE, 0, 1);
+            }
+        }
+        y += chartH3 + g8;
+
+        text("Recent Tests", x3, y + 9 * s, F(12), WHITE);
+        float vaw = textW("View All >", F(10)), vh = hv(ID_RECALL);
+        text("View All >", x3 + w3, y + 9 * s, F(10), mixc(hx(0x38BDF8), WHITE, vh * .5f), 0, 2); addHit(ID_RECALL, x3 + w3 - vaw - 4 * s, y, vaw + 8 * s, 18 * s);
+        y += 24 * s;
+        const auto& recs = TestHistoryPage::Embed::records();
+        const int recentCount = std::min(3, (int)recs.size());
+        if (recentCount == 0) {
+            float emptyH = std::max(cardH * 2.2f, 120 * s);
+            const Shape& sh = shapeRR(x3, y, w3, emptyH, 14 * s); CardStyle st;
+            st.top = hx(0x16263A, .76f); st.bot = hx(0x0E1B2B, .82f); st.border = hx(0x38BDF8, .20f); st.hot = hx(0x38BDF8, .20f);
+            st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.2f; st.gloss = .04f; st.hairline = false;
+            drawCard(sh, st, 0.0f, 0.0f);
+            text("No tests recorded yet", x3 + w3 / 2, y + emptyH * .42f, F(12.5f), WHITE, 0, 1, w3 - 24 * s);
+            text("Finish any Typing Test, Exam, or Sprint to view reviews & progress", x3 + w3 / 2, y + emptyH * .62f, F(9.2f), TXT2, 0, 1, w3 - 24 * s);
+        }
+        for (int i = 0; i < recentCount; i++) {
+            const auto& rec = recs[i];
+            float hvv = hv(ID_REVIEW + i);
+            {   const Shape& sh = shapeRR(x3, y, w3, cardH, 14 * s); CardStyle st;   // calm deep teal-slate glass: no hover sheen, no ambient glow
+                st.top = hx(0x16263A, .82f); st.bot = hx(0x0E1B2B, .86f); st.border = hx(0x38BDF8, .22f); st.hot = hx(0x38BDF8, .22f);
+                st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.2f; st.gloss = .04f; st.hairline = false;
+                drawCard(sh, st, 0.0f, 0.0f); }
+            float r1 = y + 21 * s, rbw = textW("Review >", F(9.5f)) + 20 * s, rbh = 22 * s, rbx = x3 + w3 - 12 * s - rbw, rby = r1 - rbh / 2;
+            text(rec.mode, x3 + 14 * s, r1, F(13.5f), WHITE, 0, 0, rbx - x3 - 24 * s);
+            if (hvv > .02f) glowRR(rbx, rby, rbw, rbh, rbh / 2, hx(0x38BDF8), 5 * s, .22f * hvv);
+            fillRRGrad(rbx, rby, rbw, rbh, rbh / 2,
+                       mixc(hx(0x0D3449, .94f), hx(0x155E75, .98f), hvv),
+                       mixc(hx(0x0A2637, .94f), hx(0x0C4A6E, .98f), hvv));
+            strokeRR(rbx, rby, rbw, rbh, rbh / 2, 1.1f * s, mixc(hx(0x38BDF8, .62f), hx(0x7DD3FC, .95f), hvv));
+            text("Review >", rbx + rbw / 2, rby + rbh / 2, F(9.5f), mixc(hx(0xBAE6FD), WHITE, hvv * .75f), 0, 1);
+            line(x3 + 14 * s, y + 39 * s, x3 + w3 - 14 * s, y + 39 * s, 1.f, hx(0xFFFFFF, .12f), false);
+            const float innerW = w3 - 28 * s;
+            const float colFrac[4] = {0.18f, 0.25f, 0.23f, 0.34f};
+            const char* lbl[4] = {"WPM", "ACCURACY", "DURATION", "DATE"};
+            float cx = x3 + 14 * s;
+            for (int c = 0; c < 4; c++) {
+                float cw = innerW * colFrac[c];
+                text(lbl[c], cx, y + 49 * s, F(8.4f), TXT2, 0, 0, cw - 3 * s);
+                if (c == 0) {
+                    text(rec.wpm, cx, y + 62 * s, F(11.5f), hx(0x7DD3FC), 1, 0, cw - 4 * s);
+                } else if (c == 1) {
+                    Col ac2 = rec.acc >= 90 ? hx(0x34D399) : rec.acc >= 85 ? hx(0x38BDF8) : hx(0xF0A868);
+                    text(fmt("%d%%", rec.acc), cx, y + 62 * s, F(11.5f), ac2, 1, 0, cw - 4 * s);
+                } else {
+                    text(c == 2 ? rec.dur : rec.date, cx, y + 62 * s, F(11.5f), WHITE, 1, 0, cw - 2 * s);
+                }
+                cx += cw;
+            }
+            addHit(ID_REVIEW + i, rbx, rby, rbw, rbh);
+            y += cardH + 6 * s;
+        }
+    }
+    }
+
+    }
+
+    // ---- 50-day calendar popup ----
+    if (calOpen > .01f) {
+        float oldA = gA; gA = calOpen;
+        float pad = 8 * s, cg = 2.5f * s, pw = w3, pxx = x3, pyy = heroBottom - 2 * s + (1 - calOpen) * 8 * s;
+        float cellW = (pw - 2 * pad - 6 * cg) / 7.f;
+        std::vector<std::pair<std::string, std::vector<int>>> groups;
+        for (int i = 0; i < (int)DAYS.size(); i++) { std::string key = fmt("%s %d", MONTHS[DAYS[i].month], DAYS[i].year); if (groups.empty() || groups.back().first != key) groups.push_back({key, {}}); groups.back().second.push_back(i); }
+        float rows = 0; for (auto& g : groups) rows += std::ceil(g.second.size() / 7.f);
+        float cellH = std::min(cellW * .9f, 34 * s), headH = 18 * s, lblH = 12 * s, gp = 5 * s;
+        float ph = pad * 2 + headH + gp + groups.size() * (lblH + gp) + rows * (cellH + cg);
+        if (ph > H - 2 * padY) { cellH = std::max(10 * s, cellH - (ph - (H - 2 * padY)) / rows); ph = pad * 2 + headH + gp + groups.size() * (lblH + gp) + rows * (cellH + cg); }
+        shadow(pxx, pyy, pw, ph, 13 * s, .7f); card(pxx, pyy, pw, ph, 13 * s, hx(0xF1F5F9), hx(0xCBD5E1), 1.5f); addHit(ID_CALBLOCK, pxx, pyy, pw, ph);
+        text("50-Day Calendar", pxx + pad + 2 * s, pyy + pad + headH / 2, F(10.5f), hx(0x0F172A), 1);
+        float cbw = textW("Close", F(9.2f), 1) + 14 * s, cbh = 16 * s, cbx = pxx + pw - pad - cbw, cby = pyy + pad + (headH - cbh) / 2, chv = hv(ID_CALCLOSE);
+        card(cbx, cby, cbw, cbh, 5 * s, mixc(hx(0xE2E8F0), hx(0xCBD5E1), chv), hx(0xCBD5E1), 1); text("Close", cbx + cbw / 2, cby + cbh / 2, F(9.2f), hx(0x1E293B), 1, 1); addHit(ID_CALCLOSE, cbx, cby, cbw, cbh);
+        float yy = pyy + pad + headH + gp;
+        for (auto& g : groups) {
+            text(g.first, pxx + pad, yy + lblH / 2, F(8.6f), hx(0x334155), 1); yy += lblH + gp * .5f;
+            for (size_t k = 0; k < g.second.size(); k++) {
+                int di = g.second[k]; const TypingBackend::PracticeDay& d = DAYS[di]; float cx = pxx + pad + (k % 7) * (cellW + cg), cy = yy + (k / 7) * (cellH + cg), h_ = hv(ID_CAL + di);
+                card(cx, cy, cellW, cellH, 4 * s, d.done ? hx(0xECFDF5) : WHITE, mixc(d.done ? hx(0x6EE7B7) : hx(0xE2E8F0), hx(0x64748B), h_ * .6f), 1);
+                float bsz = std::min(12 * s, cellH * .45f), bx = cx + (cellW - bsz) / 2, by = cy + cellH * .1f;
+                card(bx, by, bsz, bsz, 2 * s, d.done ? hx(0x10B981) : hx(0xFEF2F2), d.done ? hx(0x059669) : hx(0xFCA5A5), 1);
+                float mxc = bx + bsz / 2, myc = by + bsz / 2, u = bsz * .22f;
+                if (d.done) { line(mxc - u, myc, mxc - u * .25f, myc + u * .8f, 1.5f * s, WHITE); line(mxc - u * .25f, myc + u * .8f, mxc + u, myc - u * .8f, 1.5f * s, WHITE); }
+                else { line(mxc - u, myc - u, mxc + u, myc + u, 1.4f * s, hx(0xDC2626)); line(mxc + u, myc - u, mxc - u, myc + u, 1.4f * s, hx(0xDC2626)); }
+                text(fmt("%d", DAYS[di].day), cx + cellW / 2, cy + cellH * .78f, clampf(cellH * .3f, 7 * s, 11 * s), d.done ? hx(0x065F46) : hx(0x475569), 1, 1);
+                addHit(ID_CAL + di, cx, cy, cellW, cellH);
+            }
+            yy += std::ceil(g.second.size() / 7.f) * (cellH + cg) + gp * .5f;
+        }
+        gA = oldA;
+    }
+
+    // ---- toast ----
+    if (toastShow > .01f) {
+        gA = toastShow;
+        float tw = textW(toastMsg, F(12)) + 36 * s, th = 32 * s, tx = (W - tw) / 2, ty = H - 14 * s - th + (1 - toastShow) * 80 * s;
+        glowRR(tx, ty, tw, th, th / 2, CYAN, 12 * s, .5f); card(tx, ty, tw, th, th / 2, hx(0x0F0E1F), hx(0x00F2FE, .5f), 1);
+        text(toastMsg, W / 2, ty + th / 2, F(12), WHITE, 0, 1); gA = 1;
+    }
+    flushGeom();
+}
+
+// ============================================================================
+//  main
+// ============================================================================
+int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) { SDL_Log("SDL_Init failed: %s", SDL_GetError()); return 1; }
+    }
+    if (!TTF_Init()) { SDL_Log("TTF_Init failed: %s", SDL_GetError()); return 1; }
+    bool perf = false, fitDisplay = false, resetTelemetryOnStart = false, openGameOnStart = false, openLearnOnStart = false, openRaceOnStart = false, openSprintOnStart = false, openTypingTestOnStart = false, openTypingCustomOnStart = false, openTypingRowOnStart = false, openTypingHiOnStart = false, openTypingAdvOnStart = false, openExamConfigOnStart = false, openExamArOnStart = false, openExamTypingOnStart = false, openTestHistoryOnStart = false, openProfileOnStart = false, openProfileMsgOnStart = false, openProfileFbOnStart = false, openProfileBadgesOnStart = false, openProfilePrivOnStart = false, openReviewOnStart = false, openReviewHiOnStart = false, openReviewEmbeddedOnStart = false, openCustomConfigOnStart = false, openCustomConfigNbOnStart = false, openNotebookOnStart = false, openNotebookHiOnStart = false, openNotebookSampleOnStart = false, openNotebookResultOnStart = false, openOnlineHubOnStart = false, openOnlinePassagesOnStart = false, openOnlineArOnStart = false, openOnlineCreateOnStart = false, startHiOnBoot = false;
+    const char* shotPath = nullptr; int shotFrame = 150;
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--perf")) perf = true;
+        if (!std::strcmp(argv[i], "--fit")) fitDisplay = true;
+        if (!std::strcmp(argv[i], "--open-game")) openGameOnStart = true;
+        if (!std::strcmp(argv[i], "--open-learn")) openLearnOnStart = true;
+        if (!std::strcmp(argv[i], "--open-race")) openRaceOnStart = true;
+        if (!std::strcmp(argv[i], "--open-sprint")) openSprintOnStart = true;
+        if (!std::strcmp(argv[i], "--open-typing-test")) openTypingTestOnStart = true;
+        if (!std::strcmp(argv[i], "--open-typing-custom")) openTypingCustomOnStart = true;
+        if (!std::strcmp(argv[i], "--open-typing-row")) openTypingRowOnStart = true;
+        if (!std::strcmp(argv[i], "--open-typing-hi")) { openTypingTestOnStart = true; openTypingHiOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-typing-adv")) { openTypingTestOnStart = true; openTypingAdvOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-typing-hi-adv")) { openTypingTestOnStart = true; openTypingHiOnStart = true; openTypingAdvOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-exam-config")) openExamConfigOnStart = true;
+        if (!std::strcmp(argv[i], "--open-exam-ar")) { openExamConfigOnStart = true; openExamArOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-exam-ar-hi")) { openExamConfigOnStart = true; openExamArOnStart = true; openTypingHiOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-exam-typing")) openExamTypingOnStart = true;
+        if (!std::strcmp(argv[i], "--open-exam-typing-hi")) { openExamTypingOnStart = true; openTypingHiOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-test-history")) openTestHistoryOnStart = true;
+        if (!std::strcmp(argv[i], "--shot-frame") && i + 1 < argc) shotFrame = std::max(1, std::atoi(argv[++i]));
+        if (!std::strcmp(argv[i], "--open-profile")) openProfileOnStart = true;
+        if (!std::strcmp(argv[i], "--open-profile-msg")) openProfileMsgOnStart = true;
+        if (!std::strcmp(argv[i], "--open-profile-fb")) openProfileFbOnStart = true;
+        if (!std::strcmp(argv[i], "--open-profile-badges")) openProfileBadgesOnStart = true;
+        if (!std::strcmp(argv[i], "--reset-telemetry")) resetTelemetryOnStart = true;
+        if (!std::strcmp(argv[i], "--open-review")) openReviewOnStart = true;
+        if (!std::strcmp(argv[i], "--open-review-hi")) { openReviewOnStart = true; openReviewHiOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-review-embedded")) { openReviewOnStart = true; openReviewEmbeddedOnStart = true; }
+        if (!std::strcmp(argv[i], "--lang-hi")) startHiOnBoot = true;
+        if (!std::strcmp(argv[i], "--open-custom-config")) openCustomConfigOnStart = true;
+        if (!std::strcmp(argv[i], "--open-custom-config-nb")) { openCustomConfigOnStart = true; openCustomConfigNbOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-notebook")) openNotebookOnStart = true;
+        if (!std::strcmp(argv[i], "--open-notebook-hi")) { openNotebookOnStart = true; openNotebookHiOnStart = true; }
+        if (!std::strcmp(argv[i], "--nb-sample")) openNotebookSampleOnStart = true;
+        if (!std::strcmp(argv[i], "--nb-result")) { openNotebookSampleOnStart = true; openNotebookResultOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-online-hub")) openOnlineHubOnStart = true;
+        if (!std::strcmp(argv[i], "--open-online-passages")) { openOnlineHubOnStart = true; openOnlineCreateOnStart = true; openOnlinePassagesOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-online-ar")) { openOnlineHubOnStart = true; openOnlineCreateOnStart = true; openOnlinePassagesOnStart = true; openOnlineArOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-online-create")) { openOnlineHubOnStart = true; openOnlineCreateOnStart = true; }
+        if (!std::strcmp(argv[i], "--open-profile-privacy")) openProfilePrivOnStart = true;
+        if (!std::strcmp(argv[i], "--shot") && i + 1 < argc) shotPath = argv[i + 1];
+    }
+    const char* vncEnv = std::getenv("TM_VNC");
+    const bool vncMode = (vncEnv && vncEnv[0] == '1');
+    int initW = 1280, initH = 720, initX = SDL_WINDOWPOS_CENTERED, initY = SDL_WINDOWPOS_CENTERED;
+    SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (fitDisplay) {
+        SDL_Rect db{};
+        if (SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &db) && db.w > 0 && db.h > 0) {
+            initX = db.x; initY = db.y; initW = db.w; initH = db.h;
+            if (!vncMode) wflags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+    }
+    if (!SDL_CreateWindowAndRenderer("Typing Maestro - Home", initW, initH, wflags, &WIN, &REN)) {
+        SDL_Log("Window/renderer failed: %s", SDL_GetError()); return 1;
+    }
+    if (fitDisplay && !vncMode) {
+        SDL_SetWindowPosition(WIN, initX, initY);
+        SDL_SetWindowSize(WIN, initW, initH);
+    }
+    SDL_ShowWindow(WIN);
+    SDL_SetWindowFocusable(WIN, true);
+    SDL_RaiseWindow(WIN);
+    SDL_SetWindowMinimumSize(WIN, 640, 400);
+    bool vsync = vncMode ? false : SDL_SetRenderVSync(REN, 1);   // if VSync is unavailable we cap the frame rate ourselves below
+    SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+    FirebaseClient::initialize();
+    setupFonts(argc, argv); buildLayouts();
+    if (resetTelemetryOnStart) TypingBackend::resetAllPersistent();
+    buildCalendar();
+    ProfilePage::Embed::prefetch(WIN, REN);
+    {
+        TypingBackend::HomeStats hs0 = TypingBackend::computeHomeStats(0, TypingBackend::TimeRange::ALL);
+        TypingBackend::HomeStats hs1 = TypingBackend::computeHomeStats(1, TypingBackend::TimeRange::ALL);
+        int pk = std::max((int)std::lround(hs0.peakWpm), (int)std::lround(hs1.peakWpm));
+        int tcnt = (int)TypingBackend::allSavedSessions().size();
+        int accAvg = tcnt > 0 ? (int)std::lround((hs0.testCount > 0 && hs1.testCount > 0) ? (hs0.avgAcc + hs1.avgAcc) * 0.5f : (hs0.testCount > 0 ? hs0.avgAcc : hs1.avgAcc)) : 0;
+        ProfilePage::Embed::syncFromHud("", pk, accAvg, hs0.streakDays, tcnt);
+    }
+    TypingBackend::setGlobalRetryHandler([&](const TypingBackend::AttemptConfig& acfg) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        closeActivePanel();
+        if (acfg.kind == TypingBackend::EngineKind::Exam) {
+            ExamTyping::Config ecfg;
+            ecfg.language         = acfg.language;
+            ecfg.difficulty       = acfg.difficulty;
+            ecfg.durationMin      = acfg.durationMin;
+            ecfg.useBackspace     = acfg.useBackspace;
+            ecfg.backspaceWordLock = acfg.backspaceWordLock;
+            ecfg.highlightRunning = acfg.highlightRunning;
+            ecfg.highlightWrong   = acfg.highlightWrong;
+            ecfg.colorCorrect     = acfg.colorCorrect;
+            ecfg.colorWrong       = acfg.colorWrong;
+            ecfg.examName         = acfg.examName;
+            ecfg.subExamName      = acfg.subExamName;
+            ecfg.keystrokeTarget  = acfg.keystrokeTarget;
+            ecfg.topic            = acfg.topic;
+            ecfg.paragraphText    = acfg.paragraphText;
+            ExamTyping::Embed::open(WIN, REN, fw, fh, ecfg);
+        } else if (acfg.kind == TypingBackend::EngineKind::InstantSprint) {
+            InstantSprint::Embed::openDirect(WIN, REN, fw, fh, acfg.language == "hi" ? 1 : 0, acfg.durationMin);
+        } else {
+            TypingTestSession::Config tcfg;
+            tcfg.language         = acfg.language;
+            tcfg.difficulty       = acfg.difficulty;
+            tcfg.durationMin      = acfg.durationMin;
+            tcfg.useBackspace     = acfg.useBackspace;
+            tcfg.highlightRunning = acfg.highlightRunning;
+            tcfg.highlightWrong   = acfg.highlightWrong;
+            tcfg.colorCorrect     = acfg.colorCorrect;
+            tcfg.colorWrong       = acfg.colorWrong;
+            tcfg.topic            = acfg.topic;
+            tcfg.paragraphText    = acfg.paragraphText;
+            TypingTestSession::Mode md = (acfg.kind == TypingBackend::EngineKind::Raw)
+                ? TypingTestSession::Mode::Raw : TypingTestSession::Mode::Custom;
+            TypingTestSession::open(WIN, REN, fw, fh, md, tcfg);
+        }
+    });
+    if (openGameOnStart) TypingArcade::Embed::open(REN, 860, 680, (int)W, (int)H, ProfilePage::Embed::userName());
+    else if (openLearnOnStart) LearnTyping::Embed::open(WIN, REN, 860, 680, (int)W, (int)H, ProfilePage::Embed::userName());
+    else if (openRaceOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        TypingRace::Embed::open(WIN, REN, fw, fh, ProfilePage::Embed::userName());
+    } else if (openSprintOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        InstantSprint::Embed::open(WIN, REN, fw, fh, ProfilePage::Embed::userName());
+    } else if (openTypingCustomOnStart || openTypingRowOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        std::string lang = openTypingHiOnStart ? "hi" : "en";
+        std::string diff = openTypingAdvOnStart ? "advanced" : "standard";
+        const auto& items = ParagraphBank::listFor(lang, diff);
+        TypingTestSession::Config cfg;
+        cfg.language = lang;
+        cfg.difficulty = diff;
+        cfg.playerName = ProfilePage::Embed::userName();
+        if (!items.empty()) {
+            cfg.topic = items[0].topic;
+            cfg.paragraphText = items[0].text;
+        }
+        TypingTestSession::Mode md = openTypingRowOnStart ? TypingTestSession::Mode::Raw
+                                                          : TypingTestSession::Mode::Custom;
+        TypingTestSession::open(WIN, REN, fw, fh, md, cfg);
+    } else if (openExamConfigOnStart) {
+        ExamConfig::Embed::open(WIN, REN, 456, 680, ProfilePage::Embed::userName());
+        if (openExamArOnStart) ExamConfig::Embed::setArModeForTest(true, openTypingHiOnStart ? "hi" : "en");
+    } else if (openTestHistoryOnStart) {
+        TestHistoryPage::Embed::open(WIN, REN, 860, 680);
+    } else if (openReviewOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        TypingBackend::AttemptConfig acfg;
+        acfg.kind = TypingBackend::EngineKind::Custom;
+        acfg.language = openReviewHiOnStart ? "hi" : "en";
+        acfg.difficulty = "standard";
+        acfg.durationMin = 1;
+        acfg.topic = openReviewHiOnStart ? "Hindi Review Demo" : "English Review Demo";
+        acfg.paragraphText = openReviewHiOnStart
+            ? "अभ्यास से ही कौशल निखरता है और हर दिन की मेहनत सफलता की ओर ले जाती है"
+            : "practice turns focus into steady typing fluency with rhythm and clean posture every single day";
+        TypingBackend::Attempt att;
+        att.init(acfg, TypingBackend::splitWordsUtf8(acfg.paragraphText));
+        double simT = 1.0;
+        const std::vector<std::string> wds = TypingBackend::splitWordsUtf8(acfg.paragraphText);
+        for (size_t wi = 0; wi < wds.size(); ++wi) {
+            std::string typed = wds[wi];
+            if (wi == 3) typed = openReviewHiOnStart ? "गलत" : "tpying";
+            if (wi == 7) typed = openReviewHiOnStart ? "शब्द" : "rhytm";
+            // Type UTF-8 codepoints sequentially for simulated telemetry
+            for (size_t p = 0; p < typed.size();) {
+                unsigned char c = (unsigned char)typed[p];
+                size_t clen = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
+                if (p + clen > typed.size()) clen = typed.size() - p;
+                att.typeToken(typed.substr(p, clen), simT);
+                p += clen;
+                simT += 0.14;
+            }
+            if (wi + 1 < wds.size()) {
+                att.typeToken(" ", simT);
+                simT += 0.16;
+            }
+        }
+        att.finish(simT, false);
+        if (openReviewEmbeddedOnStart) openEmbeddedReview(att.buildResult(simT, false));
+        else ReviewPage::Embed::open(WIN, REN, fw, fh, att.buildResult(simT, false), true);
+    } else if (openExamTypingOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        std::string lang = openTypingHiOnStart ? "hi" : "en";
+        const auto& items = ParagraphBank::listFor(lang, "standard");
+        ExamTyping::Config ecfg;
+        ecfg.language = lang;
+        ecfg.difficulty = "standard";
+        ecfg.durationMin = 15;
+        ecfg.useBackspace = true;
+        ecfg.highlightRunning = false;
+        ecfg.highlightWrong = false;
+        ecfg.colorCorrect = false;
+        ecfg.colorWrong = false;
+        ecfg.playerName = ProfilePage::Embed::userName();
+        ecfg.examName = "SSC";
+        ecfg.subExamName = "CGL";
+        ecfg.keystrokeTarget = 2000;
+        if (!items.empty()) {
+            ecfg.topic = items[0].topic;
+            ecfg.paragraphText = items[0].text;
+        }
+        ExamTyping::Embed::open(WIN, REN, fw, fh, ecfg);
+    } else if (openTypingTestOnStart) {
+        TypingTestSetup::open(WIN, REN, 456, 680, 456, 680, ProfilePage::Embed::userName(), "typing-test");
+        TypingTestSetup::setSelection(openTypingHiOnStart ? "hi" : "en", openTypingAdvOnStart ? "advanced" : "standard");
+    } else if (openCustomConfigOnStart) {
+        CustomTypingConfig::open(WIN, REN, 520, 680);
+        if (openCustomConfigNbOnStart) CustomTypingConfig::selectTabForTest(true);
+        else if (openNotebookSampleOnStart) {
+            CustomTypingConfig::setOwnTextForTest(
+                openNotebookHiOnStart ? "भारत का संविधान हमें स्वतंत्रता और समानता देता है।"
+                                      : "Practice makes typing effortless and precise across longer custom essays.",
+                openNotebookHiOnStart ? "hi" : "en", 5);
+        }
+    } else if (openNotebookOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        NotebookSession::Config ncfg;
+        ncfg.language = openNotebookHiOnStart ? "hi" : "en";
+        ncfg.durationMin = 15;
+        ncfg.targetEnabled = true;
+        ncfg.targetWords = true;
+        ncfg.targetValue = 50;
+        NotebookSession::Embed::open(WIN, REN, fw, fh, ncfg);
+        if (openNotebookSampleOnStart) {
+            NotebookSession::Embed::injectTextForTest(
+                openNotebookHiOnStart ? "नियमित अभ्यास से हिंदी मंगल इनस्क्रिप्ट टाइपिंग तेज और सटीक होती है। "
+                                      : "Steady rhythmic typing in the notebook builds endurance and focus.",
+                0.28);
+            if (openNotebookResultOnStart) {
+                NotebookSession::Embed::finishForTest("Session Complete!");
+            }
+        }
+    } else if (openOnlineHubOnStart) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        OnlineTestHub::open(WIN, REN, fw, fh, ProfilePage::Embed::userName(), openOnlineCreateOnStart, openOnlinePassagesOnStart, openOnlineArOnStart);
+    } else if (openProfileOnStart || openProfileMsgOnStart || openProfileFbOnStart || openProfileBadgesOnStart || openProfilePrivOnStart) {
+        TypingBackend::HomeStats hs0 = TypingBackend::computeHomeStats(0, TypingBackend::TimeRange::ALL);
+        int tcnt = (int)TypingBackend::allSavedSessions().size();
+        ProfilePage::Embed::syncFromHud("", (int)std::lround(hs0.peakWpm), (int)std::lround(hs0.avgAcc), hs0.streakDays, tcnt);
+        ProfilePage::Embed::open(WIN, REN, 520, 680, 380, 680);
+        if (openProfileMsgOnStart) ProfilePage::Embed::openRightMessages();
+        else if (openProfileFbOnStart) ProfilePage::Embed::openRightFeedback();
+        else if (openProfileBadgesOnStart) ProfilePage::Embed::openRightBadges();
+        else if (openProfilePrivOnStart) ProfilePage::Embed::openRightPrivacy();
+    }
+
+    if (startHiOnBoot) { lang = 1; langPos = 1.f; }
+
+    CustomTypingConfig::setStartOwnTextHandler([&](const CustomTypingConfig::OwnTextLaunch& ot) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        TypingTestSession::Config cfg;
+        cfg.language         = ot.language;
+        cfg.difficulty       = "standard";
+        cfg.durationMin      = std::max(1, ot.durationMin);
+        cfg.useBackspace     = ot.useBackspace;
+        cfg.highlightRunning = ot.highlightRunning;
+        cfg.highlightWrong   = ot.highlightWrong;
+        cfg.colorCorrect     = ot.colorCorrect;
+        cfg.colorWrong       = ot.colorWrong;
+        cfg.playerName       = ProfilePage::Embed::userName();
+        cfg.topic            = "Custom Text";
+        cfg.paragraphText    = ot.text;
+        CustomTypingConfig::close();
+        TypingTestSession::open(WIN, REN, fw, fh, TypingTestSession::Mode::Custom, cfg);
+    });
+
+    CustomTypingConfig::setStartNotebookHandler([&](const CustomTypingConfig::NotebookLaunch& nb) {
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        NotebookSession::Config ncfg;
+        ncfg.language         = nb.language;
+        ncfg.durationMin      = nb.durationMin;
+        ncfg.targetEnabled    = nb.targetEnabled;
+        ncfg.targetWords      = nb.targetWords;
+        ncfg.targetValue      = nb.targetValue;
+        ncfg.useBackspace     = nb.useBackspace;
+        ncfg.highlightRunning = nb.highlightRunning;
+        CustomTypingConfig::close();
+        NotebookSession::Embed::open(WIN, REN, fw, fh, ncfg);
+    });
+
+    TypingTestSession::setModeChangedHandler([](TypingTestSession::Mode m) {
+        TypingTestSetup::setTestMode(m == TypingTestSession::Mode::Raw ? "raw" : "custom");
+    });
+
+    // Launch the configured typing test or exam session with the chosen paragraph.
+    TypingTestSetup::setStartHandler([&](const std::string& paragraphText) {
+        const TypingTestSetup::ConfigState& sc = TypingTestSetup::state();
+        int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        if (sc.source == "exam") {
+            ExamTyping::Config ecfg;
+            ecfg.language         = sc.language;
+            ecfg.difficulty       = sc.difficulty;
+            ecfg.durationMin      = sc.duration;
+            ecfg.useBackspace     = sc.useBackspace;
+            ecfg.backspaceWordLock = ExamConfig::Embed::state().backspaceWordLock;
+            ecfg.highlightRunning = sc.highlightRunning;
+            ecfg.highlightWrong   = sc.highlightWrong;
+            ecfg.colorCorrect     = sc.colorCorrect;
+            ecfg.colorWrong       = sc.colorWrong;
+            ecfg.playerName       = sc.playerName;
+            ecfg.examName         = sc.examName;
+            ecfg.subExamName      = sc.subExamName;
+            ecfg.keystrokeTarget  = sc.keystrokeTarget;
+            ecfg.topic            = sc.selectedParagraphTopic;
+            ecfg.paragraphText    = paragraphText;
+            ExamConfig::Embed::close();
+            TypingTestSetup::close();
+            ExamTyping::Embed::open(WIN, REN, fw, fh, ecfg);
+            return;
+        }
+        TypingTestSession::Config cfg;
+        cfg.language         = sc.language;
+        cfg.difficulty       = sc.difficulty;
+        cfg.durationMin      = sc.duration;
+        cfg.useBackspace     = sc.useBackspace;
+        cfg.highlightRunning = sc.highlightRunning;
+        cfg.highlightWrong   = sc.highlightWrong;
+        cfg.colorCorrect     = sc.colorCorrect;
+        cfg.colorWrong       = sc.colorWrong;
+        cfg.playerName       = sc.playerName;
+        cfg.topic            = sc.selectedParagraphTopic;
+        cfg.paragraphText    = paragraphText;
+        TypingTestSession::Mode md = (sc.testMode == "raw") ? TypingTestSession::Mode::Raw
+                                                            : TypingTestSession::Mode::Custom;
+        TypingTestSetup::close();
+        TypingTestSession::open(WIN, REN, fw, fh, md, cfg);
+    });
+
+    bool running = true;
+    bool hudSeenFinger = false;
+    Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter(), start = last, nextFitCheck = 0;
+    while (running) {
+        Uint64 fitNow = SDL_GetTicks();
+        if (fitDisplay && fitNow >= nextFitCheck) {
+            nextFitCheck = fitNow + 150;
+            fitWindowToDisplay();
+        }
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            SDL_ConvertEventToRenderCoordinates(REN, &e);
+            if (InstantSprint::Embed::isOpen() || TypingRace::Embed::isOpen() ||
+                OnlineTestHub::isFullscreenOpen() ||
+                TypingTestSession::isOpen() || NotebookSession::Embed::isOpen() ||
+                ExamTyping::Embed::isOpen() || (ReviewPage::Embed::isOpen() && !gReviewEmbedded) ||
+                TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) {
+                if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING) { running = false; break; }
+                if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+                    cardCacheClear(); if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
+                    if (gamePanelTex) { SDL_DestroyTexture(gamePanelTex); gamePanelTex = nullptr; }
+                    if (midPanelTex) { SDL_DestroyTexture(midPanelTex); midPanelTex = nullptr; }
+                    if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
+                    TypingArcade::Embed::resetAssets();
+                    LearnTyping::Embed::resetAssets();
+                    TypingRace::Embed::resetAssets();
+                    InstantSprint::Embed::resetAssets();
+                    TypingTestSession::resetAssets();
+                    NotebookSession::Embed::resetAssets();
+                    ExamTyping::Embed::resetAssets();
+                    ReviewPage::Embed::resetAssets();
+                    ExamConfig::Embed::resetAssets();
+                    CustomTypingConfig::resetAssets();
+                    OnlineTestHub::resetAssets();
+                    ProfilePage::Embed::resetAssets();
+                    for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
+                    tcache.clear();
+                }
+                if (e.type == SDL_EVENT_DISPLAY_ORIENTATION || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
+                    if (fitDisplay) fitWindowToDisplay();
+                }
+                float fx = 0, fy = 0; bool inside = true;
+                if (e.type == SDL_EVENT_MOUSE_MOTION) { fx = e.motion.x; fy = e.motion.y; }
+                else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) { fx = e.button.x; fy = e.button.y; }
+                else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) { fx = e.tfinger.x; fy = e.tfinger.y; }
+                int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+                if (ReviewPage::Embed::isOpen() && !OnlineTestHub::isFullscreenOpen())
+                    ReviewPage::Embed::onEvent(e, fx, fy, fw, fh);
+                else if (OnlineTestHub::isFullscreenOpen())
+                    OnlineTestHub::onEventFullscreen(e, fx, fy, fw, fh);
+                else if (InstantSprint::Embed::isOpen())
+                    InstantSprint::Embed::onEvent(e, fx, fy, fw, fh);
+                else if (TypingRace::Embed::isOpen())
+                    TypingRace::Embed::onEvent(e, fx, fy, fw, fh);
+                else if (TypingTestSession::isOpen())
+                    TypingTestSession::onEvent(e, fx, fy, fw, fh);
+                else if (NotebookSession::Embed::isOpen())
+                    NotebookSession::Embed::onEvent(e, fx, fy, fw, fh);
+                else if (ExamTyping::Embed::isOpen())
+                    ExamTyping::Embed::onEvent(e, fx, fy, fw, fh);
+                else {
+                    int pw = std::max(64, (int)std::lround(gamePanelRect.w > 0 ? gamePanelRect.w - 4 * SC : W * 0.68f));
+                    int ph = std::max(64, (int)std::lround(gamePanelRect.h > 0 ? gamePanelRect.h - 4 * SC : H - 28 * SC));
+                    if (TypingArcade::Embed::inFullscreenGame())
+                        TypingArcade::Embed::onEvent(e, fx, fy, inside, pw, ph, (int)W, (int)H);
+                    else
+                        LearnTyping::Embed::onEvent(e, fx, fy, inside, pw, ph, (int)W, (int)H);
+                }
+                continue;
+            }
+            if (gReviewEmbedded && ReviewPage::Embed::isOpen()) {
+                const bool isKey = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP);
+                const bool isMotion = (e.type == SDL_EVENT_MOUSE_MOTION);
+                const bool isMouseBtn = (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP);
+                const bool isWheel = (e.type == SDL_EVENT_MOUSE_WHEEL);
+                const bool isFinger = (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+                                       e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED);
+                if (isKey || isMotion || isMouseBtn || isWheel || isFinger) {
+                    int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+                    int rpx = 0, rpy = 0, rpw = 0, rph = 0;
+                    hudReviewPanelGeom(fw, fh, rpx, rpy, rpw, rph);
+                    if (isKey) {
+                        ReviewPage::Embed::onEvent(e, mx - rpx, my - rpy, rpw, rph);
+                        continue;
+                    }
+                    float gx = 0, gy = 0;
+                    if (isMotion) { gx = e.motion.x; gy = e.motion.y; }
+                    else if (isMouseBtn) { gx = e.button.x; gy = e.button.y; }
+                    else if (isWheel) { gx = mx; gy = my; }
+                    else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+                             e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) { gx = e.tfinger.x; gy = e.tfinger.y; }
+                    const bool touchMouse = (isMotion && e.motion.which == SDL_TOUCH_MOUSEID) ||
+                                            (isMouseBtn && e.button.which == SDL_TOUCH_MOUSEID);
+                    if (isFinger) hudSeenFinger = true;
+                    if (hudSeenFinger && touchMouse) continue;
+                    float lx = gx - rpx, ly = gy - rpy;
+                    bool inside = (lx >= 0 && lx < rpw && ly >= 0 && ly < rph);
+                    if (isMotion) {
+                        mx = gx; my = gy;
+                        ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph);
+                        if (inside) continue;
+                    } else if (isMouseBtn) {
+                        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                            if (e.button.button == SDL_BUTTON_LEFT && inside) {
+                                ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph);
+                                gReviewPtrCaptured = true;
+                                continue;
+                            }
+                            if (inside) continue;
+                        } else {
+                            if (gReviewPtrCaptured) {
+                                ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph);
+                                gReviewPtrCaptured = false;
+                                continue;
+                            }
+                            if (inside) continue;
+                        }
+                    } else if (isWheel) {
+                        if (inside) { ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph); continue; }
+                    } else if (isFinger) {
+                        if (e.type == SDL_EVENT_FINGER_DOWN) {
+                            if (inside) {
+                                ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph);
+                                gReviewPtrCaptured = true;
+                                continue;
+                            }
+                        } else if (e.type == SDL_EVENT_FINGER_MOTION) {
+                            if (gReviewPtrCaptured) { ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph); continue; }
+                        } else {
+                            if (gReviewPtrCaptured) {
+                                ReviewPage::Embed::onEvent(e, lx, ly, rpw, rph);
+                                gReviewPtrCaptured = false;
+                                continue;
+                            }
+                            if (inside) continue;
+                        }
+                    }
+                }
+            }
+            if ((gamePanelOpen() || ProfilePage::Embed::isOpen() || TypingTestSetup::isConfigOpen() || ExamConfig::Embed::isOpen() || CustomTypingConfig::isOpen()) && !calOpenT) {
+                auto coordsFor = [&](const SDL_FRect& pr, int& pw, int& ph, float& lx, float& ly, bool& inside) {
+                    float gx = pr.x + 2 * SC, gy = pr.y + 2 * SC;
+                    pw = std::max(64, (int)std::lround(pr.w - 4 * SC));
+                    ph = std::max(64, (int)std::lround(pr.h - 4 * SC));
+                    lx = -1; ly = -1; inside = false;
+                    if (e.type == SDL_EVENT_MOUSE_MOTION) { lx = e.motion.x - gx; ly = e.motion.y - gy; inside = (lx >= 0 && lx < pw && ly >= 0 && ly < ph); }
+                    else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) { lx = e.button.x - gx; ly = e.button.y - gy; inside = (lx >= 0 && lx < pw && ly >= 0 && ly < ph); }
+                    else if (e.type == SDL_EVENT_MOUSE_WHEEL) { lx = mx - gx; ly = my - gy; inside = (lx >= 0 && lx < pw && ly >= 0 && ly < ph); }
+                    else if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) { lx = e.tfinger.x - gx; ly = e.tfinger.y - gy; inside = (lx >= 0 && lx < pw && ly >= 0 && ly < ph); }
+                };
+                if (e.type != SDL_EVENT_QUIT && e.type != SDL_EVENT_TERMINATING) {
+                    if (gamePanelOpen()) {
+                        int pw = 0, ph = 0; float lx = 0, ly = 0; bool inside = false;
+                        coordsFor(gamePanelRect, pw, ph, lx, ly, inside);
+                        if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::onEvent(e, lx, ly, inside, pw, ph, (int)W, (int)H);
+                        else if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::onEvent(e, lx, ly, inside, pw, ph);
+                        else TypingArcade::Embed::onEvent(e, lx, ly, inside, pw, ph, (int)W, (int)H);
+                    } else if (ProfilePage::Embed::isOpen()) {
+                        int mw = 0, mh = 0; float mxp = 0, myp = 0; bool minside = false;
+                        coordsFor(midPanelRect, mw, mh, mxp, myp, minside);
+                        ProfilePage::Embed::onEventMid(e, mxp, myp, minside, mw, mh);
+                        bool rinside = false;
+                        if (ProfilePage::Embed::isRightOpen()) {
+                            int rw = 0, rh = 0; float rxp = 0, ryp = 0;
+                            coordsFor(rightPanelRect, rw, rh, rxp, ryp, rinside);
+                            ProfilePage::Embed::onEventRight(e, rxp, ryp, rinside, rw, rh);
+                        }
+                        if (!minside && !rinside &&
+                            ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) ||
+                             e.type == SDL_EVENT_FINGER_DOWN)) {
+                            ProfilePage::Embed::clearFocus();
+                        }
+                    } else if (ExamConfig::Embed::isOpen()) {
+                        int mw = 0, mh = 0; float mxp = 0, myp = 0; bool minside = false;
+                        coordsFor(midPanelRect, mw, mh, mxp, myp, minside);
+                        ExamConfig::Embed::onEvent(e, mxp, myp, minside, mw, mh);
+                        if (TypingTestSetup::isParagraphOpen()) {
+                            int rw = 0, rh = 0; float rxp = 0, ryp = 0; bool rinside = false;
+                            coordsFor(rightPanelRect, rw, rh, rxp, ryp, rinside);
+                            TypingTestSetup::onEventParagraph(e, rxp, ryp, rinside, rw, rh);
+                        }
+                    } else if (TypingTestSetup::isConfigOpen()) {
+                        int mw = 0, mh = 0; float mxp = 0, myp = 0; bool minside = false;
+                        coordsFor(midPanelRect, mw, mh, mxp, myp, minside);
+                        TypingTestSetup::onEventConfig(e, mxp, myp, minside, mw, mh);
+                        if (TypingTestSetup::isParagraphOpen()) {
+                            int rw = 0, rh = 0; float rxp = 0, ryp = 0; bool rinside = false;
+                            coordsFor(rightPanelRect, rw, rh, rxp, ryp, rinside);
+                            TypingTestSetup::onEventParagraph(e, rxp, ryp, rinside, rw, rh);
+                        }
+                    } else if (CustomTypingConfig::isOpen()) {
+                        int mw = 0, mh = 0; float mxp = 0, myp = 0; bool minside = false;
+                        coordsFor(midPanelRect, mw, mh, mxp, myp, minside);
+                        CustomTypingConfig::onEvent(e, mxp, myp, minside, mw, mh);
+                    }
+                }
+            }
+            switch (e.type) {
+            case SDL_EVENT_QUIT: running = false; break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (hudSeenFinger && e.motion.which == SDL_TOUCH_MOUSEID) break;
+                mx = e.motion.x; my = e.motion.y; break;
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE: mx = my = -9999; break;
+            case SDL_EVENT_RENDER_TARGETS_RESET: case SDL_EVENT_RENDER_DEVICE_RESET:   // GPU context lost: drop every cached texture, they are rebuilt on demand
+                cardCacheClear(); if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
+                if (gamePanelTex) { SDL_DestroyTexture(gamePanelTex); gamePanelTex = nullptr; }
+                if (midPanelTex) { SDL_DestroyTexture(midPanelTex); midPanelTex = nullptr; }
+                if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
+                TypingArcade::Embed::resetAssets();
+                LearnTyping::Embed::resetAssets();
+                TypingRace::Embed::resetAssets();
+                InstantSprint::Embed::resetAssets();
+                TypingTestSession::resetAssets();
+                NotebookSession::Embed::resetAssets();
+                ExamTyping::Embed::resetAssets();
+                ExamConfig::Embed::resetAssets();
+                CustomTypingConfig::resetAssets();
+                OnlineTestHub::resetAssets();
+                TestHistoryPage::Embed::resetAssets();
+                ProfilePage::Embed::resetAssets();
+                ReviewPage::Embed::resetAssets();
+                TypingTestSetup::resetAssets();
+                for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
+                tcache.clear(); break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (hudSeenFinger && e.button.which == SDL_TOUCH_MOUSEID) break;
+                if (e.button.button == SDL_BUTTON_LEFT) { mx = e.button.x; my = e.button.y; mouseDown = true; pressedId = topHit(mx, my); }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_UP: {
+                if (hudSeenFinger && e.button.which == SDL_TOUCH_MOUSEID) break;
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    mx = e.button.x; my = e.button.y; mouseDown = false;
+                    int id = topHit(mx, my);
+                    bool match = (id >= 0 && (id == pressedId || ((id == ID_PROFILE || id == ID_PROFILE_BTN) && (pressedId == ID_PROFILE || pressedId == ID_PROFILE_BTN))));
+                    if (match) activate(id);
+                    pressedId = -1;
+                }
+                break;
+            }
+            case SDL_EVENT_FINGER_DOWN:
+                hudSeenFinger = true;
+                mx = e.tfinger.x; my = e.tfinger.y; mouseDown = true; pressedId = topHit(mx, my);
+                break;
+            case SDL_EVENT_FINGER_MOTION:
+                hudSeenFinger = true;
+                mx = e.tfinger.x; my = e.tfinger.y;
+                break;
+            case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
+                hudSeenFinger = true;
+                mx = e.tfinger.x; my = e.tfinger.y; mouseDown = false;
+                if (e.type == SDL_EVENT_FINGER_UP) {
+                    int id = topHit(mx, my);
+                    bool match = (id >= 0 && (id == pressedId || ((id == ID_PROFILE || id == ID_PROFILE_BTN) && (pressedId == ID_PROFILE || pressedId == ID_PROFILE_BTN))));
+                    if (match) activate(id);
+                }
+                pressedId = -1;
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (!e.key.repeat) {
+                    if ((e.key.key == SDLK_LSHIFT || e.key.key == SDLK_RSHIFT) && !shiftOn) { shiftOn = true; resetInspect(); }
+                    if (e.key.key == SDLK_ESCAPE && calOpenT) calOpenT = false;
+                }
+                break;
+            case SDL_EVENT_KEY_UP: if ((e.key.key == SDLK_LSHIFT || e.key.key == SDLK_RSHIFT) && shiftOn) { shiftOn = false; resetInspect(); } break;
+            case SDL_EVENT_DISPLAY_ORIENTATION: case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                if (fitDisplay) fitWindowToDisplay();
+                break;
+            // Resize needs no special handling: the whole layout is recomputed from the live output size every frame.
+            case SDL_EVENT_WINDOW_RESIZED: case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: break;
+            default: break;
+            }
+        }
+        Uint64 now = SDL_GetPerformanceCounter();
+        float dt = std::min(0.05f, (float)(now - last) / (float)freq); last = now;
+        static double accFrame = 0, accPresent = 0; static int accN = 0, frameNo = 0; static int geom0 = 0;
+        Uint64 f0 = SDL_GetPerformanceCounter();
+        FirebaseClient::pollCallbacks();
+        frame((float)(now - start) / (float)freq, dt);
+        Uint64 f1 = SDL_GetPerformanceCounter();
+        if (shotPath && ++frameNo == shotFrame) { if (SDL_Surface* sf = SDL_RenderReadPixels(REN, nullptr)) { SDL_SaveBMP(sf, shotPath); SDL_DestroySurface(sf); } running = false; }
+        SDL_RenderPresent(REN);
+        Uint64 f2 = SDL_GetPerformanceCounter();
+        if (perf) {   // --perf: average CPU ms per frame (draw submit / present) and geometry batches per frame, logged every 120 frames
+            accFrame += (double)(f1 - f0) * 1000.0 / (double)freq; accPresent += (double)(f2 - f1) * 1000.0 / (double)freq;
+            if (++accN == 120) { SDL_Log("perf: frame() %.2f ms | present %.2f ms | geometry batches/frame %d", accFrame / accN, accPresent / accN, (gGeomCalls - geom0) / accN); accFrame = accPresent = 0; accN = 0; geom0 = gGeomCalls; }
+        }
+        if (vncMode) {
+            SDL_Delay(25);   // yield CPU to Xvnc so RFB pointer events and screen updates remain responsive
+        } else if (!vsync) { float ms = (float)(f2 - f0) * 1000.f / (float)freq; if (ms < 16.f) SDL_Delay((Uint32)(16.f - ms)); }
+    }
+    TypingArcade::Embed::close();
+    TypingArcade::Embed::resetAssets();
+    LearnTyping::Embed::close();
+    LearnTyping::Embed::resetAssets();
+    TestHistoryPage::Embed::close();
+    TestHistoryPage::Embed::resetAssets();
+    TypingRace::Embed::close();
+    InstantSprint::Embed::close();
+    TypingTestSession::close();
+    NotebookSession::Embed::close();
+    NotebookSession::Embed::resetAssets();
+    CustomTypingConfig::close();
+    CustomTypingConfig::resetAssets();
+    OnlineTestHub::close();
+    OnlineTestHub::resetAssets();
+    ExamTyping::Embed::close();
+    ExamTyping::Embed::resetAssets();
+    ReviewPage::Embed::close();
+    ReviewPage::Embed::resetAssets();
+    ExamConfig::Embed::close();
+    ExamConfig::Embed::resetAssets();
+    ProfilePage::Embed::close();
+    ProfilePage::Embed::resetAssets();
+    TypingTestSetup::close();
+    TypingTestSetup::resetAssets();
+    FirebaseClient::shutdown();
+    if (gamePanelTex) SDL_DestroyTexture(gamePanelTex);
+    if (midPanelTex) SDL_DestroyTexture(midPanelTex);
+    if (rightPanelTex) SDL_DestroyTexture(rightPanelTex);
+    for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
+    if (gBgTex) SDL_DestroyTexture(gBgTex);
+    cardCacheClear();
+    SDL_DestroyRenderer(REN); SDL_DestroyWindow(WIN);
+    TTF_Quit(); SDL_Quit();
+    return 0;
+}

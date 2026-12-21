@@ -1,0 +1,1340 @@
+#include "typing_backend.hpp"
+#include "hindi_keymap.hpp"
+#include "test_history_page.hpp"
+#include "profile_page.hpp"
+#include "paragraph_bank.hpp"
+
+#include <SDL3/SDL.h>
+#include <zlib.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <sstream>
+#include <unordered_set>
+
+namespace TypingBackend {
+namespace {
+
+constexpr uint32_t ARCHIVE_MAGIC = 0x544D5332u; // "TMS2"
+constexpr int MAX_SAVED_SESSIONS = 120;
+
+std::vector<SessionResult> g_sessions;
+struct PracticeRec {
+    int64_t epoch = 0;
+    bool hindi = false;
+    int durationSec = 0;
+    int keys = 0;
+    int correct = 0;
+    int wrong = 0;
+};
+std::vector<PracticeRec> g_practiceLogs;
+bool g_loaded = false;
+uint64_t g_nextSessionId = 1;
+RetryCallback g_retryCb;
+
+std::string storeDir() {
+    char* pref = SDL_GetPrefPath("TypingMaestro", "Telemetry");
+    if (!pref) return {};
+    std::string d(pref);
+    SDL_free(pref);
+    return d;
+}
+
+std::string sessionsPath() {
+    std::string d = storeDir();
+    return d.empty() ? std::string() : (d + "sessions_v2.bin");
+}
+
+std::string practiceLogPath() {
+    std::string d = storeDir();
+    return d.empty() ? std::string() : (d + "practice_log.dat");
+}
+
+std::u32string utf8ToU32(const std::string& s) {
+    std::vector<uint32_t> cps = HindiKeymap::utf8Decode(s);
+    std::u32string out;
+    out.reserve(cps.size());
+    for (uint32_t c : cps) out.push_back((char32_t)c);
+    return out;
+}
+
+std::string u32ToUtf8(const std::u32string& s) {
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (char32_t c : s) out += HindiKeymap::utf8Encode((uint32_t)c);
+    return out;
+}
+
+void popLastUtf8(std::string& s) {
+    if (s.empty()) return;
+    size_t i = s.size() - 1;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0u) == 0x80u) --i;
+    s.resize(i);
+}
+
+std::string dayKey(int64_t epoch) {
+    std::time_t tt = (std::time_t)epoch;
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &tt);
+#else
+    localtime_r(&tt, &tm);
+#endif
+    char b[24];
+    std::snprintf(b, sizeof(b), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return b;
+}
+
+std::string formatDateStamp(int64_t epoch) {
+    std::time_t tt = (std::time_t)epoch;
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &tt);
+#else
+    localtime_r(&tt, &tm);
+#endif
+    char b[32];
+    std::snprintf(b, sizeof(b), "%02d/%02d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_hour, tm.tm_min);
+    return b;
+}
+
+std::string computeRank(float netWpm, float acc) {
+    if (acc >= 97.f && netWpm >= 65.f) return "S+";
+    if (acc >= 95.f && netWpm >= 48.f) return "S";
+    if (acc >= 92.f && netWpm >= 35.f) return "A+";
+    if (acc >= 88.f && netWpm >= 25.f) return "A";
+    if (acc >= 82.f && netWpm >= 16.f) return "B";
+    if (acc >= 75.f) return "C";
+    return "D";
+}
+
+// ---------- Binary Writer / Reader for full SessionResult archive ----------
+struct BinOut {
+    std::vector<uint8_t> buf;
+    template <typename T> void pod(const T& v) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+    void str(const std::string& s) {
+        uint32_t n = (uint32_t)s.size();
+        pod(n);
+        if (n > 0) buf.insert(buf.end(), s.begin(), s.end());
+    }
+    void strVec(const std::vector<std::string>& v) {
+        uint32_t n = (uint32_t)v.size(); pod(n);
+        for (const auto& s : v) str(s);
+    }
+    void pairVec(const std::vector<WordPair>& v) {
+        uint32_t n = (uint32_t)v.size(); pod(n);
+        for (const auto& p : v) { str(p.first); str(p.second); }
+    }
+};
+
+struct BinIn {
+    const uint8_t* p = nullptr;
+    size_t n = 0, pos = 0;
+    bool ok = true;
+    template <typename T> void pod(T& v) {
+        if (!ok || pos + sizeof(T) > n) { ok = false; return; }
+        std::memcpy(&v, p + pos, sizeof(T));
+        pos += sizeof(T);
+    }
+    void str(std::string& s) {
+        uint32_t len = 0; pod(len);
+        if (!ok || len > (1u << 22) || pos + len > n) { ok = false; return; }
+        s.assign(reinterpret_cast<const char*>(p + pos), len);
+        pos += len;
+    }
+    void strVec(std::vector<std::string>& v) {
+        uint32_t len = 0; pod(len);
+        if (!ok || len > 50000u) { ok = false; return; }
+        v.resize(len);
+        for (uint32_t i = 0; i < len; ++i) str(v[i]);
+    }
+    void pairVec(std::vector<WordPair>& v) {
+        uint32_t len = 0; pod(len);
+        if (!ok || len > 50000u) { ok = false; return; }
+        v.resize(len);
+        for (uint32_t i = 0; i < len; ++i) { str(v[i].first); str(v[i].second); }
+    }
+};
+
+void writeSession(BinOut& b, const SessionResult& s) {
+    b.pod(s.id);
+    uint8_t kind = (uint8_t)s.kind; b.pod(kind);
+    b.pod(s.timestampEpoch);
+    b.str(s.modeTitle); b.str(s.tag); b.str(s.rank); b.str(s.badgeText);
+    uint8_t bp = s.badgePositive ? 1 : 0; b.pod(bp);
+    b.str(s.timeLabel); b.str(s.durShort); b.str(s.dateLabel);
+    b.str(s.language); b.str(s.langCode); b.str(s.wpmDelta); b.pod(s.deltaVal);
+
+    b.pod(s.netWpm); b.pod(s.rawWpm); b.pod(s.peakWpm);
+    b.pod(s.accuracy); b.pod(s.consistency); b.pod(s.elapsedSec);
+    b.pod(s.wordsTotal); b.pod(s.wordsCorrect); b.pod(s.wordsWrong);
+    b.pod(s.keysTotal); b.pod(s.keysCorrect); b.pod(s.keysError);
+    b.pod(s.backspaces); b.pod(s.extra); b.pod(s.missed);
+
+    uint8_t ex = s.isExam ? 1 : 0; b.pod(ex);
+    b.pod(s.examTargetKeystrokes);
+    uint8_t exm = s.examTargetMet ? 1 : 0; b.pod(exm);
+
+    b.strVec(s.bsDetails); b.strVec(s.extraDetails); b.strVec(s.missedDetails);
+
+    int langIdx = (s.langCode == "HI") ? 1 : 0;
+    b.pod(langIdx);
+    for (int sh = 0; sh < 2; ++sh) {
+        for (int r = 0; r < KeymapHeatmap::NUM_ROWS; ++r) {
+            uint32_t cols = (uint32_t)s.keyGrid[sh].rows[r].size();
+            b.pod(cols);
+            for (uint32_t c = 0; c < cols; ++c) {
+                const auto& ks = s.keyGrid[sh].rows[r][c];
+                b.pod(ks.hits); b.pod(ks.errors); b.pod(ks.timeSec);
+                if (c < 20) b.pairVec(s.keyWrongWords[sh][r][c]);
+                else { std::vector<WordPair> empty; b.pairVec(empty); }
+            }
+        }
+    }
+
+    b.pod(s.left); b.pod(s.right);
+    b.strVec(s.tlLabels);
+    { uint32_t n = (uint32_t)s.tlNet.size(); b.pod(n); for (float v : s.tlNet) b.pod(v); }
+    { uint32_t n = (uint32_t)s.tlRaw.size(); b.pod(n); for (float v : s.tlRaw) b.pod(v); }
+    { uint32_t n = (uint32_t)s.tlErr.size(); b.pod(n); for (int v : s.tlErr) b.pod(v); }
+    {
+        uint32_t n = (uint32_t)s.tlWords.size(); b.pod(n);
+        for (const auto& wv : s.tlWords) b.pairVec(wv);
+    }
+    {
+        uint32_t n = (uint32_t)s.paragraph.size(); b.pod(n);
+        for (const auto& pr : s.paragraph) { b.str(pr.typed); b.str(pr.expected); b.pod(pr.state); }
+    }
+
+    const AttemptConfig& rc = s.replayConfig;
+    uint8_t rk = (uint8_t)rc.kind; b.pod(rk);
+    b.str(rc.language); b.str(rc.difficulty); b.str(rc.topic);
+    b.str(rc.examName); b.str(rc.subExamName);
+    b.pod(rc.keystrokeTarget); b.pod(rc.durationMin);
+    uint8_t flags = (rc.useBackspace ? 1 : 0) | (rc.backspaceWordLock ? 2 : 0)
+                  | (rc.loopWords ? 4 : 0) | (rc.charStreamSkipMode ? 8 : 0)
+                  | (rc.finishOnExactLastWord ? 16 : 0)
+                  | (rc.highlightRunning ? 32 : 0) | (rc.highlightWrong ? 64 : 0)
+                  | (rc.colorCorrect ? 128 : 0);
+    b.pod(flags);
+    uint8_t ccw = rc.colorWrong ? 1 : 0; b.pod(ccw);
+    b.str(rc.paragraphText);
+}
+
+bool readSession(BinIn& b, SessionResult& s) {
+    b.pod(s.id);
+    uint8_t kind = 0; b.pod(kind); s.kind = (EngineKind)kind;
+    b.pod(s.timestampEpoch);
+    b.str(s.modeTitle); b.str(s.tag); b.str(s.rank); b.str(s.badgeText);
+    uint8_t bp = 0; b.pod(bp); s.badgePositive = bp != 0;
+    b.str(s.timeLabel); b.str(s.durShort); b.str(s.dateLabel);
+    b.str(s.language); b.str(s.langCode); b.str(s.wpmDelta); b.pod(s.deltaVal);
+
+    b.pod(s.netWpm); b.pod(s.rawWpm); b.pod(s.peakWpm);
+    b.pod(s.accuracy); b.pod(s.consistency); b.pod(s.elapsedSec);
+    b.pod(s.wordsTotal); b.pod(s.wordsCorrect); b.pod(s.wordsWrong);
+    b.pod(s.keysTotal); b.pod(s.keysCorrect); b.pod(s.keysError);
+    b.pod(s.backspaces); b.pod(s.extra); b.pod(s.missed);
+
+    uint8_t ex = 0; b.pod(ex); s.isExam = ex != 0;
+    b.pod(s.examTargetKeystrokes);
+    uint8_t exm = 0; b.pod(exm); s.examTargetMet = exm != 0;
+
+    b.strVec(s.bsDetails); b.strVec(s.extraDetails); b.strVec(s.missedDetails);
+
+    int langIdx = 0; b.pod(langIdx);
+    for (int sh = 0; sh < 2; ++sh) {
+        s.keyGrid[sh].initForLayout(langIdx, sh);
+        for (int r = 0; r < KeymapHeatmap::NUM_ROWS; ++r) {
+            uint32_t cols = 0; b.pod(cols);
+            if (!b.ok || cols > 32) return false;
+            for (uint32_t c = 0; c < cols; ++c) {
+                KeymapHeatmap::KeyStats ks;
+                b.pod(ks.hits); b.pod(ks.errors); b.pod(ks.timeSec);
+                std::vector<WordPair> ww;
+                b.pairVec(ww);
+                if (!b.ok) return false;
+                if (c < s.keyGrid[sh].rows[r].size()) s.keyGrid[sh].rows[r][c] = ks;
+                if (c < 20) s.keyWrongWords[sh][r][c] = std::move(ww);
+            }
+        }
+    }
+
+    b.pod(s.left); b.pod(s.right);
+    b.strVec(s.tlLabels);
+    {
+        uint32_t n = 0; b.pod(n);
+        if (!b.ok || n > 2000) return false;
+        s.tlNet.resize(n); for (uint32_t i = 0; i < n; ++i) b.pod(s.tlNet[i]);
+    }
+    {
+        uint32_t n = 0; b.pod(n);
+        if (!b.ok || n > 2000) return false;
+        s.tlRaw.resize(n); for (uint32_t i = 0; i < n; ++i) b.pod(s.tlRaw[i]);
+    }
+    {
+        uint32_t n = 0; b.pod(n);
+        if (!b.ok || n > 2000) return false;
+        s.tlErr.resize(n); for (uint32_t i = 0; i < n; ++i) b.pod(s.tlErr[i]);
+    }
+    {
+        uint32_t n = 0; b.pod(n);
+        if (!b.ok || n > 2000) return false;
+        s.tlWords.resize(n);
+        for (uint32_t i = 0; i < n; ++i) b.pairVec(s.tlWords[i]);
+    }
+    {
+        uint32_t n = 0; b.pod(n);
+        if (!b.ok || n > 100000) return false;
+        s.paragraph.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            b.str(s.paragraph[i].typed);
+            b.str(s.paragraph[i].expected);
+            b.pod(s.paragraph[i].state);
+        }
+    }
+
+    AttemptConfig& rc = s.replayConfig;
+    uint8_t rk = 0; b.pod(rk); rc.kind = (EngineKind)rk;
+    b.str(rc.language); b.str(rc.difficulty); b.str(rc.topic);
+    b.str(rc.examName); b.str(rc.subExamName);
+    b.pod(rc.keystrokeTarget); b.pod(rc.durationMin);
+    uint8_t flags = 0; b.pod(flags);
+    rc.useBackspace = (flags & 1) != 0;
+    rc.backspaceWordLock = (flags & 2) != 0;
+    rc.loopWords = (flags & 4) != 0;
+    rc.charStreamSkipMode = (flags & 8) != 0;
+    rc.finishOnExactLastWord = (flags & 16) != 0;
+    rc.highlightRunning = (flags & 32) != 0;
+    rc.highlightWrong = (flags & 64) != 0;
+    rc.colorCorrect = (flags & 128) != 0;
+    uint8_t ccw = 1; b.pod(ccw);
+    rc.colorWrong = ccw != 0;
+    b.str(rc.paragraphText);
+    return b.ok;
+}
+
+void saveSessions() {
+    std::string p = sessionsPath();
+    if (p.empty()) return;
+    BinOut b;
+    b.pod(ARCHIVE_MAGIC);
+    uint32_t cnt = (uint32_t)std::min<size_t>(g_sessions.size(), MAX_SAVED_SESSIONS);
+    b.pod(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) writeSession(b, g_sessions[i]);
+    SDL_SaveFile(p.c_str(), b.buf.data(), b.buf.size());
+}
+
+void savePracticeLog() {
+    std::string p = practiceLogPath();
+    if (p.empty()) return;
+    std::ostringstream oss;
+    oss << "# TM Practice Log v1\n";
+    for (const PracticeRec& r : g_practiceLogs) {
+        oss << (long long)r.epoch << ' ' << (r.hindi ? 1 : 0) << ' ' << r.durationSec << ' '
+            << r.keys << ' ' << r.correct << ' ' << r.wrong << '\n';
+    }
+    std::string txt = oss.str();
+    SDL_SaveFile(p.c_str(), txt.data(), txt.size());
+}
+
+void pushToTestHistoryUI() {
+    TestHistoryPage::Embed::clearRecords();
+    // g_sessions is stored newest-first; addRecord prepends, so iterate reverse to keep newest at index 0.
+    for (int i = (int)g_sessions.size() - 1; i >= 0; --i) {
+        const SessionResult& s = g_sessions[(size_t)i];
+        TestHistoryPage::Record rec;
+        rec.sessionId = s.id;
+        rec.mode = s.modeTitle;
+        rec.wpm  = std::to_string((int)std::lround(s.netWpm));
+        rec.acc  = (int)std::lround(s.accuracy);
+        rec.dur  = s.durShort;
+        rec.date = s.dateLabel;
+        rec.lang = s.langCode;
+        rec.tag  = s.tag;
+        TestHistoryPage::Embed::addRecord(rec);
+    }
+}
+
+void syncProfileTotals() {
+    HomeStats hs = computeHomeStats(0, TimeRange::ALL);
+    HomeStats hsHi = computeHomeStats(1, TimeRange::ALL);
+    int bestWpm = std::max((int)std::lround(hs.peakWpm), (int)std::lround(hsHi.peakWpm));
+    int totalTests = (int)g_sessions.size();
+    float accAvg = 0.f;
+    if (!g_sessions.empty()) {
+        double sum = 0.0;
+        for (const auto& s : g_sessions) sum += s.accuracy;
+        accAvg = (float)(sum / g_sessions.size());
+    }
+    int streak = hs.streakDays;
+    ProfilePage::Embed::syncFromHud("", bestWpm, (int)std::lround(accAvg), streak, totalTests);
+}
+
+void ensureLoaded() {
+    if (!g_loaded) loadAllPersistent();
+}
+
+}  // namespace
+
+// ============================================================================
+//  Attempt implementation
+// ============================================================================
+void Attempt::init(const AttemptConfig& cfg, const std::vector<std::string>& initialWords) {
+    cfg_ = cfg;
+    origWords_ = initialWords;
+    if (origWords_.empty()) origWords_.push_back("typing");
+    maxSeconds_ = std::max(15, std::clamp(cfg.durationMin, 1, 180) * 60);
+    reset();
+}
+
+void Attempt::reset() {
+    words_ = origWords_;
+    entered_.assign(words_.size(), std::string());
+    wordState_.assign(words_.size(), 0);
+    skippedCpPerWord_.assign(words_.size(), 0);
+    preSkipEntered_.assign(words_.size(), std::string());
+
+    cur_ = 0;
+    started_ = false;
+    finished_ = false;
+    endedBySpace_ = false;
+    liveError_ = false;
+    startT_ = 0.0;
+    endElapsed_ = 0.0;
+    prevKeyT_ = 0.0;
+    hasPrevKey_ = false;
+
+    keysTotal_ = keysCorrect_ = keysError_ = 0;
+    backspaces_ = bsMistake_ = bsWordsCleared_ = 0;
+    correctChars_ = wrongChars_ = extraChars_ = missedChars_ = 0;
+    correctWords_ = wrongWords_ = 0;
+
+    int langIdx = (cfg_.language == "hi") ? 1 : 0;
+    for (int sh = 0; sh < 2; ++sh) {
+        keyGrid_[sh].initForLayout(langIdx, sh);
+        for (int r = 0; r < KeymapHeatmap::NUM_ROWS; ++r)
+            for (int c = 0; c < 20; ++c)
+                keyWrongWords_[sh][r][c].clear();
+    }
+    extraDetails_.clear();
+    missedDetails_.clear();
+    events_.clear();
+
+    leftHits_ = leftErr_ = 0;
+    rightHits_ = rightErr_ = 0;
+    leftTime_ = rightTime_ = 0.0;
+
+    ++version_;
+    recompute();
+}
+
+void Attempt::beginIfNeeded(double now) {
+    if (!started_) {
+        started_ = true;
+        startT_ = now;
+        prevKeyT_ = now;
+        hasPrevKey_ = false;
+    }
+}
+
+void Attempt::appendLoopPassIfNeeded() {
+    if (!cfg_.loopWords || cur_ + 1 < words_.size()) return;
+    words_.insert(words_.end(), origWords_.begin(), origWords_.end());
+    entered_.resize(words_.size());
+    wordState_.resize(words_.size(), 0);
+    skippedCpPerWord_.resize(words_.size(), 0);
+    preSkipEntered_.resize(words_.size());
+}
+
+void Attempt::recordCharKey(const std::string& expTok, const std::string& typedTok,
+                            const std::string& wrongWordTyped, const std::string& wrongWordExp,
+                            bool ok, double now) {
+    bool hindi = (cfg_.language == "hi");
+    double dt = hasPrevKey_ ? std::clamp(now - prevKeyT_, 0.04, 4.0) : 0.35;
+    prevKeyT_ = now;
+    hasPrevKey_ = true;
+
+    const std::string& keyLookup = !expTok.empty() ? expTok : typedTok;
+    KeymapHeatmap::recordKeystroke(keyGrid_, keyLookup, hindi, ok, dt);
+
+    int r = -1, c = -1;
+    bool sh = false;
+    if (KeymapHeatmap::locateToken(keyLookup, hindi, r, c, sh)) {
+        bool left = KeymapHeatmap::isLeftHandKey(r, c);
+        if (left) {
+            leftHits_++; if (!ok) leftErr_++; leftTime_ += dt;
+        } else {
+            rightHits_++; if (!ok) rightErr_++; rightTime_ += dt;
+        }
+        int sIdx = sh ? 1 : 0;
+        if (!ok && r >= 0 && r < KeymapHeatmap::NUM_ROWS && c >= 0 && c < 20 && !wrongWordExp.empty()) {
+            auto& ww = keyWrongWords_[sIdx][r][c];
+            if (ww.size() < 4 && (ww.empty() || ww.back().second != wrongWordExp)) {
+                ww.push_back({wrongWordTyped.empty() ? typedTok : wrongWordTyped, wrongWordExp});
+            }
+        }
+    }
+}
+
+bool Attempt::typeToken(const std::string& utf8Tok, double now) {
+    if (finished_ || words_.empty() || utf8Tok.empty()) return false;
+    if (utf8Tok == " ") {
+        if (cfg_.charStreamSkipMode) return spaceSkipWord(now);
+        beginIfNeeded(now);
+        keysTotal_++;
+        bool wordEmpty = entered_[cur_].empty();
+        bool okSpace = !wordEmpty;
+        if (okSpace) keysCorrect_++;
+        else keysError_++;
+        if (cur_ + 1 >= words_.size() && !cfg_.loopWords) {
+            endedBySpace_ = true;
+            wordState_[cur_] = (entered_[cur_] == words_[cur_]) ? 1 : 2;
+            recompute();
+            events_.push_back({std::max(0.0, now - startT_), okSpace, true, cur_,
+                               correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
+            finish(now, false);
+            return true;
+        }
+        if (cfg_.loopWords && cur_ + 1 >= words_.size()) appendLoopPassIfNeeded();
+        cur_++;
+        ++version_;
+        recompute();
+        events_.push_back({std::max(0.0, now - startT_), okSpace, true, cur_ > 0 ? cur_ - 1 : 0,
+                           correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
+        return true;
+    }
+
+    const std::string& target = words_[cur_];
+    std::u32string uTgt = utf8ToU32(target);
+    std::u32string uTok = utf8ToU32(utf8Tok);
+    if (uTok.empty()) return false;
+
+    const size_t maxOverflow = 12;
+    bool changed = false;
+    for (char32_t cp : uTok) {
+        if (cp < 32 || cp == 127) continue;
+        std::u32string uCur = utf8ToU32(entered_[cur_]);
+        if (uCur.size() >= uTgt.size() + maxOverflow) break;
+        beginIfNeeded(now);
+        size_t pos = uCur.size();
+        std::string chU8 = u32ToUtf8(std::u32string(1, cp));
+        std::string expU8 = (pos < uTgt.size()) ? u32ToUtf8(std::u32string(1, uTgt[pos])) : std::string();
+
+        entered_[cur_] += chU8;
+        keysTotal_++;
+        bool ok = (pos < uTgt.size() && uTgt[pos] == cp);
+        if (ok) {
+            keysCorrect_++;
+        } else {
+            keysError_++;
+            if (pos >= uTgt.size() && extraDetails_.size() < 6) {
+                extraDetails_.push_back(entered_[cur_] + " (+" + chU8 + ")");
+            } else if (pos < uTgt.size() && missedDetails_.size() < 6 && entered_[cur_].size() <= target.size()) {
+                // Capture char substitution detail if helpful
+            }
+        }
+        recordCharKey(expU8, chU8, entered_[cur_], target, ok, now);
+        changed = true;
+    }
+
+    if (!changed) return false;
+    ++version_;
+    recompute();
+    events_.push_back({std::max(0.0, now - startT_), !liveError_, false, cur_,
+                       correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
+
+    if (cfg_.finishOnExactLastWord && !cfg_.loopWords && cur_ + 1 == words_.size() &&
+        utf8ToU32(entered_[cur_]).size() >= uTgt.size()) {
+        if (entered_[cur_] == target || cfg_.charStreamSkipMode) {
+            finish(now, false);
+        }
+    }
+    return true;
+}
+
+bool Attempt::spaceSkipWord(double now) {
+    if (finished_ || words_.empty()) return false;
+    std::u32string uTgt = utf8ToU32(words_[cur_]);
+    std::u32string uCur = utf8ToU32(entered_[cur_]);
+    beginIfNeeded(now);
+
+    keysTotal_++;
+    int skipCnt = (uCur.size() < uTgt.size()) ? (int)(uTgt.size() - uCur.size()) : 0;
+    preSkipEntered_[cur_] = entered_[cur_];
+    skippedCpPerWord_[cur_] = skipCnt;
+    if (skipCnt == 0 && entered_[cur_] == words_[cur_]) keysCorrect_++;
+    else {
+        keysError_ += (skipCnt > 0 ? 1 : 0);
+        if (skipCnt == 0) keysCorrect_++;
+        if (skipCnt > 0 && missedDetails_.size() < 6) {
+            std::string missedTail = u32ToUtf8(uTgt.substr(uCur.size()));
+            missedDetails_.push_back((entered_[cur_].empty() ? std::string("(skip)") : entered_[cur_]) + " (-" + missedTail + ")");
+        }
+    }
+
+    if (cur_ + 1 >= words_.size() && !cfg_.loopWords) {
+        endedBySpace_ = true;
+        recompute();
+        events_.push_back({std::max(0.0, now - startT_), skipCnt == 0, true, cur_,
+                           correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
+        finish(now, false);
+        return true;
+    }
+    if (cfg_.loopWords && cur_ + 1 >= words_.size()) appendLoopPassIfNeeded();
+    cur_++;
+    ++version_;
+    recompute();
+    events_.push_back({std::max(0.0, now - startT_), skipCnt == 0, true, cur_ > 0 ? cur_ - 1 : 0,
+                       correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
+    return true;
+}
+
+bool Attempt::backspace(double now) {
+    (void)now;
+    if (finished_ || words_.empty() || !cfg_.useBackspace) return false;
+    bool hadLiveErr = liveError_;
+    if (!entered_[cur_].empty()) {
+        popLastUtf8(entered_[cur_]);
+    } else if (!cfg_.backspaceWordLock && cur_ > 0) {
+        cur_--;
+        if (cfg_.charStreamSkipMode && skippedCpPerWord_[cur_] > 0) {
+            entered_[cur_] = preSkipEntered_[cur_];
+            skippedCpPerWord_[cur_] = 0;
+        }
+    } else {
+        return false;
+    }
+    backspaces_++;
+    if (hadLiveErr) bsMistake_++;
+    if (cur_ == 0 && entered_[0].empty()) {
+        started_ = false;
+        hasPrevKey_ = false;
+    }
+    ++version_;
+    recompute();
+    return true;
+}
+
+bool Attempt::eraseWord(double now) {
+    (void)now;
+    if (finished_ || words_.empty() || !cfg_.useBackspace) return false;
+    if (!entered_[cur_].empty()) {
+        entered_[cur_].clear();
+    } else if (!cfg_.backspaceWordLock && cur_ > 0) {
+        cur_--;
+        entered_[cur_].clear();
+        skippedCpPerWord_[cur_] = 0;
+    } else {
+        return false;
+    }
+    backspaces_++;
+    bsWordsCleared_++;
+    if (cur_ == 0 && entered_[0].empty()) {
+        started_ = false;
+        hasPrevKey_ = false;
+    }
+    ++version_;
+    recompute();
+    return true;
+}
+
+void Attempt::finish(double now, bool timedOut) {
+    if (finished_) return;
+    if (started_) {
+        double rawEl = now - startT_;
+        endElapsed_ = timedOut ? (double)maxSeconds_ : std::clamp(rawEl, 0.1, (double)maxSeconds_);
+    } else {
+        endElapsed_ = timedOut ? (double)maxSeconds_ : 0.0;
+    }
+    finished_ = true;
+    ++version_;
+    recompute();
+}
+
+void Attempt::recompute() {
+    const size_t n = words_.size();
+    wordState_.assign(n, 0);
+    correctChars_ = wrongChars_ = extraChars_ = missedChars_ = 0;
+    correctWords_ = wrongWords_ = 0;
+    liveError_ = false;
+
+    for (size_t i = 0; i < n && i <= cur_; ++i) {
+        std::u32string ut = utf8ToU32(words_[i]);
+        std::u32string ue = utf8ToU32(entered_[i]);
+        size_t m = std::min(ut.size(), ue.size());
+        int ok = 0, bad = 0;
+        for (size_t k = 0; k < m; ++k) {
+            if (ut[k] == ue[k]) ++ok;
+            else ++bad;
+        }
+        int extra = ue.size() > ut.size() ? (int)(ue.size() - ut.size()) : 0;
+        bool committed = (i < cur_) || (finished_ && (endedBySpace_ || !entered_[i].empty()));
+
+        if (committed) {
+            int spaceOk = (!entered_[i].empty() && i + 1 < n) ? 1 : 0;
+            correctChars_ += ok + spaceOk;
+            wrongChars_ += bad;
+            extraChars_ += extra;
+            if (ue.size() < ut.size()) missedChars_ += (int)(ut.size() - ue.size());
+            if (ue == ut) {
+                wordState_[i] = 1;
+                correctWords_++;
+            } else {
+                wordState_[i] = 2;
+                wrongWords_++;
+            }
+        } else {
+            correctChars_ += ok;
+            wrongChars_ += bad;
+            extraChars_ += extra;
+            if (i == cur_) liveError_ = !ue.empty() && (bad > 0 || extra > 0);
+        }
+    }
+}
+
+double Attempt::elapsedSec(double now) const {
+    if (!started_) return 0.0;
+    if (finished_) return endElapsed_;
+    return std::max(0.0, std::min(now - startT_, (double)maxSeconds_));
+}
+
+int Attempt::remainingSec(double now) const {
+    if (!started_) return maxSeconds_;
+    return std::max(0, maxSeconds_ - (int)std::floor(elapsedSec(now) + 1e-6));
+}
+
+float Attempt::progressFrac() const {
+    if (words_.empty()) return 0.f;
+    return std::clamp((float)cur_ / (float)words_.size(), 0.f, 1.f);
+}
+
+const std::string& Attempt::targetWord(size_t i) const {
+    static const std::string empty;
+    return i < words_.size() ? words_[i] : empty;
+}
+const std::string& Attempt::enteredWord(size_t i) const {
+    static const std::string empty;
+    return i < entered_.size() ? entered_[i] : empty;
+}
+uint8_t Attempt::wordState(size_t i) const {
+    return i < wordState_.size() ? wordState_[i] : 0;
+}
+
+int Attempt::rawWpm(double now) const {
+    double el = elapsedSec(now);
+    int all = correctChars_ + wrongChars_ + extraChars_;
+    if (all == 0 || el < 0.4) return 0;
+    double m = std::max(el, 1.0) / 60.0;
+    return std::max(0, (int)std::lround((all / 5.0) / m));
+}
+
+int Attempt::netWpm(double now) const {
+    double el = elapsedSec(now);
+    if (correctChars_ == 0 || el < 0.4) return 0;
+    double m = std::max(el, 1.0) / 60.0;
+    return std::max(0, (int)std::lround((correctChars_ / 5.0) / m));
+}
+
+int Attempt::peakWpm(double now) const {
+    SessionResult r = buildResult(now, false);
+    return (int)std::lround(r.peakWpm);
+}
+
+int Attempt::accuracyPct() const {
+    return (int)std::lround(accuracyExact());
+}
+
+float Attempt::accuracyExact() const {
+    if (keysTotal_ <= 0) return 100.f;
+    return std::clamp(100.f * (float)keysCorrect_ / (float)keysTotal_, 0.f, 100.f);
+}
+
+SessionResult Attempt::buildResult(double now, bool timedOut) const {
+    ensureLoaded();
+    SessionResult s;
+    s.kind = cfg_.kind;
+    s.timestampEpoch = (int64_t)std::time(nullptr);
+    s.dateLabel = formatDateStamp(s.timestampEpoch);
+    s.replayConfig = cfg_;
+
+    bool hindi = (cfg_.language == "hi");
+    s.language = hindi ? "Hindi (InScript)" : "English";
+    s.langCode = hindi ? "HI" : "EN";
+    s.isExam   = (cfg_.kind == EngineKind::Exam);
+    s.examTargetKeystrokes = cfg_.keystrokeTarget;
+
+    if (cfg_.kind == EngineKind::Raw) {
+        s.modeTitle = hindi ? "Raw Typing Test (HI)" : "Raw Typing Test";
+        s.tag = "Raw";
+    } else if (cfg_.kind == EngineKind::Custom) {
+        s.modeTitle = hindi ? "Custom Typing Test (HI)" : "Custom Typing Test";
+        s.tag = "Custom";
+    } else if (cfg_.kind == EngineKind::Exam) {
+        std::string ex = cfg_.examName.empty() ? "Exam Practice" : cfg_.examName;
+        if (!cfg_.subExamName.empty() && cfg_.subExamName != cfg_.examName) ex += " - " + cfg_.subExamName;
+        s.modeTitle = ex;
+        s.tag = "Exam";
+    } else {
+        s.modeTitle = hindi ? "Instant Sprint (HI)" : "Instant Sprint";
+        s.tag = "Sprint";
+    }
+
+    double el = started_ ? (finished_ ? endElapsed_ : (timedOut ? (double)maxSeconds_ : std::min(now - startT_, (double)maxSeconds_)))
+                         : (timedOut ? (double)maxSeconds_ : 0.0);
+    s.elapsedSec = std::max(0, (int)std::lround(el));
+    s.timeLabel  = formatTimeLabel(s.elapsedSec);
+    s.durShort   = s.timeLabel;
+
+    double mins = std::max(el, 1.0) / 60.0;
+    int allTypedChars = correctChars_ + wrongChars_ + extraChars_;
+    s.rawWpm   = (allTypedChars > 0 && el >= 0.4) ? (float)((allTypedChars / 5.0) / mins) : 0.f;
+    s.netWpm   = (correctChars_ > 0 && el >= 0.4) ? (float)((correctChars_ / 5.0) / mins) : 0.f;
+    s.accuracy = accuracyExact();
+
+    s.wordsTotal   = correctWords_ + wrongWords_;
+    s.wordsCorrect = correctWords_;
+    s.wordsWrong   = wrongWords_;
+    s.keysTotal    = keysTotal_;
+    s.keysCorrect  = keysCorrect_;
+    s.keysError    = keysError_;
+    s.backspaces   = backspaces_;
+    s.extra        = extraChars_;
+    s.missed       = missedChars_;
+
+    if (backspaces_ > 0) {
+        s.bsDetails.push_back(std::to_string(bsMistake_) + " on mistakes");
+        s.bsDetails.push_back(std::to_string(std::max(0, backspaces_ - bsMistake_)) + " on corrections");
+        if (bsWordsCleared_ > 0) s.bsDetails.push_back(std::to_string(bsWordsCleared_) + " word clears");
+    } else {
+        s.bsDetails.push_back("0 backspaces used");
+    }
+    s.extraDetails  = extraDetails_.empty()  ? std::vector<std::string>{"No extra characters"} : extraDetails_;
+    s.missedDetails = missedDetails_.empty() ? std::vector<std::string>{"No missed characters"} : missedDetails_;
+
+    for (int sh = 0; sh < 2; ++sh) {
+        s.keyGrid[sh] = keyGrid_[sh];
+        for (int r = 0; r < KeymapHeatmap::NUM_ROWS; ++r)
+            for (int c = 0; c < 20; ++c)
+                s.keyWrongWords[sh][r][c] = keyWrongWords_[sh][r][c];
+    }
+
+    // Dual-hand stats
+    uint64_t totalHandHits = leftHits_ + rightHits_;
+    if (totalHandHits > 0) {
+        s.left.load  = (int)std::lround(100.0 * leftHits_ / totalHandHits);
+        s.right.load = 100 - s.left.load;
+    } else {
+        s.left.load = s.right.load = 50;
+    }
+    auto handWpm = [](uint64_t hits, uint64_t err, double t) -> float {
+        if (hits == 0 || t <= 0.05) return 0.f;
+        double ok = hits > err ? (double)(hits - err) : 0.0;
+        return (float)std::clamp((ok / 5.0) / (t / 60.0), 0.0, 220.0);
+    };
+    auto handAcc = [](uint64_t hits, uint64_t err) -> float {
+        if (hits == 0) return 100.f;
+        double ok = hits > err ? (double)(hits - err) : 0.0;
+        return (float)std::clamp(ok * 100.0 / hits, 0.0, 100.0);
+    };
+    s.left.wpm  = handWpm(leftHits_, leftErr_, leftTime_);
+    s.left.acc  = handAcc(leftHits_, leftErr_);
+    s.right.wpm = handWpm(rightHits_, rightErr_, rightTime_);
+    s.right.acc = handAcc(rightHits_, rightErr_);
+
+    // Paragraph breakdown (include attempted words)
+    size_t paraLimit = std::min(words_.size(), cur_ + (finished_ && !entered_[cur_].empty() ? 1 : (endedBySpace_ ? 1 : 0)));
+    if (cur_ < words_.size() && !entered_[cur_].empty() && cur_ + 1 > paraLimit) paraLimit = cur_ + 1;
+    for (size_t i = 0; i < paraLimit; ++i) {
+        std::string typedStr = entered_[i].empty() ? std::string("(skip)") : entered_[i];
+        uint8_t st = wordState_[i];
+        if (st == 0 && !entered_[i].empty()) st = (entered_[i] == words_[i]) ? 1 : 2;
+        s.paragraph.push_back({typedStr, words_[i], st});
+    }
+
+    // Build velocity & mistakes timeline (2..12 intervals across actual elapsed time)
+    double totalT = std::max(5.0, el);
+    int bins = 6;
+    double stepSec = 5.0;
+    if (totalT <= 30.0) { stepSec = 5.0; bins = std::max(2, (int)std::ceil(totalT / stepSec)); }
+    else if (totalT <= 70.0) { stepSec = 10.0; bins = std::max(3, (int)std::ceil(totalT / stepSec)); }
+    else if (totalT <= 180.0) { stepSec = 15.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+    else if (totalT <= 360.0) { stepSec = 30.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+    else { stepSec = 60.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+    if (bins > 14) { bins = 14; stepSec = totalT / bins; }
+
+    s.tlLabels.resize(bins);
+    s.tlNet.assign(bins, s.netWpm);
+    s.tlRaw.assign(bins, s.rawWpm);
+    s.tlErr.assign(bins, 0);
+    s.tlWords.resize(bins);
+
+    if (!events_.empty() && el > 0.4) {
+        int prevEndOk = 0, prevEndAll = 0, prevErr = 0;
+        size_t evIdx = 0;
+        for (int b = 0; b < bins; ++b) {
+            double bEnd = (b == bins - 1) ? totalT : (b + 1) * stepSec;
+            double bStart = b * stepSec;
+            double bDurMin = std::max(1.0, bEnd - bStart) / 60.0;
+            int lblSec = std::max(1, (int)std::lround(bEnd));
+            s.tlLabels[b] = (lblSec >= 60 && lblSec % 60 == 0)
+                            ? (std::to_string(lblSec / 60) + "m")
+                            : (std::to_string(lblSec) + "s");
+
+            std::unordered_set<size_t> errWordsSeen;
+            while (evIdx < events_.size() && (events_[evIdx].tSec <= bEnd + 1e-4 || b == bins - 1)) {
+                const auto& ev = events_[evIdx];
+                if (!ev.ok && ev.wordIdx < s.paragraph.size()) errWordsSeen.insert(ev.wordIdx);
+                evIdx++;
+            }
+            int endOk = (evIdx > 0) ? events_[evIdx - 1].cumOk : prevEndOk;
+            int endAll = (evIdx > 0) ? events_[evIdx - 1].cumTyped : prevEndAll;
+            int endErr = (evIdx > 0) ? events_[evIdx - 1].cumErr : prevErr;
+            int dOk = std::max(0, endOk - prevEndOk);
+            int dAll = std::max(0, endAll - prevEndAll);
+            int dErr = std::max(0, endErr - prevErr);
+            prevEndOk = endOk; prevEndAll = endAll; prevErr = endErr;
+
+            float bNet = (float)((dOk / 5.0) / bDurMin);
+            float bRaw = (float)((dAll / 5.0) / bDurMin);
+            // Smooth sparse boundary tail on final short bucket
+            if (b == bins - 1 && (bEnd - bStart) < stepSec * 0.45 && bins > 1) {
+                bNet = 0.5f * bNet + 0.5f * s.tlNet[b - 1];
+                bRaw = 0.5f * bRaw + 0.5f * s.tlRaw[b - 1];
+            }
+            s.tlNet[b] = bNet;
+            s.tlRaw[b] = std::max(bRaw, bNet);
+            s.tlErr[b] = dErr;
+            for (size_t wi : errWordsSeen) {
+                if (s.tlWords[b].size() < 4 && s.paragraph[wi].state == 2) {
+                    s.tlWords[b].push_back({s.paragraph[wi].typed, s.paragraph[wi].expected});
+                }
+            }
+        }
+    } else {
+        for (int b = 0; b < bins; ++b) {
+            int lblSec = std::max(1, (int)std::lround((b + 1) * stepSec));
+            s.tlLabels[b] = std::to_string(lblSec) + "s";
+            s.tlNet[b] = 0.f;
+            s.tlRaw[b] = 0.f;
+        }
+    }
+
+    float maxRaw = s.rawWpm, maxNet = s.netWpm;
+    for (float v : s.tlRaw) maxRaw = std::max(maxRaw, v);
+    for (float v : s.tlNet) maxNet = std::max(maxNet, v);
+    s.peakWpm = std::max(maxRaw, maxNet);
+
+    // Consistency from coefficient of variation of interval speeds
+    if (s.tlNet.size() >= 2) {
+        double mean = 0.0;
+        int active = 0;
+        for (float v : s.tlNet) if (v > 0.5f) { mean += v; active++; }
+        if (active >= 2) {
+            mean /= active;
+            double var = 0.0;
+            for (float v : s.tlNet) if (v > 0.5f) { double d = v - mean; var += d * d; }
+            double cv = std::sqrt(var / active) / std::max(1.0, mean);
+            s.consistency = (float)std::clamp(100.0 * (1.0 - cv), 0.0, 100.0);
+        } else {
+            s.consistency = s.accuracy;
+        }
+    }
+
+    // Compare vs prior average in same language
+    double prevSum = 0.0; int prevCnt = 0;
+    float bestPrior = -1.f;
+    for (const auto& prev : g_sessions) {
+        if (prev.langCode == s.langCode) {
+            prevSum += prev.netWpm;
+            prevCnt++;
+            bestPrior = std::max(bestPrior, prev.netWpm);
+        }
+    }
+    if (prevCnt > 0) {
+        float avg = (float)(prevSum / prevCnt);
+        float diff = s.netWpm - avg;
+        s.deltaVal = diff;
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%+.1f wpm vs avg", diff);
+        s.wpmDelta = buf;
+    } else {
+        s.deltaVal = 0.f;
+        s.wpmDelta = "First Baseline";
+    }
+
+    s.rank = computeRank(s.netWpm, s.accuracy);
+    if (s.isExam && s.examTargetKeystrokes > 0) {
+        s.examTargetMet = (s.keysTotal >= s.examTargetKeystrokes && s.accuracy >= 90.f);
+        s.badgeText     = s.examTargetMet ? "Target Met" : "Below Target";
+        s.badgePositive = s.examTargetMet;
+    } else if (s.netWpm > bestPrior && s.netWpm > 0.f) {
+        s.badgeText     = "Personal Best";
+        s.badgePositive = true;
+    } else {
+        s.badgeText     = s.accuracy >= 95.f ? "High Accuracy" : "Completed";
+        s.badgePositive = s.accuracy >= 92.f;
+    }
+    return s;
+}
+
+// ============================================================================
+//  Persistence & Telemetry Aggregation
+// ============================================================================
+void loadAllPersistent() {
+    KeymapHeatmap::loadPersistent();
+    g_sessions.clear();
+    g_practiceLogs.clear();
+    g_nextSessionId = 1;
+    g_loaded = true;
+
+    std::string sp = sessionsPath();
+    if (!sp.empty()) {
+        size_t sz = 0;
+        if (void* raw = SDL_LoadFile(sp.c_str(), &sz)) {
+            BinIn b{static_cast<const uint8_t*>(raw), sz, 0, true};
+            uint32_t magic = 0, cnt = 0;
+            b.pod(magic);
+            b.pod(cnt);
+            if (b.ok && magic == ARCHIVE_MAGIC && cnt <= (uint32_t)MAX_SAVED_SESSIONS) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    SessionResult sr;
+                    if (!readSession(b, sr)) break;
+                    g_nextSessionId = std::max(g_nextSessionId, sr.id + 1);
+                    g_sessions.push_back(std::move(sr));
+                }
+            }
+            SDL_free(raw);
+        }
+    }
+
+    std::string pp = practiceLogPath();
+    if (!pp.empty()) {
+        size_t sz = 0;
+        if (void* raw = SDL_LoadFile(pp.c_str(), &sz)) {
+            std::string txt(static_cast<const char*>(raw), sz);
+            SDL_free(raw);
+            std::istringstream iss(txt);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                long long ep = 0; int hi = 0, dur = 0, ks = 0, ok = 0, er = 0;
+                if (std::sscanf(line.c_str(), "%lld %d %d %d %d %d", &ep, &hi, &dur, &ks, &ok, &er) == 6) {
+                    g_practiceLogs.push_back({(int64_t)ep, hi != 0, dur, ks, ok, er});
+                }
+            }
+        }
+    }
+
+    pushToTestHistoryUI();
+    syncProfileTotals();
+}
+
+void resetAllPersistent() {
+    g_sessions.clear();
+    g_practiceLogs.clear();
+    g_nextSessionId = 1;
+    g_loaded = true;
+    KeymapHeatmap::resetPersistent();
+    saveSessions();
+    savePracticeLog();
+    pushToTestHistoryUI();
+    syncProfileTotals();
+}
+
+SessionResult commitSessionResult(const Attempt& att, double now, bool timedOut) {
+    ensureLoaded();
+    SessionResult s = att.buildResult(now, timedOut);
+    s.id = g_nextSessionId++;
+
+    g_sessions.insert(g_sessions.begin(), s);
+    if ((int)g_sessions.size() > MAX_SAVED_SESSIONS) g_sessions.resize(MAX_SAVED_SESSIONS);
+
+    int langIdx = (s.langCode == "HI") ? 1 : 0;
+    KeymapHeatmap::recordSessionGrids(langIdx, s.keyGrid);
+    g_practiceLogs.push_back({s.timestampEpoch, langIdx == 1, s.elapsedSec, s.keysTotal, s.keysCorrect, s.keysError});
+
+    saveSessions();
+    savePracticeLog();
+    pushToTestHistoryUI();
+    syncProfileTotals();
+    return s;
+}
+
+void recordLearnPractice(bool hindi,
+                         double elapsedSec,
+                         int correctCount,
+                         int wrongCount,
+                         const KeymapHeatmap::KeyGrid grids[2]) {
+    ensureLoaded();
+    int langIdx = hindi ? 1 : 0;
+    KeymapHeatmap::recordSessionGrids(langIdx, grids);
+    int64_t ep = (int64_t)std::time(nullptr);
+    int dur = std::max(1, (int)std::lround(elapsedSec));
+    g_practiceLogs.push_back({ep, hindi, dur, correctCount + wrongCount, correctCount, wrongCount});
+    savePracticeLog();
+    syncProfileTotals();
+}
+
+const SessionResult* findSessionById(uint64_t id) {
+    ensureLoaded();
+    for (const auto& s : g_sessions) if (s.id == id) return &s;
+    return nullptr;
+}
+
+const std::vector<SessionResult>& allSavedSessions() {
+    ensureLoaded();
+    return g_sessions;
+}
+
+HomeStats computeHomeStats(int lang, TimeRange range) {
+    ensureLoaded();
+    HomeStats out;
+    out.goalMin = 30;
+    out.curveWpm8.assign(8, 0.f);
+    out.curveAcc8.assign(8, 0.f);
+    out.last20Wpm.assign(20, 0);
+    out.last20Labels.assign(20, "");
+
+    std::string targetLang = (lang == 1) ? "HI" : "EN";
+    int64_t nowEp = (int64_t)std::time(nullptr);
+    int64_t minEp = 0;
+    if (range == TimeRange::D7)  minEp = nowEp - 7LL * 86400LL;
+    if (range == TimeRange::D30) minEp = nowEp - 30LL * 86400LL;
+
+    std::vector<const SessionResult*> filtered;
+    std::vector<const SessionResult*> recentAll;
+    for (const auto& s : g_sessions) {
+        if (minEp > 0 && s.timestampEpoch < minEp) continue;
+        recentAll.push_back(&s);
+        if (s.langCode != targetLang) continue;
+        filtered.push_back(&s);
+    }
+
+    // Progress graph: last 20 sessions across any language (independent of the selected language tab).
+    {
+        int takeAll = std::min((int)recentAll.size(), 20);
+        for (int i = 0; i < takeAll; ++i) {
+            int srcIdx = takeAll - 1 - i;
+            out.last20Wpm[20 - takeAll + i] = std::max(1, (int)std::lround(recentAll[(size_t)srcIdx]->netWpm));
+            out.last20Labels[20 - takeAll + i] = recentAll[(size_t)srcIdx]->modeTitle;
+        }
+    }
+
+    std::string today = dayKey(nowEp);
+    int todaySec = 0, totalPracticeSec = 0;
+    for (const auto& r : g_practiceLogs) {
+        totalPracticeSec += std::max(0, r.durationSec);
+        if (dayKey(r.epoch) == today) todaySec += std::max(0, r.durationSec);
+    }
+    out.todayMin   = todaySec / 60;
+    out.totalHours = (float)totalPracticeSec / 3600.f;
+
+    std::vector<PracticeDay> cal = buildCalendar50();
+    int st = 0;
+    for (int i = (int)cal.size() - 1; i >= 0 && cal[i].done; --i) st++;
+    out.streakDays = st;
+
+    out.testCount = (int)filtered.size();
+    if (!filtered.empty()) {
+        double sumNet = 0.0, sumGross = 0.0, sumAcc = 0.0, sumCons = 0.0;
+        double peak = 0.0;
+        long long totalKs = 0, totalCorrectKs = 0, totalErrKs = 0, totalSec = 0;
+        for (const SessionResult* s : filtered) {
+            sumNet   += s->netWpm;
+            sumGross += s->rawWpm;
+            sumAcc   += s->accuracy;
+            sumCons  += s->consistency;
+            peak      = std::max(peak, (double)s->peakWpm);
+            totalKs        += s->keysTotal;
+            totalCorrectKs += s->keysCorrect;
+            totalErrKs     += s->keysError;
+            totalSec       += std::max(1, s->elapsedSec);
+        }
+        int n = (int)filtered.size();
+        out.avgWpm      = (float)(sumNet / n);
+        out.grossWpm    = (float)(sumGross / n);
+        out.peakWpm     = (float)peak;
+        out.avgAcc      = (float)(sumAcc / n);
+        out.consistency = (int)std::lround(sumCons / n);
+        out.totalKeys   = (int)std::min<long long>(totalKs, 99999999LL);
+        out.kpm         = totalSec > 0 ? (int)std::lround((double)totalKs / ((double)totalSec / 60.0)) : 0;
+        out.cleanPct    = totalKs > 0 ? (int)std::lround(100.0 * totalCorrectKs / totalKs) : 0;
+        out.errorRate   = totalKs > 0 ? (float)(100.0 * totalErrKs / totalKs) : 0.f;
+
+        // Resample up to 8 points oldest->newest across filtered sessions for WPM & Accuracy Curve
+        int cTake = std::min(n, 8);
+        for (int i = 0; i < 8; ++i) {
+            if (n == 1) {
+                out.curveWpm8[i] = filtered[0]->netWpm;
+                out.curveAcc8[i] = filtered[0]->accuracy;
+            } else {
+                double t = (double)i / 7.0 * (double)(cTake - 1);
+                int idxOldToNew = (int)std::lround(t);
+                int src = cTake - 1 - std::clamp(idxOldToNew, 0, cTake - 1);
+                out.curveWpm8[i] = filtered[(size_t)src]->netWpm;
+                out.curveAcc8[i] = filtered[(size_t)src]->accuracy;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<PracticeDay> buildCalendar50() {
+    ensureLoaded();
+    std::unordered_set<std::string> activeDays;
+    for (const auto& s : g_sessions) activeDays.insert(dayKey(s.timestampEpoch));
+    for (const auto& r : g_practiceLogs) activeDays.insert(dayKey(r.epoch));
+
+    std::time_t nowTt = std::time(nullptr);
+    std::tm base{};
+#if defined(_WIN32)
+    localtime_s(&base, &nowTt);
+#else
+    localtime_r(&nowTt, &base);
+#endif
+    base.tm_hour = 12; base.tm_min = 0; base.tm_sec = 0; base.tm_isdst = -1;
+
+    std::vector<PracticeDay> days;
+    days.reserve(50);
+    for (int i = 49; i >= 0; --i) {
+        std::tm d = base;
+        d.tm_mday -= i;
+        std::mktime(&d);
+        char k[24];
+        std::snprintf(k, sizeof(k), "%04d-%02d-%02d", d.tm_year + 1900, d.tm_mon + 1, d.tm_mday);
+        days.push_back({d.tm_mday, d.tm_mon, d.tm_year + 1900, activeDays.count(k) > 0});
+    }
+    return days;
+}
+
+void setGlobalRetryHandler(RetryCallback fn) { g_retryCb = std::move(fn); }
+void triggerRetry(const AttemptConfig& cfg) { if (g_retryCb) g_retryCb(cfg); }
+
+std::vector<std::string> splitWordsUtf8(const std::string& text) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (unsigned char c : text) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            if (!cur.empty()) { out.push_back(std::move(cur)); cur.clear(); }
+        } else {
+            cur.push_back((char)c);
+        }
+    }
+    if (!cur.empty()) out.push_back(std::move(cur));
+    return out;
+}
+
+std::string normalizeParagraphText(const std::string& in) {
+    static const struct { const char* from; const char* to; } map[] = {
+        {"\xE2\x80\x9C", "\""}, {"\xE2\x80\x9D", "\""}, {"\xE2\x80\x98", "'"}, {"\xE2\x80\x99", "'"},
+        {"\xE2\x80\x93", "-"},  {"\xE2\x80\x94", "-"},  {"\xE2\x80\xA6", "..."}, {"\xC2\xA0", " "}
+    };
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size();) {
+        bool replaced = false;
+        for (const auto& m : map) {
+            size_t n = std::strlen(m.from);
+            if (in.compare(i, n, m.from) == 0) {
+                out += m.to;
+                i += n;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) out.push_back(in[i++]);
+    }
+    return out;
+}
+
+std::string formatTimeLabel(int seconds) {
+    int s = std::max(0, seconds);
+    char b[24];
+    std::snprintf(b, sizeof(b), "%d:%02d", s / 60, s % 60);
+    return b;
+}
+
+namespace {
+std::string b64EncodeBytes(const uint8_t* data, size_t len) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b0 = data[i];
+        uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+        uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+        uint32_t tri = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTbl[(tri >> 18) & 0x3F]);
+        out.push_back(kTbl[(tri >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(tri >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[tri & 0x3F] : '=');
+    }
+    return out;
+}
+
+bool b64DecodeBytes(const std::string& in, std::vector<uint8_t>& out) {
+    static int T[256];
+    static bool init = false;
+    if (!init) {
+        for (int& x : T) x = -1;
+        for (int i = 0; i < 64; ++i)
+            T[(unsigned char)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]] = i;
+        init = true;
+    }
+    out.clear();
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int d = T[c];
+        if (d < 0) continue;
+        val = (val << 6) | d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((uint8_t)((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return !out.empty();
+}
+}  // namespace
+
+std::string serializeSessionResultBlob(const SessionResult& s) {
+    BinOut bo;
+    writeSession(bo, s);
+    uint32_t rawLen = (uint32_t)bo.buf.size();
+    uLongf compCap = compressBound(rawLen);
+    std::vector<uint8_t> comp(8 + compCap);
+    comp[0] = 'T'; comp[1] = 'M'; comp[2] = 'Z'; comp[3] = '1';
+    std::memcpy(comp.data() + 4, &rawLen, sizeof(rawLen));
+    if (compress2(comp.data() + 8, &compCap, bo.buf.data(), rawLen, Z_BEST_SPEED) != Z_OK) {
+        return {};
+    }
+    return b64EncodeBytes(comp.data(), 8 + compCap);
+}
+
+bool deserializeSessionResultBlob(const std::string& blob, SessionResult& out) {
+    if (blob.empty()) return false;
+    std::vector<uint8_t> comp;
+    if (!b64DecodeBytes(blob, comp) || comp.size() < 9) return false;
+    if (comp[0] != 'T' || comp[1] != 'M' || comp[2] != 'Z' || comp[3] != '1') return false;
+    uint32_t rawLen = 0;
+    std::memcpy(&rawLen, comp.data() + 4, sizeof(rawLen));
+    if (rawLen == 0 || rawLen > (8u << 20)) return false;
+    std::vector<uint8_t> raw(rawLen);
+    uLongf destLen = rawLen;
+    if (uncompress(raw.data(), &destLen, comp.data() + 8, (uLong)(comp.size() - 8)) != Z_OK) return false;
+    BinIn bi{raw.data(), (size_t)destLen, 0, true};
+    SessionResult parsed;
+    if (!readSession(bi, parsed)) return false;
+    out = std::move(parsed);
+    return true;
+}
+
+}  // namespace TypingBackend
