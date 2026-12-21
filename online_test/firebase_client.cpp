@@ -20,14 +20,14 @@ namespace {
 
 std::mutex gCfgMtx;
 Config gConfig{
-    "AIzaSyDFFAey7q9byLtPEPqn1tPa8hfv2_DhzQk",
-    "typing-maestro-database.firebaseapp.com",
-    "https://typing-maestro-database-default-rtdb.firebaseio.com",
-    "typing-maestro-database",
-    "typing-maestro-database.firebasestorage.app",
-    "622469640880",
-    "1:622469640880:web:906cd72475d7027369c175",
-    "G-BC2KBNHH16"
+    "AIzaSyDW7Q48NdAdTLhc8E5iTrteeI7fmEPwnI8",
+    "typing-maestro-antigem.firebaseapp.com",
+    "https://typing-maestro-antigem-default-rtdb.firebaseio.com",
+    "typing-maestro-antigem",
+    "typing-maestro-antigem.firebasestorage.app",
+    "140219220662",
+    "1:140219220662:web:2f3434ce3565607b2adc17",
+    ""
 };
 std::string gAuthBaseOverride; // empty -> production googleapis URLs
 
@@ -106,33 +106,42 @@ std::string authCachePath() {
     return p;
 }
 
-void loadCachedAuthLocked() {
+void loadCachedAuthLocked(const std::string& projectId) {
     if (gAuthLoaded) return;
     gAuthLoaded = true;
     std::string p = authCachePath();
+    std::string cachedProject;
     if (!p.empty()) {
         std::ifstream f(p);
         if (f.is_open()) {
             std::getline(f, gFallbackUid);
             std::getline(f, gUid);
             std::getline(f, gRefreshToken);
+            std::getline(f, cachedProject);
         }
+    }
+    // Discard cached UID/refresh token when shifting to a different Firebase project.
+    bool projectChanged = (!cachedProject.empty() || !gUid.empty() || !gRefreshToken.empty()) &&
+                          (cachedProject != projectId);
+    if (projectChanged) {
+        gUid.clear();
+        gRefreshToken.clear();
     }
     if (gFallbackUid.empty()) {
         gFallbackUid = "tm_" + randomHex(20);
-        if (!p.empty()) {
-            std::ofstream f(p, std::ios::trunc);
-            if (f.is_open()) f << gFallbackUid << "\n" << gUid << "\n" << gRefreshToken << "\n";
-        }
+    }
+    if ((projectChanged || cachedProject.empty()) && !p.empty()) {
+        std::ofstream f(p, std::ios::trunc);
+        if (f.is_open()) f << gFallbackUid << "\n" << gUid << "\n" << gRefreshToken << "\n" << projectId << "\n";
     }
 }
 
-void saveCachedAuthLocked() {
+void saveCachedAuthLocked(const std::string& projectId) {
     std::string p = authCachePath();
     if (p.empty()) return;
     std::ofstream f(p, std::ios::trunc);
     if (f.is_open()) {
-        f << gFallbackUid << "\n" << gUid << "\n" << gRefreshToken << "\n";
+        f << gFallbackUid << "\n" << gUid << "\n" << gRefreshToken << "\n" << projectId << "\n";
     }
 }
 
@@ -232,7 +241,7 @@ bool refreshOrSignUpSync() {
     int64_t exp = 0;
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked();
+        loadCachedAuthLocked(cfg.projectId);
         curTok = gIdToken;
         curRef = gRefreshToken;
         curUid = gUid;
@@ -266,7 +275,7 @@ bool refreshOrSignUpSync() {
                 gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
                 gUsingRealAuth = true;
                 gAuthErr.clear();
-                saveCachedAuthLocked();
+                saveCachedAuthLocked(cfg.projectId);
                 return true;
             }
         }
@@ -290,14 +299,14 @@ bool refreshOrSignUpSync() {
             gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
             gUsingRealAuth = true;
             gAuthErr.clear();
-            saveCachedAuthLocked();
+            saveCachedAuthLocked(cfg.projectId);
             return true;
         }
     }
 
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked();
+        loadCachedAuthLocked(cfg.projectId);
         gUsingRealAuth = false;
         gAuthErr = rs.error.empty() ? "Anonymous auth unavailable" : rs.error;
     }
@@ -340,9 +349,10 @@ Response performHttp(const char* method, const std::string& path, const std::str
     // Refresh anonymous token if nearing expiration
     {
         bool needRefresh = false;
+        const std::string proj = config().projectId;
         {
             std::lock_guard<std::mutex> lk(gAuthMtx);
-            loadCachedAuthLocked();
+            loadCachedAuthLocked(proj);
             int64_t nowSec = localEpochMs() / 1000;
             if (!gIdToken.empty() && gTokenExpiryEpochSec <= nowSec + 60) needRefresh = true;
         }
@@ -461,8 +471,9 @@ void initialize() {
         if (const char* envAuth = std::getenv("TM_FIREBASE_AUTH_URL")) {
             if (*envAuth) setAuthEndpointBase(envAuth);
         }
+        const std::string proj = config().projectId;
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked();
+        loadCachedAuthLocked(proj);
     });
     gShuttingDown.store(false);
 }
@@ -506,8 +517,9 @@ int64_t serverOffsetMs() { return gServerOffsetMs.load(); }
 int64_t serverNowMs() { return localEpochMs() + gServerOffsetMs.load(); }
 
 bool authReady() {
+    const std::string proj = config().projectId;
     std::lock_guard<std::mutex> lk(gAuthMtx);
-    loadCachedAuthLocked();
+    loadCachedAuthLocked(proj);
     return !gUid.empty() || !gFallbackUid.empty();
 }
 
@@ -517,8 +529,9 @@ bool usingRealFirebaseAuth() {
 }
 
 std::string authUid() {
+    const std::string proj = config().projectId;
     std::lock_guard<std::mutex> lk(gAuthMtx);
-    loadCachedAuthLocked();
+    loadCachedAuthLocked(proj);
     return !gUid.empty() ? gUid : gFallbackUid;
 }
 

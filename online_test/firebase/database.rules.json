@@ -3,47 +3,67 @@
     "clockPing": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && auth.uid === $uid"
+        ".write": "auth != null && auth.uid === $uid",
+        ".validate": "newData.hasChildren(['ts']) && newData.child('ts').isNumber()"
       }
     },
 
     "AnywhereTests": {
       "rooms": {
         ".read": "auth != null",
+        ".indexOn": ["status", "createdAt"],
         "$roomId": {
           ".read": "auth != null",
           ".write": "auth != null && !data.exists() && newData.child('ownerId').val() === auth.uid",
+          ".validate": "newData.hasChildren(['roomId', 'ownerId', 'hostName', 'status', 'testSettings']) && newData.child('roomId').val() === $roomId && newData.child('ownerId').isString() && newData.child('hostName').isString()",
+          "roomId": {
+            ".validate": "newData.isString() && newData.val() === $roomId"
+          },
+          "ownerId": {
+            ".validate": "newData.isString() && newData.val().length > 0"
+          },
+          "hostName": {
+            ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 80"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber()"
+          },
           "testSettings": {
             ".write": "auth != null && root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid && root.child('AnywhereTests/rooms/' + $roomId + '/status').val() === 'waiting'",
-            ".validate": "newData.hasChildren(['language', 'durationMin', 'passageText']) && (newData.child('language').val() === 'en' || newData.child('language').val() === 'hi') && newData.child('durationMin').isNumber() && newData.child('durationMin').val() >= 1 && newData.child('durationMin').val() <= 180"
+            ".validate": "newData.hasChildren(['language', 'durationMin', 'passageText']) && (newData.child('language').val() === 'en' || newData.child('language').val() === 'hi') && newData.child('durationMin').isNumber() && newData.child('durationMin').val() >= 1 && newData.child('durationMin').val() <= 180 && newData.child('passageText').isString() && (!newData.child('roomMode').exists() || newData.child('roomMode').val() === 'room' || newData.child('roomMode').val() === 'live')"
           },
           "status": {
             ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (newData.val() === 'expired' && data.val() === 'waiting' && root.child('AnywhereTests/rooms/' + $roomId + '/hostConnected').val() === false && root.child('AnywhereTests/rooms/' + $roomId + '/hostOfflineSince').val() > 0 && (now - root.child('AnywhereTests/rooms/' + $roomId + '/hostOfflineSince').val()) >= 295000) )",
             ".validate": "newData.isString() && (newData.val() === 'waiting' || newData.val() === 'running' || newData.val() === 'completed' || newData.val() === 'cancelled' || newData.val() === 'expired')"
           },
           "startedAt": {
-            ".write": "auth != null && root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid"
+            ".write": "auth != null && root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid",
+            ".validate": "newData.isNumber()"
           },
           "hostConnected": {
-            ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (newData.val() === false && (now - root.child('AnywhereTests/rooms/' + $roomId + '/hostLastSeen').val()) >= 10000) )"
+            ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (newData.val() === false && (now - root.child('AnywhereTests/rooms/' + $roomId + '/hostLastSeen').val()) >= 10000) )",
+            ".validate": "newData.isBoolean()"
           },
           "hostOfflineSince": {
-            ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (!data.exists() || data.val() === 0) )"
+            ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || ((!data.exists() || data.val() === 0) && (now - root.child('AnywhereTests/rooms/' + $roomId + '/hostLastSeen').val()) >= 10000) )",
+            ".validate": "newData.isNumber()"
           },
           "hostLastSeen": {
-            ".write": "auth != null && root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid"
+            ".write": "auth != null && root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid",
+            ".validate": "newData.isNumber()"
           },
           "participants": {
             "$pid": {
               ".read": "auth != null",
-              ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (!data.exists() && newData.child('authUid').val() === auth.uid && root.child('AnywhereTests/rooms/' + $roomId + '/status').val() === 'waiting') || (data.child('authUid').val() === auth.uid && (!newData.exists() || newData.child('authUid').val() === auth.uid)) )"
+              ".write": "auth != null && ( root.child('AnywhereTests/rooms/' + $roomId + '/ownerId').val() === auth.uid || (!data.exists() && newData.child('authUid').val() === auth.uid && (root.child('AnywhereTests/rooms/' + $roomId + '/status').val() === 'waiting' || (root.child('AnywhereTests/rooms/' + $roomId + '/status').val() === 'running' && root.child('AnywhereTests/rooms/' + $roomId + '/testSettings/roomMode').val() === 'live'))) || (data.child('authUid').val() === auth.uid && (!newData.exists() || newData.child('authUid').val() === auth.uid)) )",
+              ".validate": "newData.hasChildren(['participantId', 'attemptId', 'authUid', 'name', 'status']) && newData.child('participantId').val() === $pid && newData.child('authUid').isString() && newData.child('name').isString() && (newData.child('status').val() === 'Waiting' || newData.child('status').val() === 'Ready' || newData.child('status').val() === 'Typing' || newData.child('status').val() === 'Completed' || newData.child('status').val() === 'Disconnected' || newData.child('status').val() === 'Break')"
             }
           },
           "results": {
             "$attemptId": {
               ".read": "auth != null",
               ".write": "auth != null && !data.exists() && newData.child('authUid').val() === auth.uid && newData.child('finalized').val() === true",
-              ".validate": "newData.hasChildren(['participantId', 'attemptId', 'name', 'netWpm', 'accuracy', 'finalized']) && newData.child('netWpm').isNumber() && newData.child('netWpm').val() >= 0 && newData.child('netWpm').val() <= 400 && newData.child('accuracy').isNumber() && newData.child('accuracy').val() >= 0 && newData.child('accuracy').val() <= 100"
+              ".validate": "newData.hasChildren(['participantId', 'attemptId', 'authUid', 'name', 'netWpm', 'accuracy', 'finalized']) && newData.child('netWpm').isNumber() && newData.child('netWpm').val() >= 0 && newData.child('netWpm').val() <= 400 && newData.child('accuracy').isNumber() && newData.child('accuracy').val() >= 0 && newData.child('accuracy').val() <= 100 && newData.child('finalized').isBoolean()"
             }
           }
         }
@@ -52,11 +72,29 @@
 
     "messages": {
       ".read": true,
-      ".write": true
+      ".write": false,
+      "$msgId": {
+        "replies": {
+          "$replyId": {
+            ".write": "root.child('messages/' + $msgId).exists() && !data.exists()",
+            ".validate": "newData.hasChildren(['author', 'text', 'timestamp']) && newData.child('author').isString() && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 2000 && newData.child('timestamp').isNumber()"
+          }
+        }
+      }
     },
+
     "feedback": {
       ".read": true,
-      ".write": true
+      "$fbId": {
+        ".write": "!data.exists()",
+        ".validate": "newData.hasChildren(['senderName', 'category', 'text', 'timestamp']) && newData.child('senderName').isString() && newData.child('category').isString() && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 4000 && newData.child('timestamp').isNumber()",
+        "replies": {
+          "$replyId": {
+            ".write": "root.child('feedback/' + $fbId).exists() && !data.exists()",
+            ".validate": "newData.hasChildren(['author', 'text', 'timestamp']) && newData.child('author').isString() && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 2000 && newData.child('timestamp').isNumber()"
+          }
+        }
+      }
     },
 
     "arTypingDaily": {
