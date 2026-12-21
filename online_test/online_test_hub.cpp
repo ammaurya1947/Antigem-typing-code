@@ -1153,19 +1153,21 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
         float tdy = dy + 35.f, dw2 = (cw - 8.f) * 0.5f;
         const std::string tLabel = "TODAY  " + arSt.todayDate + " (" + std::to_string(arTodayCnt) + ")";
         const std::string yLabel = "YESTERDAY  " + arSt.yesterdayDate + " (" + std::to_string(arYestCnt) + ")";
-        SDL_FRect bTod{pad, tdy, dw2, 26.f};
-        boxRR(g, bTod.x, bTod.y, bTod.w, bTod.h, 8.f, 1.1f,
-              st.rightArToday ? CYAN : rgb(0x374B73), st.rightArToday ? rgb(0x173A63) : rgb(0x111829));
-        drawC(g, clipT(g, tLabel, st.rightArToday ? BOLD : SEMI, 10.f, dw2 - 10.f), bTod,
-              st.rightArToday ? BOLD : SEMI, 10.f, st.rightArToday ? PUREW : GREY);
-        addHit(g, bTod, [] { S().rightArToday = true; S().rightGfx.scrollY = 0.f; });
 
-        SDL_FRect bYes{pad + dw2 + 8.f, tdy, dw2, 26.f};
+        // YESTERDAY on LEFT, TODAY on RIGHT (TODAY active by default)
+        SDL_FRect bYes{pad, tdy, dw2, 26.f};
         boxRR(g, bYes.x, bYes.y, bYes.w, bYes.h, 8.f, 1.1f,
               !st.rightArToday ? CYAN : rgb(0x374B73), !st.rightArToday ? rgb(0x173A63) : rgb(0x111829));
         drawC(g, clipT(g, yLabel, !st.rightArToday ? BOLD : SEMI, 10.f, dw2 - 10.f), bYes,
               !st.rightArToday ? BOLD : SEMI, 10.f, !st.rightArToday ? PUREW : GREY);
         addHit(g, bYes, [] { S().rightArToday = false; S().rightGfx.scrollY = 0.f; });
+
+        SDL_FRect bTod{pad + dw2 + 8.f, tdy, dw2, 26.f};
+        boxRR(g, bTod.x, bTod.y, bTod.w, bTod.h, 8.f, 1.1f,
+              st.rightArToday ? CYAN : rgb(0x374B73), st.rightArToday ? rgb(0x173A63) : rgb(0x111829));
+        drawC(g, clipT(g, tLabel, st.rightArToday ? BOLD : SEMI, 10.f, dw2 - 10.f), bTod,
+              st.rightArToday ? BOLD : SEMI, 10.f, st.rightArToday ? PUREW : GREY);
+        addHit(g, bTod, [] { S().rightArToday = true; S().rightGfx.scrollY = 0.f; });
 
         float sy = tdy + 31.f;
         std::string sum = "Today: " + std::to_string(arTodayCnt) +
@@ -1178,8 +1180,14 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
         addHit(g, bSync, [] { ArTypingBank::refreshIfNeeded(true); });
     }
 
-    float topY = isAr ? (dy + 88.f) : (dy + 36.f);
-    SDL_FRect vp{6.f, topY, W - 12.f, std::max(80.f, H - topY - 12.f)};
+    float topY = isAr ? (dy + 90.f) : (dy + 36.f);
+    SDL_FRect arBox{pad, topY, cw, std::max(80.f, H - topY - 14.f)};
+    SDL_FRect vp = isAr
+        ? SDL_FRect{arBox.x + 4.f, arBox.y + 5.f, arBox.w - 8.f, std::max(50.f, arBox.h - 10.f)}
+        : SDL_FRect{6.f, topY, W - 12.f, std::max(80.f, H - topY - 12.f)};
+    if (isAr) {
+        fillRR(g, arBox.x, arBox.y, arBox.w, arBox.h, 10.f, PUREW);
+    }
     g.scrollY = std::clamp(g.scrollY, 0.f, std::max(0.f, g.contentH - vp.h));
     clipR(g, vp);
     g.hasClip = true;
@@ -1187,65 +1195,71 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
 
     float origin = vp.y - g.scrollY, y = origin + 4.f;
     if (isAr) {
+        const float rowX = arBox.x + 5.f;
+        const float rowW = arBox.w - 18.f;
         if (arSt.loading && arList.empty()) {
-            boxRR(g, pad, y, cw, 82.f, 12.f, 1.f, withA(CYAN, 110), rgb(0x162036, 225));
-            drawC(g, "Syncing AR Daily Passages (IST)...", SDL_FRect{pad, y + 18.f, cw, 22.f}, BOLD, 12.f, WHITE);
-            drawC(g, "Fetching Today & Yesterday from Firebase", SDL_FRect{pad, y + 42.f, cw, 18.f}, REG, 10.5f, GREY);
-            y += 90.f;
+            drawC(g, "Syncing AR Daily Passages (IST)...", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f, arBox.w, 22.f}, BOLD, 12.f, rgb(0x1E3A8A));
+            drawC(g, "Fetching Today & Yesterday from Firebase", SDL_FRect{arBox.x, arBox.y + arBox.h * 0.36f + 24.f, arBox.w, 18.f}, REG, 10.5f, rgb(0x64748B));
+            y += vp.h - 8.f;
         } else if (arSt.hasError && arList.empty()) {
-            float eh = 130.f;
-            boxRR(g, pad, y, cw, eh, 12.f, 1.2f, withA(RED, 165), rgb(0x28151D, 235));
+            float cyErr = arBox.y + std::max(14.f, (arBox.h - 106.f) * 0.42f);
             drawC(g, arSt.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
-                  SDL_FRect{pad + 12.f, y + 16.f, cw - 24.f, 22.f}, BOLD, 13.f, RED);
+                  SDL_FRect{arBox.x + 12.f, cyErr, arBox.w - 24.f, 22.f}, BOLD, 13.f, rgb(0xB91C1C));
             std::string subMsg = arSt.errorMessage.empty()
                                      ? std::string("Check internet connection and retry.")
                                      : arSt.errorMessage;
-            drawC(g, clipT(g, subMsg, REG, 10.5f, cw - 28.f),
-                  SDL_FRect{pad + 14.f, y + 44.f, cw - 28.f, 20.f}, REG, 10.5f, WHITE);
-            SDL_FRect rty{pad + (cw - 110.f) * 0.5f, y + 78.f, 110.f, 32.f};
-            boxRR(g, rty.x, rty.y, rty.w, rty.h, 10.f, 1.2f, GREEN, rgb(0x12382D));
+            drawC(g, clipT(g, subMsg, REG, 10.5f, arBox.w - 28.f),
+                  SDL_FRect{arBox.x + 14.f, cyErr + 26.f, arBox.w - 28.f, 20.f}, REG, 10.5f, rgb(0x64748B));
+            SDL_FRect rty{arBox.x + (arBox.w - 110.f) * 0.5f, cyErr + 58.f, 110.f, 32.f};
+            boxRR(g, rty.x, rty.y, rty.w, rty.h, 8.f, 1.f, rgb(0x1A5276), rgb(0x1A5276));
             drawC(g, "Retry", rty, BOLD, 11.5f, PUREW);
             addHit(g, rty, [] { ArTypingBank::refreshIfNeeded(true); });
-            y += eh + 10.f;
+            y += vp.h - 8.f;
         } else if (arList.empty()) {
-            boxRR(g, pad, y, cw, 86.f, 12.f, 1.f, withA(GOLD, 115), rgb(0x172036, 225));
             const std::string activeDate = st.rightArToday ? arSt.todayDate : arSt.yesterdayDate;
             drawC(g, "No passages available for " + activeDate,
-                  SDL_FRect{pad + 10.f, y + 18.f, cw - 20.f, 22.f}, BOLD, 11.5f, GOLD);
+                  SDL_FRect{arBox.x + 10.f, arBox.y + arBox.h * 0.36f, arBox.w - 20.f, 22.f}, BOLD, 11.5f, rgb(0x475569));
             drawC(g, "Switch day above or tap Sync to refresh.",
-                  SDL_FRect{pad + 10.f, y + 44.f, cw - 20.f, 18.f}, REG, 10.2f, GREY);
-            y += 94.f;
+                  SDL_FRect{arBox.x + 10.f, arBox.y + arBox.h * 0.36f + 24.f, arBox.w - 20.f, 18.f}, REG, 10.2f, rgb(0x64748B));
+            y += vp.h - 8.f;
         } else {
+            const float rowH = 38.f;
+            const float titleSz = 12.f;
+            const float titleH = fh(g, REG, titleSz);
             for (const auto& item : arList) {
-                float ch = 78.f;
                 bool sel = (!S().selectedParagraphId.empty() && S().selectedParagraphId == item.id) ||
                            (OnlineTest::HostConfigUI::currentPassageTopic() == item.title);
-                boxRR(g, pad, y, cw, ch, 12.f, sel ? 1.5f : 1.f,
-                      sel ? CYAN : rgb(0x4E7CC7, 110), sel ? rgb(0x314778, 225) : rgb(0x172036, 220));
+                SDL_FRect rRow{rowX, y, rowW, rowH};
+                bool hov = ptIn(rRow, g.mx, g.my);
+                if (sel) {
+                    fillRR(g, rRow.x, rRow.y, rRow.w, rRow.h, 6.f, rgb(0xEDF1F5));
+                } else if (hov) {
+                    fillRR(g, rRow.x, rRow.y, rRow.w, rRow.h, 6.f, rgb(0xF6F8FA));
+                }
 
-                // Outlined E / M / H badge matching AR difficulty classification
+                // Inline [E] / [M] / [H] badge immediately next to the title text (matching AR Typing list)
                 std::string code = item.difficultyCode.empty() ? "M" : item.difficultyCode;
-                Color bCol = (code == "E") ? rgb(0x34D399) : (code == "H" ? rgb(0xF87171) : rgb(0xFBBF24));
-                Color bBg  = (code == "E") ? rgb(0x0D2E24) : (code == "H" ? rgb(0x331015) : rgb(0x2E2209));
-                const float bw = 24.f, bh = 20.f;
-                SDL_FRect bRect{pad + cw - 12.f - bw - (sel ? 22.f : 0.f), y + 9.f, bw, bh};
-                boxRR(g, bRect.x, bRect.y, bRect.w, bRect.h, 5.f, 1.2f, bCol, bBg);
-                drawC(g, code, bRect, BOLD, 10.5f, bCol);
+                Color bFg = rgb(0xC94A4A), bBg = rgb(0xFFF5F5), bRim = rgb(0xDC6B6B);
+                if (code == "E")      { bFg = rgb(0x2E8B57); bBg = rgb(0xF4FBF7); bRim = rgb(0x56B67F); }
+                else if (code == "M") { bFg = rgb(0xC98212); bBg = rgb(0xFFFDF5); bRim = rgb(0xE5A93C); }
 
-                const float titleMaxW = bRect.x - (pad + 12.f) - 8.f;
-                drawT(g, clipT(g, item.title, BOLD, 12.2f, titleMaxW), pad + 12.f, y + 10.f, BOLD, 12.2f, sel ? GOLD : WHITE);
-                drawT(g, clipT(g, item.preview, REG, 10.3f, cw - 24.f), pad + 12.f, y + 31.f, REG, 10.3f, GREY);
-                std::string meta = std::to_string(item.wordCount) + " words  \xE2\x80\xA2  " + item.difficultyLabel +
-                                   "  \xE2\x80\xA2  " + item.passageDate;
-                drawT(g, meta, pad + 12.f, y + 53.f, MED, 9.8f, CYAN);
-                if (sel) iconG(g, OnlineTest::Gfx::IC_CHECK, pad + cw - 16.f, y + 19.f, 14.f, CYAN, 1.f, 2.6f);
+                const float bw = 24.f, bh = 18.5f, bGap = 8.f;
+                const float titleX = rRow.x + 10.f;
+                const float titleMaxW = std::max(40.f, (rRow.x + rRow.w - 8.f) - titleX - bGap - bw);
+                std::string titleTxt = clipT(g, item.title, REG, titleSz, titleMaxW);
+                float actualTW = tw(g, titleTxt, REG, titleSz);
+                drawT(g, titleTxt, titleX, y + (rowH - titleH) * 0.5f, REG, titleSz, rgb(0x1E293B));
+
+                SDL_FRect bRect{titleX + actualTW + bGap, y + (rowH - bh) * 0.5f, bw, bh};
+                boxRR(g, bRect.x, bRect.y, bRect.w, bRect.h, 5.5f, 1.1f, bRim, bBg);
+                drawC(g, code, bRect, SEMI, 10.2f, bFg);
 
                 ArTypingBank::ArPassage copy = item;
-                addHit(g, SDL_FRect{pad, y, cw, ch}, [copy, lang] {
+                addHit(g, rRow, [copy, lang] {
                     S().selectedParagraphId = copy.id;
                     OnlineTest::HostConfigUI::setSelectedLibraryPassage(lang, "ar", copy.title, copy.text);
                 });
-                y += ch + 8.f;
+                y += rowH + 2.f;
             }
         }
     } else {
@@ -1270,6 +1284,18 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
     g.contentH = y - origin;
     g.hasClip = false;
     SDL_SetRenderClipRect(ren, nullptr);
+    if (isAr) {
+        if (g.contentH > vp.h + 1.f) {
+            float sbX = arBox.x + arBox.w - 8.f;
+            float sbTop = arBox.y + 8.f, sbH = std::max(24.f, arBox.h - 16.f);
+            float maxS = g.contentH - vp.h;
+            float th = std::max(28.f, sbH * vp.h / g.contentH);
+            float sy = sbTop + std::clamp(g.scrollY / maxS, 0.f, 1.f) * (sbH - th);
+            fillRR(g, sbX, sbTop, 4.f, sbH, 2.f, rgb(0xF1F5F9));
+            fillRR(g, sbX, sy, 4.f, th, 2.f, rgb(0xCBD5E1));
+        }
+        strokeRR(g, arBox.x, arBox.y, arBox.w, arBox.h, 10.f, 1.1f, rgb(0xD8E0E8));
+    }
     SDL_SetRenderViewport(ren, nullptr);
 }
 
