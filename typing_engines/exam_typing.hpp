@@ -32,6 +32,7 @@ struct Config {
     int keystrokeTarget = 0;
     std::string topic;
     std::string paragraphText;
+    std::string initialToast;
 
     // Optional Online Test Synchronization & Live Progress Bridge
     bool onlineMode = false;

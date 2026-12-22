@@ -2,6 +2,7 @@
 #include "keymap_heatmap.hpp"
 #include "hindi_keymap.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -41,7 +42,7 @@ float easeInOutCubic(float t) { t = sat(t); return t < .5f ? 4.f * t * t * t : 1
 float easeOutQuint(float t) { t = sat(t); float u = 1 - t; return 1 - u * u * u * u * u; }
 float easeOutBack(float t) {
     t = sat(t);
-    const float c1 = 1.5f, c3 = c1 + 1.f;
+    const float c1 = 0.7f, c3 = c1 + 1.f;
     float u = t - 1.f;
     return 1.f + c3 * u * u * u + c1 * u * u;
 }
@@ -72,12 +73,12 @@ const uint32_t kBgHex    = 0x2E3556;
 const Col      C_GLASS   = rgb(0x161B2C);
 const Col      C_TEXT    = rgb(0xFFFFFF);
 const Col      C_SEC     = rgb(0x9CA3C7);
-const Col      C_CYAN    = rgb(0x00F2FE);
-const Col      C_BLUE    = rgb(0x4FACFE);
-const Col      C_MAGENTA = rgb(0xFF2A85);
-const Col      C_VIOLET  = rgb(0x9D4EDD);
-const Col      C_AMBER   = rgb(0xFFB703);
-const Col      C_EMERALD = rgb(0x00F5A0);
+const Col      C_CYAN    = rgb(0x5EC8F2);
+const Col      C_BLUE    = rgb(0x5B8DEF);
+const Col      C_MAGENTA = rgb(0xF2647C);
+const Col      C_VIOLET  = rgb(0x8B7CF6);
+const Col      C_AMBER   = rgb(0xF5B84B);
+const Col      C_EMERALD = rgb(0x3DD6A0);
 const Col      C_DARKTXT = rgb(0x0F172A);
 const Col      C_BLACK   = rgba(0, 0, 0, 1);
 
@@ -239,10 +240,22 @@ void perimeter(float x, float y, float w, float h, float r, float step, std::vec
     float a0[4] = {PI_F, 1.5f * PI_F, 0.f, 0.5f * PI_F};
     out.clear();
     static std::vector<PP> tmp;
+    // Corner sin/cos are computed once per segment count, then reused.
+    struct Arc { bool ok = false; float c[4][13], s[4][13]; };
+    static Arc arcs[13];
+    Arc& arc = arcs[n];
+    if (!arc.ok) {
+        for (int k = 0; k < 4; k++)
+            for (int i = 0; i <= n; i++) {
+                float a = a0[k] + (PI_F * 0.5f) * i / n;
+                arc.c[k][i] = std::cos(a); arc.s[k][i] = std::sin(a);
+            }
+        arc.ok = true;
+    }
     for (int k = 0; k < 4; k++) {
         tmp.clear();
         for (int i = 0; i <= n; i++) {
-            float a = a0[k] + (PI_F * 0.5f) * i / n, c = std::cos(a), s = std::sin(a);
+            float c = arc.c[k][i], s = arc.s[k][i];
             tmp.push_back({cx[k] + r * c, cy[k] + r * s, c, s});
         }
         PP lk = tmp.back();
@@ -361,7 +374,7 @@ void toPx(const std::vector<std::pair<float, float>>& dp) {
 template <class F>
 void dashedPoly(const std::vector<std::pair<float, float>>& pts, float thickPx, float dashPx, float gapPx, const F& f) {
     if (pts.size() < 2) return;
-    std::vector<std::pair<float, float>> cur; bool on = true; float rem = dashPx;
+    static std::vector<std::pair<float, float>> cur; cur.clear(); bool on = true; float rem = dashPx;
     cur.push_back(pts[0]);
     for (size_t i = 1; i < pts.size(); i++) {
         float x0 = pts[i - 1].first, y0 = pts[i - 1].second, x1 = pts[i].first, y1 = pts[i].second;
@@ -382,6 +395,18 @@ void lineDp(float x0, float y0, float x1, float y1, float thickDp, Col c) {
     static std::vector<std::pair<float, float>> t2(2);
     t2[0] = {PX(x0), PY(y0)}; t2[1] = {PX(x1), PY(y1)};
     strokePolyPx(t2, std::max(1.f, thickDp * G.sc), PSolid{c});
+    if (c.a > .98f && thickDp >= 1.3f) {  // round caps (opaque only, avoids double blend)
+        fillCircle(x0, y0, thickDp * .5f, c);
+        fillCircle(x1, y1, thickDp * .5f, c);
+    }
+}
+// Polyline icon on a 24x24 grid, centred at (cx, cy).
+void path24(float cx, float cy, float s, std::initializer_list<std::pair<float, float>> p, Col c) {
+    const float k = s / 24.f, th = std::max(1.3f, s * .09f);
+    const std::pair<float, float>* q = p.begin();
+    for (size_t i = 0; i + 1 < p.size(); i++)
+        lineDp(cx + (q[i].first - 12) * k, cy + (q[i].second - 12) * k,
+               cx + (q[i + 1].first - 12) * k, cy + (q[i + 1].second - 12) * k, th, c);
 }
 template <class F> void hline(float x0, float x1, float y, float thickDp, const F& f) {
     static std::vector<std::pair<float, float>> pts;
@@ -568,9 +593,6 @@ TTF_Font* getFont(int kind, int px) {
     }
     if (f) {
         TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
-        if (TTF_Font* fb = getDevaFallback(kind == 1 || kind == 3, px)) {
-            TTF_AddFallbackFont(f, fb);
-        }
     }
     gFonts[key] = f;
     return f;
@@ -578,9 +600,10 @@ TTF_Font* getFont(int kind, int px) {
 
 TexEntry* makeTex(uint64_t key, int kind, int px, const char* s) {
     TTF_Font* f = getFont(kind, px);
-    if (!f) return nullptr;
+    TTF_Font* df = getDevaFallback(kind == 1 || kind == 3, px);
+    if (!f && !df) return nullptr;
     SDL_Color white = {255, 255, 255, 255};
-    SDL_Surface* sf = TTF_RenderText_Blended(f, s, 0, white);
+    SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s, 0, white);
     if (!sf) return nullptr;
     TexEntry e;
     e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
@@ -623,7 +646,10 @@ int measurePx(int kind, int px, const std::string& s) {
     if (it == gMeasure.end()) {
         int w = 0, h = 0;
         TTF_Font* f = getFont(kind, px);
-        if (f && !s.empty()) TTF_GetStringSize(f, s.c_str(), 0, &w, &h);
+        TTF_Font* df = getDevaFallback(kind == 1 || kind == 3, px);
+        if ((f || df) && !s.empty()) {
+            TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
+        }
         it = gMeasure.emplace(key, std::make_pair(w, h)).first;
     }
     return it->second.first;
@@ -1086,9 +1112,11 @@ float rnd() { return (float)std::rand() / (float)RAND_MAX; }
 
 void spawnConfetti() {
     A.conf.clear();
+    // Celebrate only a result that earned it.
+    if (!(S.badgePositive || (S.isExam && S.examTargetMet))) { A.burst = true; return; }
     const uint32_t cols[6] = {0x00F2FE, 0xFF2A85, 0x00F5A0, 0xFFB703, 0x9D4EDD, 0x4FACFE};
     float d = G.density;
-    for (int i = 0; i < 120; i++) {
+    for (int i = 0; i < 70; i++) {
         Conf c;
         c.x = rnd() * G.pxW; c.y = -rnd() * G.pxH * 0.45f;
         c.w = (rnd() * 8 + 5) * d; c.h = (rnd() * 5 + 3) * d;
@@ -1120,11 +1148,11 @@ void resetAnimations() {
     spawnConfetti();
 }
 
-const float kTiltAmp[9] = {0, 2.4f, 2.2f, 2.8f, 2.8f, 0, 1.1f, 0.7f, 0};
+const float kTiltAmp[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};  // 3D tilt off: keeps text pixel-sharp
 bool beginCard(int idx) {
     const R& r = L.card[idx];
     float e = easeOutQuint((A.time - kDelay[idx]) / 0.40f);
-    G.alpha = e; G.ty = G.baseTy + (1 - e) * 22.f;
+    G.alpha = e; G.ty = G.baseTy + (1 - e) * 12.f;
     G.snapText = e > 0.999f;
     float top = r.y + G.ty, bot = r.bottom() + G.ty;
     G.tilt.on = false;
@@ -1160,15 +1188,12 @@ void shineBand(const R& r, float t01, float bandW, float alpha) {
 }
 
 template <class F>
-void glassBase(int idx, const F& fill, Col border, Col hot, float rad = 24.f) {
+void glassBase(int idx, const F& fill, Col border, Col hot, float rad = 16.f) {
     const R& r = L.card[idx];
     float hv = A.hover[idx];
     fillRR(r, rad, fill);
     fillRR(r.x, r.y, r.w, std::min(r.h * .5f, 96.f), rad,
            linearG(0, r.y, 0, r.y + std::min(r.h * .5f, 96.f), stopsOf({{0.f, rgba(255, 255, 255, .055f)}, {1.f, rgba(255, 255, 255, 0)}})));
-    hline(r.x + r.w * .12f, r.x + r.w * .88f, r.y + 0.5f, 1.f,
-          linearG(r.x + r.w * .12f, 0, r.x + r.w * .88f, 0,
-                  stopsOf({{0.f, rgba(0, 242, 254, 0)}, {.33f, rgba(0, 242, 254, .55f)}, {.66f, rgba(255, 42, 133, .55f)}, {1.f, rgba(255, 42, 133, 0)}})));
     Col bt = mixc(border, hot, hv);
     strokeRR(r, rad, 1.f, linearG(0, r.y, 0, r.bottom(), stopsOf({{0.f, withA(bt, std::min(1.f, bt.a * 1.6f))}, {1.f, withA(bt, bt.a * .5f)}})));
 }
@@ -1212,13 +1237,7 @@ void iconGauge(float cx, float cy, float r, Col c) {
     fillCircle(cx, cy + r * .25f, 1.8f, c);
 }
 void iconWave(float cx, float cy, float w, Col c) {
-    static std::vector<std::pair<float, float>> pts;
-    pts.clear();
-    for (int i = 0; i <= 24; i++) {
-        float t = (float)i / 24;
-        pts.push_back({PX(cx - w / 2 + w * t), PY(cy + std::sin(t * TAU_F * 1.5f) * w * .2f)});
-    }
-    strokePolyPx(pts, std::max(1.f, 1.8f * G.sc), PSolid{c});
+    path24(cx, cy, w * 1.25f, {{2, 12}, {6, 12}, {9, 4}, {15, 20}, {18, 12}, {22, 12}}, c);
 }
 void iconChip(float cx, float cy, float r, Col tint) {
     radialDp(cx, cy, r * 2.4f, tint, .22f, 1.6f);
@@ -1238,31 +1257,35 @@ void drawGlobe(float cx, float cy, float r, Col c) {
     lineDp(cx - r * .8f, cy + r * .5f, cx + r * .8f, cy + r * .5f, 1.1f, withA(c, .8f));
 }
 void iconShare(float cx, float cy, float s, Col c) {
-    float r = s * .155f;
-    float ax = cx - s * .34f, ay = cy;
-    float bx = cx + s * .26f, by = cy - s * .34f;
-    float dx = cx + s * .26f, dy = cy + s * .34f;
-    lineDp(ax, ay, bx, by, std::max(1.2f, s * .085f), c);
-    lineDp(ax, ay, dx, dy, std::max(1.2f, s * .085f), c);
-    fillCircle(ax, ay, r, c);
-    fillCircle(bx, by, r, c);
-    fillCircle(dx, dy, r, c);
+    const float k = s / 24.f;
+    path24(cx, cy, s, {{5.5f, 12}, {18.5f, 5.5f}}, c);
+    path24(cx, cy, s, {{5.5f, 12}, {18.5f, 18.5f}}, c);
+    float r = std::max(1.8f, s * .145f);
+    fillCircle(cx + (5.5f - 12) * k, cy + (12 - 12) * k, r, c);
+    fillCircle(cx + (18.5f - 12) * k, cy + (5.5f - 12) * k, r, c);
+    fillCircle(cx + (18.5f - 12) * k, cy + (18.5f - 12) * k, r, c);
 }
 void iconQuit(float cx, float cy, float s, Col c) {
-    float r = s * .36f;
-    float gap = .20f * PI_F;
-    float th = std::max(1.6f, s * .115f);
-    arcStroke(cx, cy + s * .04f, r, -PI_F * .5f + gap, -PI_F * .5f + TAU_F - gap, th, PSolid{c});
-    lineDp(cx, cy - r * 1.05f, cx, cy - r * 0.05f, th, c);
+    path24(cx, cy, s, {{10, 4}, {4, 4}, {4, 20}, {10, 20}}, c);
+    path24(cx, cy, s, {{9, 12}, {21, 12}}, c);
+    path24(cx, cy, s, {{16, 7}, {21, 12}, {16, 17}}, c);
+}
+
+// Shrinks a button slightly while it is held down.
+R pressed(R r) {
+    if (A.down && !A.dragging && r.has(A.downX / G.sc, A.downY / G.sc - G.baseTy)) {
+        r.x += 1.5f; r.y += 1.5f; r.w -= 3.f; r.h -= 3.f;
+    }
+    return r;
 }
 
 void drawHeader() {
     if (!beginCard(0)) return;
     glassBase(0, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
     const R& rk = L.rank;
-    float pulse = .5f + .5f * std::sin(A.time * 2.f);
-    glowRR(rk, 18, 24, C_MAGENTA, .26f + .14f * pulse);
-    PConic holo{PX(rk.cx()), PY(rk.cy()), A.rankAng, evenS({C_CYAN, C_VIOLET, C_MAGENTA, C_AMBER, C_EMERALD, C_CYAN})};
+    const float pulse = .5f;
+    glowRR(rk, 18, 16, C_VIOLET, .18f);
+    PConic holo{PX(rk.cx()), PY(rk.cy()), 0.f, evenS({C_CYAN, C_VIOLET, C_CYAN})};
     strokeRR(rk, 18, 2.6f, holo, 7.f);
     fillRR(rk.x + 2.5f, rk.y + 2.5f, rk.w - 5, rk.h - 5, 15.5f,
            linearG(rk.x, rk.y, rk.right(), rk.bottom(), stopsOf({{0.f, rgba(70, 38, 110, 1)}, {.7f, rgb(0x0B091A)}, {1.f, rgb(0x0B091A)}})));
@@ -1278,19 +1301,11 @@ void drawHeader() {
     glowRR(pb, pb.h / 2, 14, badgeCol, .14f + .06f * pulse);
     fillRR(pb, pb.h / 2, withA(badgeCol, .16f));
     strokeRR(pb, pb.h / 2, 1.f, withA(badgeCol, .48f));
-    shineBand(pb, std::fmod(A.time * .35f, 2.6f), 26.f, .30f);
     starPx(PX(pb.x + 22), PY(pb.cy()), 6.4f * G.sc, 2.7f * G.sc, mixc(badgeCol, C_TEXT, 0.3f), 5, 0.f);
     text(F_SANS_B, 12.8f, badgeStr, pb.x + 36, pb.cy(), mixc(badgeCol, C_TEXT, 0.35f));
 
     std::string title = S.modeTitle.empty() ? "Session Review" : S.modeTitle;
-    float tw0 = tw(F_SANS_B, 22.0f, title);
-    float x0px = PX(L.titleX), spanPx = std::max(40.f, tw0 * G.sc * 2.2f), shift = std::fmod(A.time / 6.f, 1.f);
-    StopsN st = evenS({rgb(0xFFFFFF), rgb(0x7DD3FC), rgb(0xF472B6), rgb(0xFDE047), rgb(0xFFFFFF)});
-    auto shimmer = [=](float px, float) {
-        float u = (px - x0px) / spanPx - shift; u -= std::floor(u);
-        return st.at(u);
-    };
-    textGrad(F_SANS_B, 22.0f, title, L.titleX, L.titleCy - 9, shimmer);
+    text(F_SANS_B, 22.0f, title, L.titleX, L.titleCy - 9, C_TEXT);
     std::string sub = S.isExam && S.examTargetKeystrokes > 0
         ? ("EXAM TARGET: " + std::to_string(S.keysTotal) + " / " + std::to_string(S.examTargetKeystrokes) + " KEYSTROKES")
         : "UNIFIED SESSION TELEMETRY & REVIEW";
@@ -1308,7 +1323,7 @@ void drawHeader() {
         text(isTime ? F_MONO_B : F_SANS_B, isTime ? 15.4f : 14.6f, isTime ? S.timeLabel : S.language, b.x + 48, b.cy() + 9, isTime ? C_CYAN : rgb(0xFF85B3));
     }
     {
-        const R& b = L.focusS;
+        const R b = pressed(L.focusS);
         bool exporting = gExporting;
         bool gen = !exporting && P.generating();
         bool ready = !exporting && P.phase == PdfPhase::Ready;
@@ -1320,9 +1335,14 @@ void drawHeader() {
         fillRR(b, 16, linearG(b.x, b.y, b.right(), b.bottom(), stopsOf({{0.f, withA(tint, .20f + .08f * act)}, {1.f, withA(tint2, .14f + .08f * act)}})));
         strokeRR(b, 16, 1.f, withA(tint, .55f + .35f * act));
         if (gen) {
-            float ang = A.time * 5.2f;
-            arcStroke(b.x + 28, b.cy(), 8.5f, 0.f, TAU_F, 1.6f, PSolid{withA(tint, .22f)});
-            arcStroke(b.x + 28, b.cy(), 8.5f, ang, ang + 4.2f, 2.2f, PSolid{tint});
+            const float pr = clampf(P.progress, 0.f, 1.f);
+            ringDp(b.x + 28, b.cy(), 9.2f, 1.5f, withA(tint, .24f));
+            if (pr >= 0.999f) {
+                checkMark(b.x + 23.5f, b.cy(), mixc(tint, C_TEXT, .15f));
+            } else if (pr > 0.004f) {
+                const float a0 = -PI_F * .5f;
+                arcStroke(b.x + 28, b.cy(), 9.2f, a0, a0 + TAU_F * pr, 2.2f, PSolid{tint});
+            }
             text(F_SANS_B, 10.2f, "PDF", b.x + 48, b.cy() - 10, C_SEC);
             int pct = (int)std::lround(clampf(P.progress, 0.f, 1.f) * 100.f);
             text(F_MONO_B, 15.4f, std::to_string(pct) + "%", b.x + 48, b.cy() + 9, tint);
@@ -1342,7 +1362,7 @@ void drawHeader() {
         }
     }
     {
-        const R& b = L.focusQ;
+        const R b = pressed(L.focusQ);
         float act = clampf(A.quitHov, 0.f, 1.f);
         Col red = rgb(0xFF4D5A), red2 = rgb(0xDC2626);
         if (act > .02f) glowRR(b, 16, 16 + 4 * act, red, .10f + .16f * act);
@@ -1372,7 +1392,7 @@ void drawDial(float cx, float cy, float D) {
     {
         static std::vector<std::pair<float, float>> pts;
         pts.clear();
-        float ro = (Rd + 4.f) * G.sc, rot = A.heroAng * .6f;
+        float ro = (Rd + 4.f) * G.sc, rot = 0.f;
         for (int i = 0; i <= 120; i++) {
             float a = rot + TAU_F * i / 120;
             pts.push_back({hx + std::cos(a) * ro, hy + std::sin(a) * ro});
@@ -1460,12 +1480,9 @@ void drawHero() {
     if (!beginCard(1)) return;
     const R& r = L.card[1];
     float pad = L.mode == 2 ? 16.f : 20.f;
-    float pulse = .5f + .5f * std::sin(A.time * 1.6f);
-    glowRR(r, 24, 30.f, C_CYAN, .10f + .05f * pulse);
-    fillRR(r, 24, linearG(r.x, r.y, r.right(), r.bottom(), stopsOf({{0.f, rgb(0x1A2342)}, {1.f, rgb(0x211A3B)}})));
-    PConic holo{PX(r.cx()), PY(r.cy()), A.heroAng, evenS({C_CYAN, C_VIOLET, C_MAGENTA, C_EMERALD, C_CYAN})};
-    strokeRR(r, 24, 1.6f, holo, 10.f);
-    shineBand(r, std::fmod(A.time * .16f + .25f, 1.7f), 90.f, .06f);
+    glowRR(r, 16, 20.f, C_BLUE, .08f);
+    fillRR(r, 16, linearG(r.x, r.y, r.right(), r.bottom(), stopsOf({{0.f, rgb(0x1B2240)}, {1.f, rgb(0x191D33)}})));
+    strokeRR(r, 16, 1.f, rgba(255, 255, 255, .14f));
 
     bool horiz = r.w >= r.h * 1.3f;
     if (!horiz) {
@@ -1493,7 +1510,7 @@ void drawAcc() {
     if (!beginCard(2)) return;
     const R& r = L.card[2];
     float pad = L.mode == 2 ? 16.f : 20.f;
-    glassBase(2, tintFill(r, C_EMERALD, .14f, C_GLASS), rgba(0, 245, 160, .35f), rgba(0, 245, 160, .6f), 24.f);
+    glassBase(2, tintFill(r, C_EMERALD, .14f, C_GLASS), rgba(0, 245, 160, .35f), rgba(0, 245, 160, .6f), 16.f);
     float p = clampf(A.ring.x, 0.f, 1.f);
     float shown = clampf(A.ring.x * 100.f, 0.f, 100.f);
     text(F_SANS_B, 11.8f, "ACCURACY", r.x + pad, r.cy() - 30, C_SEC);
@@ -1508,7 +1525,7 @@ void drawAcc() {
     {
         static std::vector<std::pair<float, float>> pts;
         pts.clear();
-        float ro = (Rd + 3.5f) * G.sc, rot = -A.heroAng * .8f, hx = PX(cx), hy = PY(cy);
+        float ro = (Rd + 3.5f) * G.sc, rot = 0.f, hx = PX(cx), hy = PY(cy);
         for (int i = 0; i <= 90; i++) { float a = rot + TAU_F * i / 90; pts.push_back({hx + std::cos(a) * ro, hy + std::sin(a) * ro}); }
         dashedPoly(pts, std::max(1.f, 1.1f * G.sc), 4.f * G.sc, 8.f * G.sc, PSolid{withA(C_EMERALD, .30f)});
     }
@@ -1540,7 +1557,7 @@ void drawPairCard(int idx, const char* kicker, const std::string& val, Col valCo
     if (!beginCard(idx)) return;
     const R& r = L.card[idx];
     float pad = 18;
-    glassBase(idx, tintFill(r, tint, idx == 3 ? .22f : .20f, C_GLASS), border, withA(border, .85f), 24.f);
+    glassBase(idx, tintFill(r, tint, idx == 3 ? .22f : .20f, C_GLASS), border, withA(border, .85f), 16.f);
     text(F_SANS_B, 11.8f, kicker, r.x + pad, r.y + 24, C_SEC);
     float chx = r.right() - pad - 12.f, chy = r.y + 24;
     iconChip(chx, chy, 12.f, tint);
@@ -1573,8 +1590,7 @@ void drawPairCard(int idx, const char* kicker, const std::string& val, Col valCo
                 tri(a, a + 1, a + 3); tri(a, a + 3, a + 2);
             }
             toPx(pts);
-            std::vector<std::pair<float, float>> tmp = gPts;
-            strokePolyPx(tmp, std::max(1.f, 1.7f * G.sc), PSolid{mixc(tint, C_TEXT, .25f)});
+            strokePolyPx(gPts, std::max(1.f, 1.7f * G.sc), PSolid{mixc(tint, C_TEXT, .25f)});
             fillCircle(pts.back().first, pts.back().second, 2.6f, C_TEXT);
             radialDp(pts.back().first, pts.back().second, 9.f, tint, .5f, 1.5f);
         }
@@ -1666,8 +1682,7 @@ void drawChart() {
         }
         if (L.rawCurve.size() >= 2) {
             toPx(L.rawCurve);
-            std::vector<std::pair<float, float>> tmp = gPts;
-            dashedPoly(tmp, std::max(1.f, 2.f * G.sc), 6 * G.sc, 6 * G.sc, PSolid{rgba(199, 125, 255, .55f)});
+            dashedPoly(gPts, std::max(1.f, 2.f * G.sc), 6 * G.sc, 6 * G.sc, PSolid{rgba(199, 125, 255, .55f)});
         }
         PLinear lg = linearG(P.x, 0, P.right(), 0, stopsOf({{0.f, C_EMERALD}, {.5f, C_CYAN}, {1.f, C_MAGENTA}}));
         auto lgGlow = [lg](float x, float y) { Col cc = lg(x, y); cc.a = .22f; return cc; };
@@ -2032,17 +2047,34 @@ void drawChartTooltip() {
     }
 }
 
+bool shareProgressActive() {
+    return P.phase == PdfPhase::Generating || P.phase == PdfPhase::Writing;
+}
+
 void drawShareToast() {
     if (A.shareToastT <= 0.01f || A.shareToastMsg.empty()) return;
+    const bool prog = shareProgressActive();
+    const float pr = clampf(P.progress, 0.f, 1.f);
     float a = sat(A.shareToastT / 0.35f);
-    float w = tw(F_SANS_B, 11.8f, A.shareToastMsg) + 34.f, h = 34.f;
+    float w = std::max(prog ? 190.f : 0.f, tw(F_SANS_B, 11.8f, A.shareToastMsg) + 34.f);
+    float h = prog ? 40.f : 34.f;
     float x = clampf((L.W - w) * .5f, 8.f, std::max(8.f, L.W - 8.f - w));
     float y = std::max(8.f, L.viewH - h - 18.f);
     G.tilt.on = false; G.snapText = true; G.ty = 0.f; G.alpha = a;
     glowRR(x, y, w, h, h / 2, 12, C_CYAN, .16f);
     fillRR(x, y, w, h, h / 2, rgba(10, 8, 24, .94f));
     strokeRR(x, y, w, h, h / 2, 1.f, withA(C_CYAN, .50f));
-    text(F_SANS_B, 11.8f, A.shareToastMsg, x + w / 2, y + h / 2, C_TEXT, 1);
+    if (prog) {
+        text(F_SANS_B, 11.8f, A.shareToastMsg, x + w / 2, y + 16.5f, C_TEXT, 1);
+        const float bx = x + 18.f, bw = w - 36.f, by = y + 29.f, bh = 3.f;
+        fillRR(bx, by, bw, bh, bh / 2, rgba(255, 255, 255, .14f));
+        const float fw = bw * pr;
+        if (fw > 0.5f)
+            fillRR(bx, by, std::max(bh, fw), bh, bh / 2,
+                   linearG(bx, 0, bx + bw, 0, stopsOf({{0.f, C_CYAN}, {1.f, C_VIOLET}})));
+    } else {
+        text(F_SANS_B, 11.8f, A.shareToastMsg, x + w / 2, y + h / 2, C_TEXT, 1);
+    }
     flushLayer();
     G.alpha = 1.f;
 }
@@ -2400,7 +2432,7 @@ bool renderNextPdfPage() {
     int p = P.nextPage;
     float pageTop = (float)p * P.pageHdp;
     G.baseTy = -pageTop; G.ty = -pageTop;
-    SDL_SetRenderDrawColor(G.ren, 0x2E, 0x35, 0x56, 255);
+    SDL_SetRenderDrawColor(G.ren, (kBgHex >> 16) & 255, (kBgHex >> 8) & 255, kBgHex & 255, 255);
     SDL_RenderClear(G.ren);
     SDL_SetRenderClipRect(G.ren, nullptr);
 
@@ -2463,7 +2495,6 @@ bool renderNextPdfPage() {
 
     if (!ok) { failPdfJob(err); return false; }
     P.nextPage++;
-    P.progress = (float)P.nextPage / (float)std::max(1, P.nPages);
     return true;
 }
 
@@ -2484,15 +2515,15 @@ void finishPdfJob() {
     if (!writeReviewPdf(path, P.pages, P.pw, P.ph, err)) { failPdfJob(err); return; }
     SDL_Log("Review PDF written: %s (%zu pages)", path.c_str(), P.pages.size());
     P.path = path;
+    if (P.tex) { SDL_DestroyTexture(P.tex); P.tex = nullptr; }
+    P.pages.clear();
+    P.progress = 1.f;
+    P.phase = PdfPhase::Ready;
     bool shared = false;
     if (!P.shareLaunched) {
         P.shareLaunched = true;
         shared = launchShareSheet(path);
     }
-    if (P.tex) { SDL_DestroyTexture(P.tex); P.tex = nullptr; }
-    P.pages.clear();
-    P.phase = PdfPhase::Ready;
-    P.progress = 1.f;
     A.shareToastMsg = shared ? "PDF ready - opening share..." : "PDF saved to TypingMaestro";
     A.shareToastT = 3.2f;
 }
@@ -2591,9 +2622,6 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     }
     case SDL_EVENT_MOUSE_MOTION:
         setPointer(lx, ly, false);
-        if (A.down && !A.dragging && std::hypot(lx - A.downX, ly - A.downY) > 10.f * G.density) {
-            // touch-mouse not dragged on desktop unless intended
-        }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT) {
@@ -2621,7 +2649,9 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     case SDL_EVENT_FINGER_MOTION:
         if (!A.down) break;
-        if (!A.dragging && std::hypot(lx - A.downX, ly - A.downY) > 10.f * G.density) A.dragging = true;
+        // Touch slop scaled with the panel: a finger tap easily wobbles >10 physical px,
+        // which used to mark it as a scroll drag and suppress the button click.
+        if (!A.dragging && std::hypot(lx - A.downX, ly - A.downY) > 22.f * G.sc * G.density) A.dragging = true;
         if (A.dragging) {
             float dyDp = (ly - A.lastY) / std::max(0.5f, G.sc);
             double dts = std::max(1e-3, (double)(e.tfinger.timestamp - A.lastTs) * 1e-9);
@@ -2674,19 +2704,26 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             startPdfJob();
         }
     }
-    if (P.phase == PdfPhase::Writing) {
-        finishPdfJob();
-    } else if (P.phase == PdfPhase::Generating) {
-        if (P.skipFrame) {
+    if (P.phase == PdfPhase::Generating) {
+        if (!P.skipFrame) {
+            if (renderNextPdfPage() && P.phase == PdfPhase::Generating) {
+                if (P.nextPage >= P.nPages) {
+                    P.phase = PdfPhase::Writing;
+                    P.progress = 0.9f;
+                } else {
+                    P.progress = 0.9f * (float)P.nextPage / (float)std::max(1, P.nPages);
+                }
+            }
+        } else {
             P.skipFrame = false;
-        } else if (renderNextPdfPage() && P.phase == PdfPhase::Generating && P.nextPage >= P.nPages) {
-            P.phase = PdfPhase::Writing;
-            P.progress = 1.f;
         }
+    } else if (P.phase == PdfPhase::Writing) {
+        finishPdfJob();
     }
-    if (P.generating()) {
+    if (P.phase == PdfPhase::Generating || P.phase == PdfPhase::Writing) {
         int pct = (int)std::lround(clampf(P.progress, 0.f, 1.f) * 100.f);
-        A.shareToastMsg = (P.phase == PdfPhase::Writing ? "Writing PDF... " : "Generating PDF... ") + std::to_string(pct) + "%";
+        const char* stage = P.phase == PdfPhase::Generating ? "Generating PDF... " : "Writing PDF... ";
+        A.shareToastMsg = std::string(stage) + std::to_string(pct) + "%";
         A.shareToastT = 3.0f;
     }
 
@@ -2694,8 +2731,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     A.rankAng = std::fmod(A.rankAng + dt * TAU_F / 4.f, TAU_F);
     A.heroAng = std::fmod(A.heroAng + dt * TAU_F / 6.f, TAU_F);
     float scaleMax = std::max(40.f, std::ceil((std::max(S.peakWpm, S.netWpm) + 10.f) / 20.f) * 20.f);
-    A.dial.step(A.time > 0.25f ? S.netWpm / scaleMax : 0.f, 120.f, 0.55f, dt);
-    A.ring.step(A.time > 0.35f ? S.accuracy / 100.f : 0.f, 100.f, 0.8f, dt);
+    A.dial.step(A.time > 0.25f ? S.netWpm / scaleMax : 0.f, 120.f, 0.9f, dt);
+    A.ring.step(A.time > 0.35f ? S.accuracy / 100.f : 0.f, 100.f, 0.95f, dt);
     if (!A.burst && A.time > 0.8f) {
         spawnBurst(L.rank.cx() * G.sc, (L.rank.cy() - A.scroll) * G.sc);
         A.burst = true;
@@ -2833,7 +2870,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     SDL_SetRenderClipRect(G.ren, A.embedded ? &panelClip : nullptr);
     flushLayer();
     SDL_SetRenderClipRect(G.ren, nullptr);
-    flushTextCaches(false);
+    if (gFrame % 60 == 0) {
+        flushTextCaches(false);
+        if (gMeasure.size() > 4096) gMeasure.clear();
+    }
 
     if (A.pendingAction != CloseAction::None) {
         return false;

@@ -692,11 +692,15 @@ static const HbShaped& hbShape(Role dr, int px, const string& s) {
     if (gHbShapeCache.size() > 20000) gHbShapeCache.clear();
     HbShaped out; vector<uint32_t> u = utf8Decode(s); out.ncp = (int)u.size(); HbFace* f = hbFaceFor(dr, px);
     if (f && !u.empty()) {
+        // Bare Hindi keycap matras have no base glyph: shape them as Common without
+        // HarfBuzz's auto-inserted dotted circle, then centre the ink below.
+        const bool bareMark = HindiKeymap::isStandaloneDevaMark(s);
         hb_buffer_t* buf = hb_buffer_create();
         hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_CHARACTERS);
         hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
-        hb_buffer_set_script(buf, HB_SCRIPT_DEVANAGARI);
+        hb_buffer_set_script(buf, bareMark ? HB_SCRIPT_COMMON : HB_SCRIPT_DEVANAGARI);
         hb_buffer_set_language(buf, hb_language_from_string("hi", -1));
+        if (bareMark) hb_buffer_set_flags(buf, HB_BUFFER_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE);
         hb_buffer_add_utf32(buf, (const uint32_t*)u.data(), (int)u.size(), 0, (int)u.size());
         hb_shape(f->font, buf, nullptr, 0);
         unsigned n = 0;
@@ -716,6 +720,21 @@ static const HbShaped& hbShape(Role dr, int px, const string& s) {
             pen += gp[i].x_advance; out.g.push_back(g);
         }
         out.width = (pen + 32) >> 6;
+        if (bareMark && !out.g.empty()) {
+            int minX = 1 << 30, maxX = -(1 << 30);
+            for (const HbGlyph& g : out.g) {
+                if (FT_Load_Glyph(f->ft, g.gid, FT_LOAD_RENDER | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) continue;
+                FT_GlyphSlot sl = f->ft->glyph;
+                int gx = ((g.x + 32) >> 6) + sl->bitmap_left;
+                minX = min(minX, gx);
+                maxX = max(maxX, gx + (int)sl->bitmap.width);
+            }
+            if (maxX > minX) {
+                int shift = minX * 64;
+                for (HbGlyph& g : out.g) { g.x -= shift; g.penX -= shift; }
+                out.width = maxX - minX;
+            }
+        }
         hb_buffer_destroy(buf);
     }
     return gHbShapeCache[key] = out;

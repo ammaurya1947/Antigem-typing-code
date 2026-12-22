@@ -165,7 +165,7 @@ void triggerFilterSelection(const std::string& lang, const std::string& diff) {
     bool changed = (st.cfg.language != lang || st.cfg.difficulty != diff);
     st.cfg.language = lang;
     st.cfg.difficulty = diff;
-    st.paragraphOpen = true;
+    if (!st.singleColumnMode) st.paragraphOpen = true;
     if (changed) {
         st.cfg.selectedParagraphId.clear();
         notifyFilterChanged();
@@ -196,6 +196,12 @@ void onConfigEvent(const SDL_Event& e, float lx, float ly, bool inside, int mw, 
     float dy = ly / u.cs.dpScale;
 
     switch (e.type) {
+        case SDL_EVENT_KEY_DOWN:
+            if (!e.key.repeat && (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK)) {
+                TypingTestSetup::close();
+                pushToast("Returned to Home");
+            }
+            break;
         case SDL_EVENT_MOUSE_MOTION:
         case SDL_EVENT_FINGER_MOTION:
             if (u.in.down) {
@@ -293,7 +299,10 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
         u.navH = navTop + rowH + 4.f;
     }
 
-    SDL_FRect vp{0.f, u.navH, W, std::max(80.f, H - u.navH)};
+    const bool singleCol = st.singleColumnMode;
+    const float btnH = 26.f + fontHeight(u.cs, BOLD, 14.f);
+    const float footH = singleCol ? (10.f + btnH + 12.f) : 0.f;
+    SDL_FRect vp{0.f, u.navH, W, std::max(80.f, H - u.navH - footH)};
 
     beginScroll(vp);
     float origin = vp.y - u.scroll.y;
@@ -369,6 +378,28 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
         float th = std::max(28.f, vp.h * vp.h / u.scroll.contentH);
         float sy = vp.y + 4.f + std::clamp(u.scroll.y / maxS, 0.f, 1.f) * (vp.h - 8.f - th);
         fillRR(u.cs, W - 5.5f, sy, 3.f, th, 1.5f, rgb(0xFFFFFF, 96));
+    }
+
+    if (singleCol) {
+        drawFooterPanel(u.cs, H - footH, footH, rgb(0x166438), rgb(0xFFFFFF, 42));
+        SDL_FRect b{cx, H - footH + 10.f, cw, btnH};
+        bool pr = pressedRect(b);
+        float am = pr ? 0.88f : 1.f;
+        SDL_FRect d = b;
+        if (pr) { d.x += b.w * 0.01f; d.y += b.h * 0.01f; d.w *= 0.98f; d.h *= 0.98f; }
+        shadowRR(u.cs, d.x, d.y, d.w, d.h, 13.f, 3.f, 8.f, BLACK, 0.24f);
+        fillRR(u.cs, d.x, d.y, d.w, d.h, 13.f, rgb(0xF1C40F), am);
+        const std::string lbl = "Select Paragraph";
+        float tw = textWidth(u.cs, lbl, BOLD, 14.f), aw = 14.f, gap2 = 8.f;
+        float sx = d.x + (d.w - (tw + gap2 + aw)) * 0.5f;
+        float th = fontHeight(u.cs, BOLD, 14.f);
+        Color fg = rgb(0x1A1A1A);
+        drawText(u.cs, lbl, sx, d.y + (d.h - th) * 0.5f, BOLD, 14.f, fg, am);
+        drawArrowRight(u.cs, sx + tw + gap2 + aw * 0.5f, d.y + d.h * 0.5f, 11.f, 2.f, fg, am);
+        addHit(b, [&st] {
+            st.paragraphOpen = true;
+            st.paragraphPulseT = 1.f;
+        });
     }
 
     return st.configOpen;

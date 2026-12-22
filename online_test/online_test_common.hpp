@@ -77,6 +77,12 @@ struct RoomInfo {
     int64_t createdAtMs = 0;
     TestSettings settings;
     int joinedCount = 0;
+
+    // Client-derived lobby/session metadata (not persisted to RTDB)
+    bool iJoined = false;
+    bool iCompleted = false;
+    bool effectiveCompleted = false;
+    std::string myParticipantId;
 };
 
 struct SessionScore {
@@ -164,6 +170,7 @@ std::string settingsToJson(const TestSettings& ts);
 TestSettings parseSettingsJson(const std::string& raw);
 std::string roomToJson(const RoomInfo& r);
 RoomInfo parseRoomJson(const std::string& roomId, const std::string& raw);
+void analyzeRoomMembership(const std::string& rawRoomJson, const std::string& myUid, int64_t nowMs, RoomInfo& rm);
 std::string candidateToJson(const CandidateEntry& c);
 CandidateEntry parseCandidateJson(const std::string& pid, const std::string& raw);
 std::string resultRecordToJson(const CandidateEntry& c, const TypingBackend::SessionResult& sr, int sessionIdx = 0);
@@ -185,6 +192,8 @@ int currentSession();                 // session tab being edited (0 / 1)
 std::string currentPassageTopic();    // topic of the passage picked for that session
 std::string currentLanguage();
 std::string currentDifficulty();
+bool isArMode();
+void setArMode(bool ar);
 
 void setBackHandler(std::function<void()> fn);
 void setPublishHandler(std::function<void(const HostCreateDraft&)> fn);
@@ -266,7 +275,7 @@ void updateState(const RoomInfo& room,
                  int64_t syncedServerNowMs,
                  const std::string& statusBanner,
                  uint64_t revision = 0);
-void showToast(const std::string& msg);
+void showToast(const std::string& msg, float durationSec = 2.6f);
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh);
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh);
 void openParticipantView(const std::string& participantId);

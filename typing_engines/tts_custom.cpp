@@ -2309,7 +2309,9 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     }
     case SDL_EVENT_TEXT_INPUT:
-        if (USE_TEXT_INPUT_EVENTS && e.text.text) typeText(e.text.text);
+        if (e.text.text && (USE_TEXT_INPUT_EVENTS || (CFG_HINDI && TTS::Utils::hasNonAscii(e.text.text)))) {
+            TTS::Utils::dispatchTextInputTokens(e.text.text, [&](const std::string& tok) { typeText(tok); });
+        }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT && (!sSeenFinger || e.button.which != SDL_TOUCH_MOUSEID))

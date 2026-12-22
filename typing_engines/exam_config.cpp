@@ -2,6 +2,7 @@
 #include "ar_typing_bank.hpp"
 #include "exam_logos.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 #include "typing_test_setup.hpp"
 
 #include <SDL3/SDL.h>
@@ -407,22 +408,6 @@ void drawIcon(int k, float x, float y, float s) {
     }
 }
 
-void drawArEmblem(float cx, float cy, float s, SDL_Color fg, bool active) {
-    // Crisp vector AR shield-cloud emblem: cloud/document arc + diamond spark + lightning bolt accent
-    float bx = cx - s * 0.5f, by = cy - s * 0.5f;
-    SDL_Color bg = active ? rgba(255, 255, 255, 0.22f) : hex("#DBEAFE");
-    SDL_Color rim = active ? rgba(255, 255, 255, 0.55f) : hex("#3B82F6");
-    SDL_Color sym = active ? WHITE : hex("#1D4ED8");
-    fillRRect(bx, by, s, s, s * 0.30f, bg);
-    ringRRect(bx, by, s, s, s * 0.30f, 1.1f, rim);
-    (void)fg;
-    // Crisp chevron 'A' arch + spark dot representing AR Typing
-    thickLine(cx - s * 0.22f, cy + s * 0.22f, cx - s * 0.03f, cy - s * 0.22f, 1.6f, sym);
-    thickLine(cx - s * 0.03f, cy - s * 0.22f, cx + s * 0.18f, cy + s * 0.22f, 1.6f, sym);
-    thickLine(cx - s * 0.14f, cy + s * 0.06f, cx + s * 0.10f, cy + s * 0.06f, 1.4f, sym);
-    fillCircle(cx + s * 0.24f, cy - s * 0.20f, s * 0.11f, active ? hex("#FDE047") : hex("#2563EB"));
-}
-
 // -----------------------------------------------------------------------------
 // Crisp Bundled Inter Text Cache (LearnTypingFonts::FB64)
 // -----------------------------------------------------------------------------
@@ -434,6 +419,7 @@ struct FontStore {
     bool decoded[4] = {};
     std::vector<unsigned char> bytes[4];
     std::map<int, TTF_Font*> fonts;
+    std::map<int, TTF_Font*> devaFonts;
     std::unordered_map<std::string, Tex> texCache;
     SDL_Renderer* boundRen = nullptr;
 };
@@ -483,6 +469,8 @@ void dropAllAssets() {
     FontStore& st = fstore();
     for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
     st.fonts.clear();
+    for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+    st.devaFonts.clear();
     st.boundRen = nullptr;
 }
 
@@ -511,6 +499,18 @@ TTF_Font* fontWt(float sz, int wt) {
     return f;
 }
 
+TTF_Font* devaFontWt(float sz, int wt) {
+    bool bold = (wt >= WT_SEMI);
+    int px = std::max(8, (int)std::lround(sz * g_dens));
+    int key = px * 2 + (bold ? 1 : 0);
+    FontStore& st = fstore();
+    auto it = st.devaFonts.find(key);
+    if (it != st.devaFonts.end()) return it->second;
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    st.devaFonts[key] = df;
+    return df;
+}
+
 float textH(float sz, bool bold = false) {
     TTF_Font* f = fontWt(sz, bold ? WT_SEMI : WT_REG);
     return f ? (float)TTF_GetFontHeight(f) / g_dens : sz * 1.25f;
@@ -519,9 +519,10 @@ float textH(float sz, bool bold = false) {
 float textW(const std::string& s, float sz, int wt = WT_REG, float ls = 0.f) {
     if (s.empty()) return 0.f;
     TTF_Font* f = fontWt(sz, wt);
-    if (!f) return s.size() * sz * 0.5f;
+    TTF_Font* df = devaFontWt(sz, wt);
+    if (!f && !df) return s.size() * sz * 0.5f;
     int w = 0, h = 0;
-    TTF_GetStringSize(f, s.c_str(), s.size(), &w, &h);
+    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
     float out = (float)w / g_dens;
     if (ls > 0.f && s.size() > 1) {
         int cps = 0;
@@ -544,8 +545,9 @@ Tex makeTex(const std::string& s, float sz, int wt) {
     if (it != st.texCache.end()) return it->second;
     Tex tx;
     TTF_Font* f = fontWt(sz, wt);
-    if (f && !s.empty() && g_ren) {
-        SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
+    TTF_Font* df = devaFontWt(sz, wt);
+    if ((f || df) && !s.empty() && g_ren) {
+        SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
         if (sf) {
             tx.t = SDL_CreateTextureFromSurface(g_ren, sf);
             if (tx.t) {
@@ -1767,7 +1769,7 @@ std::string localizeDescription(const std::string& desc, const std::string& lang
 struct ConfigMemory {
     bool set = false;
     int examIdx = 0, subIdx = 0, duration = 10;
-    std::string language = "en", difficulty = "standard";
+    std::string language = "en", difficulty = "advanced";
     bool useBackspace = true, highlightRunning = true, highlightWrong = true, colorHighlight = true;
     int category = 0;
     bool settingsExpanded = false;
@@ -1775,7 +1777,7 @@ struct ConfigMemory {
 
 struct InternalState {
     int examIdx = 0, subIdx = 0;
-    std::string language = "en", difficulty = "standard";
+    std::string language = "en", difficulty = "advanced";
     int duration = 10;
     bool useBackspace = true, highlightRunning = true, highlightWrong = true, colorHighlight = true;
     bool settingsExpanded = false, modalVisible = false;
@@ -1856,7 +1858,7 @@ void initState() {
         st.highlightWrong = r.highlightCurrentWord;
         st.colorHighlight = r.highlightCurrentWord;
         st.language = "en";
-        st.difficulty = "standard";
+        st.difficulty = "advanced";
     }
     st.settingsExpanded = g_mem.set && g_mem.settingsExpanded;
     if (st.settingsExpanded) g_anim["expand"] = 1.f;
@@ -1936,6 +1938,17 @@ float toggleRow(float x, float y, float w, const std::string& label, const std::
 void cardLabel(float x, float y, int icon, const std::string& text) {
     drawIcon(icon, x, y + 1.5f, 14.f);
     drawTextSp(text, x + 21.f, y + (18.f - textH(10.5f, true)) * 0.5f, 10.5f, hex("#5A6E82"), true, 0.85f);
+}
+
+void drawArEmblem(float cx, float cy, float s, SDL_Color fg, bool active) {
+    float bx = cx - s * 0.5f, by = cy - s * 0.5f;
+    SDL_Color bg = hex("#18181B");
+    SDL_Color rim = active ? rgba(255, 255, 255, 0.65f) : rgba(255, 255, 255, 0.25f);
+    fillRRect(bx, by, s, s, s * 0.22f, bg);
+    ringRRect(bx, by, s, s, s * 0.22f, 1.0f, rim);
+    (void)fg;
+    float fs = s * 0.54f;
+    drawTextCxWt("AR", cx, cy - textH(fs, true) * 0.5f, fs, WHITE, WT_BOLD);
 }
 
 int segmentedN(float x, float y, float w, const std::vector<const char*>& labels, int sel,
@@ -2117,6 +2130,8 @@ void renderFrame() {
     const float PADC = 14.f, IW = CW - 2.f * PADC;
     const float GAPC = 11.f;
     const float navH = 48.f;
+    const bool singleCol = TypingTestSetup::isSingleColumnMode();
+    const float footH = singleCol ? 68.f : 0.f;
 
     // Green layered gradient backdrop matching Customize Your Typing Test
     {
@@ -2133,9 +2148,9 @@ void renderFrame() {
     // Scrolling content (NO bottom Start button footer — Start lives in Select Paragraph!)
     // Note: SDL_SetRenderScale(g_dens, g_dens) is active, and SDL3's SDL_SetRenderClipRect
     // already scales rect coordinates by renderScale — pass unscaled dp coordinates here.
-    SDL_Rect clip{0, (int)std::floor(navH), (int)std::ceil(g_W), (int)std::ceil(g_H - navH)};
+    SDL_Rect clip{0, (int)std::floor(navH), (int)std::ceil(g_W), (int)std::ceil(std::max(40.f, g_H - navH - footH))};
     SDL_SetRenderClipRect(g_ren, &clip);
-    setInput(!modalWasOpen, navH, g_H);
+    setInput(!modalWasOpen, navH, g_H - footH);
 
     auto S = [&](float cy) { return navH + cy - st.scrollY; };
     float y = 6.f;
@@ -2207,11 +2222,12 @@ void renderFrame() {
         y += cardH;
     }
 
-    // ---- 2. Language ----
+    // ---- 2. Language & Difficulty ----
     {
         y += GAPC;
-        const float padC = 12.f, lblH = 18.f, gapL = 8.f, segH = 38.f;
-        const float cardH = padC + lblH + gapL + segH + padC;
+        const float padC = 10.f, lblH = 15.f, gapL = 5.f, segH = 30.f, subGap = 8.f;
+        const float subH = lblH + gapL + segH;
+        const float cardH = padC + subH + subGap + subH + padC;
         float sy = S(y), x0 = CX + PADC, y0 = sy + padC;
         card(sy, cardH);
         cardLabel(x0, y0, IC_GLOBE, "LANGUAGE");
@@ -2221,6 +2237,19 @@ void renderFrame() {
                           st.language == "en" ? 0 : 1, !enAvail, !hiAvail, "seg:lang", segH);
         if (h == 0 && enAvail && st.language != "en") { st.language = "en"; syncPublicAndParagraph(); }
         else if (h == 1 && hiAvail && st.language != "hi") { st.language = "hi"; syncPublicAndParagraph(); }
+
+        float y1 = y0 + subH + subGap;
+        cardLabel(x0, y1, IC_CHART, "DIFFICULTY");
+        int curSel = (st.difficulty == "standard") ? 0 : (st.difficulty == "advanced" ? 1 : 2);
+        int dh = segmentedN(x0, y1 + lblH + gapL, IW, {"Standard", "Advanced", "AR Typing"}, curSel,
+                            {false, false, false}, 2, "seg:diff", segH);
+        if (dh == 0 && st.difficulty != "standard") { st.difficulty = "standard"; syncPublicAndParagraph(); }
+        else if (dh == 1 && st.difficulty != "advanced") { st.difficulty = "advanced"; syncPublicAndParagraph(); }
+        else if (dh == 2 && st.difficulty != "ar") {
+            st.difficulty = "ar";
+            ArTypingBank::refreshIfNeeded();
+            syncPublicAndParagraph();
+        }
         y += cardH;
     }
 
@@ -2393,26 +2422,6 @@ void renderFrame() {
         const float slide = (1.f - et) * 14.f;
         const float x0 = CX + PADC;
 
-        // Difficulty (Standard | Advanced | AR)
-        {
-            y += GAPC;
-            const float cardH = PADC + 18.f + 10.f + 44.f + PADC;
-            float sy = S(y) + slide, y0 = sy + PADC;
-            card(sy, cardH);
-            cardLabel(x0, y0, IC_CHART, "DIFFICULTY");
-            int curSel = (st.difficulty == "standard") ? 0 : (st.difficulty == "advanced" ? 1 : 2);
-            int h = segmentedN(x0, y0 + 18.f + 10.f, IW, {"Standard", "Advanced", "AR"}, curSel,
-                               {false, false, false}, 2, "seg:diff");
-            if (h == 0 && st.difficulty != "standard") { st.difficulty = "standard"; syncPublicAndParagraph(); }
-            else if (h == 1 && st.difficulty != "advanced") { st.difficulty = "advanced"; syncPublicAndParagraph(); }
-            else if (h == 2 && st.difficulty != "ar") {
-                st.difficulty = "ar";
-                ArTypingBank::refreshIfNeeded();
-                syncPublicAndParagraph();
-            }
-            y += cardH;
-        }
-
         // Time Duration (official duration is marked; custom time shows a reset note)
         {
             y += GAPC;
@@ -2504,7 +2513,7 @@ void renderFrame() {
     // Scroll clamp + subtle pill scrollbar
     {
         float contentH = y + 20.f;
-        float viewH = g_H - navH;
+        float viewH = std::max(60.f, g_H - navH - footH);
         float maxScroll = std::max(0.f, contentH - viewH);
         float before = st.scrollY;
         st.scrollY = clampf(st.scrollY, 0.f, maxScroll);
@@ -2534,6 +2543,32 @@ void renderFrame() {
         if (tapped(bx - 6.f, by - 6.f, d + 12.f, d + 12.f)) {
             ExamConfig::Embed::close();
             TypingTestSetup::close();
+        }
+    }
+
+    if (singleCol) {
+        float fy = g_H - footH;
+        setInput(!modalWasOpen, fy, g_H);
+        fillRectG(0.f, fy, g_W, footH, vgrad(rgba(20, 92, 52, 0.94f), rgba(14, 72, 40, 0.98f), fy, g_H));
+        fillRect(0.f, fy, g_W, 1.f, rgba(255, 255, 255, 0.16f));
+        float bh = footH - 20.f, bx = CX, by = fy + 10.f, bw = CW;
+        bool pr = pressedIn(bx, by, bw, bh);
+        float dx = pr ? bx + bw * 0.01f : bx, dy = pr ? by + bh * 0.01f : by;
+        float dw = pr ? bw * 0.98f : bw, dh = pr ? bh * 0.98f : bh;
+        softShadow(dx, dy, dw, dh, 14.f, 10.f, pr ? 0.16f : 0.24f, 3.f);
+        fillRRect(dx, dy, dw, dh, 14.f, pr ? hex("#D4AC0D") : hex("#F1C40F"));
+        std::string lbl = "Select Paragraph";
+        float tw = textW(lbl, 14.5f, WT_BOLD), aw = 13.f, gap2 = 8.f;
+        float sx = dx + (dw - (tw + gap2 + aw)) * 0.5f;
+        float cy = dy + dh * 0.5f;
+        SDL_Color fg = hex("#1A1A1A");
+        drawTextWt(lbl, sx, cy - textH(14.5f, true) * 0.5f, 14.5f, fg, WT_BOLD);
+        float ax0 = sx + tw + gap2, ax1 = ax0 + aw;
+        thickLine(ax0, cy, ax1, cy, 2.1f, fg);
+        thickLine(ax1 - 5.f, cy - 4.5f, ax1, cy, 2.1f, fg);
+        thickLine(ax1 - 5.f, cy + 4.5f, ax1, cy, 2.1f, fg);
+        if (tapped(bx, by, bw, bh)) {
+            TypingTestSetup::openParagraphPanel();
         }
     }
 

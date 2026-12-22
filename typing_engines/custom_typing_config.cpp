@@ -1,6 +1,7 @@
 #include "custom_typing_config.hpp"
 #include "hindi_keymap.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 #include "tts_utils.hpp"
 
 #include <SDL3_ttf/SDL_ttf.h>
@@ -62,7 +63,7 @@ struct State {
     std::vector<unsigned char> fontBytes[11];
     bool bytesDecoded[11] = {};
     std::unordered_map<int, TTF_Font*> fonts;
-    std::vector<TTF_Font*> fallbacks;
+    std::unordered_map<int, TTF_Font*> devaFonts;
     std::unordered_map<std::string, TextTex> textCache;
     SDL_Texture* gradTex = nullptr;
     int gradW = 0, gradH = 0;
@@ -196,17 +197,21 @@ TTF_Font* font(Wt wt, float size) {
         if (!f) f = TTF_OpenFont("/system/fonts/Roboto-Regular.ttf", (float)px);
         if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
     }
-    if (f) {
-        TTF_Font* fb = openMemFont((wt >= SEMI) ? 10 : 9, (float)px);
-        if (!fb) fb = TTF_OpenFont("/system/fonts/NotoSansDevanagari-VF.ttf", (float)px);
-        if (fb) {
-            TTF_SetFontHinting(fb, TTF_HINTING_LIGHT);
-            TTF_AddFallbackFont(f, fb);
-            st.fallbacks.push_back(fb);
-        }
-    }
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
     st.fonts[key] = f;
     return f;
+}
+
+TTF_Font* devaFont(Wt wt, float size) {
+    State& st = S();
+    int px = std::max(8, (int)std::lround(size * st.sc));
+    bool bold = (wt >= SEMI);
+    int key = (bold ? 1 : 0) * 100000 + px;
+    auto it = st.devaFonts.find(key);
+    if (it != st.devaFonts.end()) return it->second;
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    st.devaFonts[key] = df;
+    return df;
 }
 
 float fh(Wt wt, float size) {
@@ -217,9 +222,10 @@ float fh(Wt wt, float size) {
 float textW(const std::string& s, Wt wt, float size) {
     if (s.empty()) return 0.f;
     TTF_Font* f = font(wt, size);
-    if (!f) return 0.f;
+    TTF_Font* df = devaFont(wt, size);
+    if (!f && !df) return 0.f;
     int w = 0, h = 0;
-    TTF_GetStringSize(f, s.c_str(), 0, &w, &h);
+    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
     return (float)w / S().sc;
 }
 
@@ -234,8 +240,8 @@ void releaseAssets() {
     clearTextCache();
     for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
     st.fonts.clear();
-    for (TTF_Font* f : st.fallbacks) if (f) TTF_CloseFont(f);
-    st.fallbacks.clear();
+    for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+    st.devaFonts.clear();
     if (st.gradTex) { SDL_DestroyTexture(st.gradTex); st.gradTex = nullptr; }
     st.gradW = st.gradH = 0;
 }
@@ -252,8 +258,10 @@ TextTex* textTex(const std::string& s, Wt wt, float size, const Color& c) {
     }
     TextTex tt;
     tt.used = st.frame;
-    if (TTF_Font* f = font(wt, size)) {
-        if (SDL_Surface* surf = TTF_RenderText_Blended(f, s.c_str(), 0, SDL_Color{c.r, c.g, c.b, 255})) {
+    TTF_Font* f = font(wt, size);
+    TTF_Font* df = devaFont(wt, size);
+    if (f || df) {
+        if (SDL_Surface* surf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{c.r, c.g, c.b, 255})) {
             tt.tex = SDL_CreateTextureFromSurface(st.ren, surf);
             if (tt.tex) SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
             tt.w = (float)surf->w / st.sc;
@@ -823,7 +831,7 @@ void syncMetrics(int midW, int midH) {
     State& st = S();
     st.pxW = std::max(64, midW);
     st.pxH = std::max(64, midH);
-    float targetSc = std::clamp(std::min((float)st.pxW / 390.f, (float)st.pxH / 640.f), 0.72f, 1.45f);
+    float targetSc = std::clamp(std::min((float)st.pxW / 390.f, (float)st.pxH / 640.f), 0.72f, 3.2f);
     if (std::fabs(targetSc - st.sc) > 0.01f) {
         st.sc = targetSc;
         releaseAssets();
@@ -1007,6 +1015,10 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
         SDL_Keycode k = e.key.key;
         SDL_Keymod m = e.key.mod;
         bool ctrl = (m & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+        if (!e.key.repeat && (k == SDLK_ESCAPE || k == SDLK_AC_BACK)) {
+            close();
+            break;
+        }
         if (k == SDLK_BACKSPACE) {
             if (!st.notebook && st.paragraphFocused) {
                 if (ctrl) {

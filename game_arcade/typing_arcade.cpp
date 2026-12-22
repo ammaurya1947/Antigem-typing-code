@@ -194,6 +194,7 @@ struct TE { std::string key; SDL_Texture* t; int w, h; };
 static std::vector<TE> tcache;
 static TTF_Font* fnt[3] = {nullptr, nullptr, nullptr};   // 0 title, 1 heading, 2 body
 static float fontU = -1.0f;
+static bool fontLand = true;
 
 static const char* kFonts[] = {
     "/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf",
@@ -221,10 +222,11 @@ static void clearText() {
 static void buildFonts() {
     clearText();
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
-    fnt[0] = openFont(std::max(12.0f, 56 * U), true);
+    fnt[0] = openFont(std::max(12.0f, (land ? 56.0f : 38.0f) * U), true);
     fnt[1] = openFont(std::max(11.0f, 30 * U), true);
     fnt[2] = openFont(std::max(10.0f, 19 * U), false);
     fontU = U;
+    fontLand = land;
 }
 
 static SDL_Texture* getTex(int f, const std::string& s, int& w, int& h) {
@@ -386,7 +388,7 @@ static void layoutSize(int pw, int ph) {
     land = W >= H * 0.85f;
     U = land ? std::min(W / 1280.0f, H / 720.0f) : std::min(W / 720.0f, H / 1280.0f);
     U = std::max(0.35f, U);
-    float pad = 22 * U, headH = (land ? 80 : 90) * U;
+    float pad = 22 * U, headH = (land ? 80 : 72) * U;
     float ip = 14 * U, g = 14 * U;
     float maxBW = W - 2 * pad, maxBH = H - pad - (pad + headH);
     float iw = std::max(60.0f, maxBW - 2 * ip), ih = std::max(60.0f, maxBH - 2 * ip);
@@ -408,7 +410,7 @@ static void layoutSize(int pw, int ph) {
         bannerR = R{bx - ip, by - ip, cw + 2 * ip, totalH + 2 * ip};
         for (int i = 0; i < 3; ++i) cardR[i] = R{bx, by + i * (ch + g), cw, ch};
     }
-    float bw = 126 * U, bh = 34 * U;
+    float bw = (land ? 126 : 134) * U, bh = (land ? 34 : 38) * U;
     backR = R{W - pad - bw, pad + headH * 0.5f - bh * 0.5f, bw, bh};
 }
 static bool hitBack(float x, float y) {
@@ -480,10 +482,12 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
 void embedDraw(SDL_Renderer* r, int pw, int ph) {
     rd = r;
     layoutSize(pw, ph);
-    if (std::fabs(fontU - U) > 0.002f || !fnt[0]) buildFonts();
+    if (std::fabs(fontU - U) > 0.002f || fontLand != land || !fnt[0]) buildFonts();
     vgrad(0, 0, (float)W, (float)H, C(8, 10, 28), C(22, 12, 52));
-    float pad = 22 * U, headH = (land ? 80 : 90) * U;
-    text(0, "TYPING ARCADE", W / 2.0f, pad + headH * 0.5f, 1, C(255, 255, 255));
+    float pad = 22 * U, headH = (land ? 80 : 72) * U;
+    // On narrow portrait viewports, left-align a compact title so it never collides with < Back Home.
+    if (land) text(0, "TYPING ARCADE", W / 2.0f, pad + headH * 0.5f, 1, C(255, 255, 255));
+    else text(0, "TYPING ARCADE", pad, pad + headH * 0.5f, 0, C(255, 255, 255));
     rround(backR.x, backR.y, backR.w, backR.h, backR.h * 0.5f,
            e_backHov ? C(75, 92, 175, 255) : C(36, 44, 108, 255));
     text(2, "< Back Home", backR.x + backR.w * 0.5f, backR.y + backR.h * 0.5f, 1, C(235, 242, 255));

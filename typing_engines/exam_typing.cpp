@@ -1648,7 +1648,9 @@ struct Session {
         switch (e.type) {
             case SDL_EVENT_KEY_DOWN: onKey(e.key); break;
             case SDL_EVENT_TEXT_INPUT:
-                if (USE_TEXT_INPUT && e.text.text) onToken(e.text.text);
+                if (e.text.text && (USE_TEXT_INPUT || (cfg.language == "hi" && TTS::Utils::hasNonAscii(e.text.text)))) {
+                    TTS::Utils::dispatchTextInputTokens(e.text.text, [&](const std::string& tok) { onToken(tok); });
+                }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
                 if (!seenFinger || e.motion.which != SDL_TOUCH_MOUSEID) {
@@ -1996,10 +1998,13 @@ struct Session {
         std::string kLayout = (cfg.language == "hi") ? "Keyboard Layout: Hindi INSCRIPT" : "Keyboard Layout: QWERTY";
         fonts.drawUi(UF_LABEL, kLayout, (float)L.cx, (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), WHITE);
 
-        int infoW = fonts.uiWidth(UF_LABEL, examBarInfo);
-        int infoX = L.avatar.x - U(16) - infoW;
-        if (infoX > L.cx + fonts.uiWidth(UF_LABEL, kLayout) + U(16)) {
-            fonts.drawUi(UF_LABEL, examBarInfo, (float)infoX,
+        int kLayW = fonts.uiWidth(UF_LABEL, kLayout);
+        int maxInfoW = L.avatar.x - U(24) - (L.cx + kLayW + U(16));
+        if (maxInfoW > U(60)) {
+            std::string shownInfo = fonts.ellipsizeUi(UF_LABEL, examBarInfo, (float)maxInfoW);
+            int infoW = fonts.uiWidth(UF_LABEL, shownInfo);
+            int infoX = L.avatar.x - U(24) - infoW;
+            fonts.drawUi(UF_LABEL, shownInfo, (float)infoX,
                          (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), rgba(255, 255, 255, 235));
         }
 
@@ -2272,6 +2277,10 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg)
     s.curDp = START_FONT_DP;
     s.introT = 0.f;
     s.toastTimer = 0.f;
+    if (!cfg.initialToast.empty() && !g_openSpectator) {
+        s.toastStr = cfg.initialToast;
+        s.toastTimer = 4.2f;
+    }
     s.focusT = 0.f;
     s.sbT = 0.f;
     s.checkT = 1.f;

@@ -211,6 +211,12 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
     float dy = ly / u.cs.dpScale;
 
     switch (e.type) {
+        case SDL_EVENT_KEY_DOWN:
+            if (!e.key.repeat && (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK)) {
+                if (shared().singleColumnMode) shared().paragraphOpen = false;
+                else TypingTestSetup::close();
+            }
+            break;
         case SDL_EVENT_MOUSE_MOTION:
         case SDL_EVENT_FINGER_MOTION:
             if (u.in.down) {
@@ -307,13 +313,20 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     const int arTotCnt = ArTypingBank::countFor(st.cfg.language);
     const auto& items = ParagraphBank::listFor(st.cfg.language, st.cfg.difficulty);
 
-    // Header (aligned with mid Config header; no Today/Yesterday date selector in AR mode)
+    const bool singleCol = st.singleColumnMode;
+    // Header (aligned with mid Config header; back button when shown full-screen on Phone)
     const float pillH = 14.f + fontHeight(u.cs, SEMI, 11.5f);
     const float rowH = std::max(32.f, fontHeight(u.cs, BOLD, 15.5f) + 10.f);
     const float headerTop = 10.f;
     {
-        drawText(u.cs, isArMode ? "AR Typing Passages" : "Select Paragraph", 16.f,
-                 headerTop + (rowH - fontHeight(u.cs, BOLD, 15.5f)) * 0.5f, BOLD, 15.5f, WHITE);
+        float titleX = 16.f;
+        if (singleCol) {
+            SDL_FRect backHit{10.f, headerTop, 36.f, rowH};
+            float am = pressedRect(backHit) ? 0.65f : 1.f;
+            drawChevronLeft(u.cs, backHit.x + 14.f, backHit.y + rowH * 0.5f, 11.f, 2.2f, WHITE, am);
+            addHit(backHit, [&st] { st.paragraphOpen = false; });
+            titleX = 46.f;
+        }
 
         std::string fLbl;
         if (isArMode) {
@@ -329,6 +342,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         strokeRR(u.cs, fp.x, fp.y, fp.w, fp.h, fp.h * 0.5f, 1.f, rgb(0xFFFFFF, 82));
         drawTextCentered(u.cs, fLbl, fp, SEMI, 11.5f, WHITE);
 
+        float rightLimit = fp.x - 8.f;
         if (isArMode) {
             float syncW = 54.f;
             SDL_FRect sp{fp.x - 8.f - syncW, fp.y, syncW, pillH};
@@ -336,7 +350,11 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             strokeRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, 1.f, rgb(0xFFFFFF, 78));
             drawTextCentered(u.cs, arSnap.loading ? "..." : "Sync", sp, SEMI, 11.f, WHITE);
             addHit(sp, [] { ArTypingBank::refreshIfNeeded(true); });
+            rightLimit = sp.x - 8.f;
         }
+        std::string hdrTitle = ellipsize(u.cs, isArMode ? "AR Typing Passages" : "Select Paragraph", BOLD, 15.5f, std::max(60.f, rightLimit - titleX));
+        drawText(u.cs, hdrTitle, titleX,
+                 headerTop + (rowH - fontHeight(u.cs, BOLD, 15.5f)) * 0.5f, BOLD, 15.5f, WHITE);
     }
     float headerH = headerTop + rowH + 6.f;
 

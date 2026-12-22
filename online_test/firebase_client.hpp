@@ -45,6 +45,7 @@ std::string authToken();
 std::string authError();
 
 void syncServerTimeOffsetAsync(std::function<void(bool ok, int64_t offsetMs)> cb = {});
+bool serverOffsetSynced();
 int64_t serverOffsetMs();
 int64_t serverNowMs();
 int64_t localEpochMs();

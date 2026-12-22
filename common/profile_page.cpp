@@ -36,8 +36,8 @@
 //     PRIVACY_POLICY_URL - if set, opens in the browser instead of the modal
 //  All numbers shown are placeholder demo data.
 //
-//  FONTS: nothing embedded. Looks in argv[1] / env TM_FONT_DIR, then ./fonts,
-//  then common system fonts (same logic as the Result page).
+//  FONTS: UI fonts are looked up in ./fonts then common system fonts; Devanagari
+//  text falls back to the embedded Noto Sans Devanagari (same as Review/Learn).
 //
 //  Build:  g++ -std=c++17 -O2 profile.cpp -o profile $(pkg-config --cflags --libs sdl3 sdl3-ttf)
 // ============================================================================
@@ -58,6 +58,8 @@
 #include <vector>
 #include "profile_page.hpp"
 #include "firebase_client.hpp"
+#include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 
 namespace ProfilePage {
 
@@ -653,6 +655,9 @@ enum FontKind { F_SANS = 0, F_SANS_B = 1, F_MONO = 2, F_MONO_B = 3 };
 static std::string gFontPath[4];
 static bool gSynthBold[4] = {false, false, false, false};
 static std::unordered_map<int, TTF_Font*> gFonts;
+static std::unordered_map<int, TTF_Font*> gFbFonts; // Devanagari fallback: (bold?1:0)*4096 + px
+static std::vector<unsigned char> gFontBytes[11];
+static bool gFontDecoded[11] = {};
 struct TexEntry { SDL_Texture* tex = nullptr; int w = 0, h = 0; uint64_t used = 0; };
 static std::unordered_map<std::string, TexEntry> gTex;
 static std::unordered_map<std::string, std::pair<int, int>> gMeasure;
@@ -714,6 +719,65 @@ static bool pickFonts(const std::string& userDir) {
     if (gFontPath[3].empty()) { gFontPath[3] = gFontPath[2]; gSynthBold[3] = true; }
     return true;
 }
+static const std::vector<unsigned char>& fontBytes(int idx) {
+    idx = std::clamp(idx, 0, 10);
+    if (gFontDecoded[idx]) return gFontBytes[idx];
+    gFontDecoded[idx] = true;
+    static int T[256]; static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 256; ++i) T[i] = -1;
+        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
+        init = true;
+    }
+    const char* s = LearnTypingFonts::FB64[idx];
+    auto& out = gFontBytes[idx];
+    int val = 0, bits = -8;
+    for (; *s; ++s) {
+        int d = T[(unsigned char)*s];
+        if (d < 0) continue;
+        val = (val << 6) | d;
+        bits += 6;
+        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
+    }
+    return out;
+}
+// Devanagari fallback so Hindi names / text render instead of tofu.
+// Prefers the embedded Noto Sans Devanagari (same as Review/Learn), then system fonts.
+static TTF_Font* getDevaFallback(bool bold, int px) {
+    int fkey = (bold ? 1 : 0) * 4096 + px;
+    auto it = gFbFonts.find(fkey);
+    if (it != gFbFonts.end()) return it->second;
+    const auto& dbytes = fontBytes(bold ? 10 : 9);
+    TTF_Font* fb = nullptr;
+    if (!dbytes.empty()) {
+        if (SDL_IOStream* io = SDL_IOFromConstMem(dbytes.data(), dbytes.size()))
+            fb = TTF_OpenFontIO(io, true, (float)px);
+    }
+    if (!fb) {
+        const char* cands[] = {
+            "/system/fonts/NotoSansDevanagari-VF.ttf",
+            "/system/fonts/NotoSansDevanagari-Regular.ttf",
+            "/system/fonts/NotoSansDevanagariUI-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+            "/Library/Fonts/Devanagari Sangam MN.ttc",
+            "/System/Library/Fonts/Kohinoor.ttc",
+        };
+        for (const char* p : cands) {
+            if (!fileExists(p)) continue;
+            fb = TTF_OpenFont(p, (float)px);
+            if (fb) break;
+        }
+    }
+    if (fb) {
+        TTF_SetFontHinting(fb, TTF_HINTING_LIGHT);
+        if (bold) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
+    }
+    gFbFonts[fkey] = fb;
+    return fb;
+}
 static int fpx(float dp) { return std::max(6, (int)std::lround(dp * G.sc)); }
 static TTF_Font* getFont(int kind, int px) {
     int key = kind * 4096 + px;
@@ -741,9 +805,10 @@ static TexEntry* getTex(int kind, float size, const std::string& s) {
     auto it = gTex.find(key);
     if (it != gTex.end()) { it->second.used = gFrame; return &it->second; }
     TTF_Font* f = getFont(kind, px);
-    if (!f) return nullptr;
+    TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
+    if (!f && !df) return nullptr;
     SDL_Color white = {255, 255, 255, 255};
-    SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, white);
+    SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), white);
     if (!sf) return nullptr;
     TexEntry e;
     e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
@@ -764,6 +829,8 @@ static void flushTextCaches(bool all) {
         if (all) { gMeasure.clear(); }
         for (auto& kv : gFonts) if (kv.second) TTF_CloseFont(kv.second);
         gFonts.clear();
+        for (auto& kv : gFbFonts) if (kv.second) TTF_CloseFont(kv.second);
+        gFbFonts.clear();
     }
 }
 // width in dp
@@ -775,7 +842,8 @@ static float tw(int kind, float size, const std::string& s) {
     if (it == gMeasure.end()) {
         int w = 0, h = 0;
         TTF_Font* f = getFont(kind, px);
-        if (f) TTF_GetStringSize(f, s.c_str(), 0, &w, &h);
+        TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
+        if (f || df) TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
         it = gMeasure.emplace(key, std::make_pair(w, h)).first;
     }
     return it->second.first / G.sc;
@@ -888,10 +956,12 @@ static int indiaIndex() { for (int i = 0; i < kCountryCount; i++) if (std::strin
 // ---- small text helpers -----------------------------------------------------
 static float twRaw(int kind, float size, const std::string& s) {      // uncached measure (for live-edited text)
     if (s.empty()) return 0;
-    TTF_Font* f = getFont(kind, fpx(size));
-    if (!f) return 0;
+    int px = fpx(size);
+    TTF_Font* f = getFont(kind, px);
+    TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
+    if (!f && !df) return 0;
     int w = 0, h = 0;
-    TTF_GetStringSize(f, s.c_str(), 0, &w, &h);
+    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
     return w / G.sc;
 }
 struct LineSpan { int s, e; };                       // byte range [s,e); a hard '\n' belongs to the end of its line
@@ -903,6 +973,12 @@ static std::vector<LineSpan> wrapSpans(int kind, float size, const std::string& 
         int a = ls, lastBreak = -1, i = a;
         while (i < pe) {
             int j = i + 1; while (j < pe && (str[j] & 0xC0) == 0x80) j++;
+            // Keep Devanagari combining marks / matras attached to their base syllable when mid-word wrapping.
+            while (j < pe) {
+                auto cps = HindiKeymap::utf8Decode(str.substr(j, std::min(pe - j, 4)));
+                if (cps.empty() || !HindiKeymap::isCombiningDeva(cps[0])) break;
+                j++; while (j < pe && (str[j] & 0xC0) == 0x80) j++;
+            }
             if (str[i] == ' ') lastBreak = j;
             if (twRaw(kind, size, str.substr(a, j - a)) > maxW && j - a > 1) {
                 int brk = (lastBreak > a) ? lastBreak : i;
@@ -959,6 +1035,17 @@ static std::string trimStr(const std::string& s) {
 }
 static std::string lowerStr(std::string s) { for (auto& c : s) c = (char)std::tolower((unsigned char)c); return s; }
 static int cpCount(const std::string& s) { int n = 0; for (unsigned char c : s) if ((c & 0xC0) != 0x80) n++; return n; }
+// First Unicode code point of a name, upper-cased for ASCII (so Devanagari
+// initials like "र" are not cut to an invalid single byte).
+static std::string firstInitial(const std::string& s) {
+    if (s.empty()) return "M";
+    unsigned char c = (unsigned char)s[0];
+    size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 1;
+    if (n > s.size()) n = 1;
+    std::string out = s.substr(0, n);
+    if (n == 1) out[0] = (char)std::toupper((unsigned char)out[0]);
+    return out;
+}
 static std::string jsonEsc(const std::string& s) {
     std::string o;
     for (unsigned char c : s) {
@@ -2317,7 +2404,7 @@ static void drawHeroBlock(const Pal& pal) {
         return Col{1, 1, 1, 0.22f * sat(1.f - d)};
     });
     strokeRR(cx - ar, cy - ar, 2 * ar, 2 * ar, ar, 1.f, solid(rgba(255, 255, 255, .22f)));
-    std::string letter(1, (char)std::toupper((unsigned char)(A.userName.empty() ? 'M' : A.userName[0])));
+    std::string letter = firstInitial(A.userName);
     float lp = A.letterPop * sc;
     text(F_SANS_B, 30.f, letter, cx, cy + 1.f, C_WHITE, 1, lp, lp);
     iconCrown(cx + 12.5f * sc, cy - 41.f * sc, 8.5f, 0.28f, GOLD_DK);
@@ -3274,11 +3361,11 @@ static float gMidSc = 1.f, gRightSc = 1.f;
 static int   gMidPxW = 1, gMidPxH = 1, gRightPxW = 1, gRightPxH = 1;
 
 static float uiFactor(float lw, float lh) {
-    float f = clampf(std::min(lw / 520.f, lh / 676.f), 0.72f, 2.0f);
+    float f = clampf(std::min(lw / 520.f, lh / 676.f), 0.72f, 3.2f);
     return std::round(f * 20.f) / 20.f;
 }
 static float msgFactor(float rw, float rh) {
-    float f = clampf(std::min(rw / 370.f, rh / 650.f), 0.72f, 2.0f);
+    float f = clampf(std::min(rw / 370.f, rh / 650.f), 0.72f, 3.2f);
     return std::round(f * 20.f) / 20.f;
 }
 static void updateAnims(float dt) {
@@ -3891,6 +3978,18 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
     };
 
     switch (e.type) {
+    case SDL_EVENT_KEY_DOWN:
+        if (e.key.key == SDLK_AC_BACK) {
+            if (A.dd) { A.dd = false; setFocus(FO_NONE); }
+            else if (A.focus == FO_REPLY || A.replyTargetId >= 0) { A.replyTargetId = -1; setFocus(FO_NONE); }
+            else closeRightPage();
+        } else {
+            handleKey(e.key);
+        }
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (Field* f = focusedField()) f->insert(e.text.text);
+        break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: if (!A.rPtrTouch) A.rPtrActive = false; break;
     case SDL_EVENT_MOUSE_MOTION:
         if (e.motion.which == SDL_TOUCH_MOUSEID) break;

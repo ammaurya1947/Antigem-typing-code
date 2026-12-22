@@ -1,5 +1,6 @@
 #include "test_history_page.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -272,6 +273,7 @@ struct FontStore {
     bool decoded[4] = {};
     std::vector<unsigned char> bytes[4];
     std::map<int, TTF_Font*> fonts;
+    std::map<int, TTF_Font*> devaFonts;
     std::unordered_map<std::string, Tex> texCache;
     SDL_Renderer* boundRen = nullptr;
 };
@@ -311,6 +313,8 @@ void dropAssets() {
     FontStore& st = fstore();
     for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
     st.fonts.clear();
+    for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+    st.devaFonts.clear();
     st.boundRen = nullptr;
 }
 
@@ -336,12 +340,25 @@ TTF_Font* fontWt(float pxF, int wt) {
     return f;
 }
 
+TTF_Font* devaFontWt(float pxF, int wt) {
+    bool bold = (wt >= 2);
+    int px = std::max(8, (int)std::lround(pxF));
+    int key = px * 2 + (bold ? 1 : 0);
+    FontStore& st = fstore();
+    auto it = st.devaFonts.find(key);
+    if (it != st.devaFonts.end()) return it->second;
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    st.devaFonts[key] = df;
+    return df;
+}
+
 float textW(const std::string& s, float px, int wt = 0) {
     if (s.empty()) return 0.f;
     TTF_Font* f = fontWt(px, wt);
-    if (!f) return s.size() * px * 0.5f;
+    TTF_Font* df = devaFontWt(px, wt);
+    if (!f && !df) return s.size() * px * 0.5f;
     int w = 0, h = 0;
-    TTF_GetStringSize(f, s.c_str(), s.size(), &w, &h);
+    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
     return (float)w;
 }
 float textH(float px, int wt = 0) {
@@ -359,8 +376,9 @@ Tex makeTex(const std::string& s, float pxF, int wt) {
     if (it != st.texCache.end()) return it->second;
     Tex tx;
     TTF_Font* f = fontWt((float)px, wt);
-    if (f && !s.empty() && g_ren) {
-        SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
+    TTF_Font* df = devaFontWt((float)px, wt);
+    if ((f || df) && !s.empty() && g_ren) {
+        SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
         if (sf) {
             tx.t = SDL_CreateTextureFromSurface(g_ren, sf);
             if (tx.t) {
@@ -449,9 +467,8 @@ void renderFrame() {
     }
 
     const float padX = 20.f * s;
-    const float hdrH = 56.f * s;
-    const float chipRowH = 38.f * s;
-    const float topArea = hdrH + chipRowH + 8.f * s;
+    const float hdrH = 54.f * s;
+    const bool narrow = (W < 580.f * s);
 
     // ---- Header Bar ----
     g_inputOn = true;
@@ -470,31 +487,37 @@ void renderFrame() {
         }
 
         float titleX = bx + btnD + 12.f * s;
-        float titleSz = 19.f * s;
+        float titleSz = (narrow ? 18.f : 19.f) * s;
         float t1w = textW("All Test ", titleSz, 3);
         drawText("All Test ", titleX, bcy - textH(titleSz, 3) * 0.5f, titleSz, hex(0xFFFFFF), 3);
         drawText("History", titleX + t1w, bcy - textH(titleSz, 3) * 0.5f, titleSz, hex(0x93C5FD), 3);
 
-        // Right summary pills: Count | Avg WPM | Avg Acc
+        // Summary pill: right-aligned on wide screens, sub-row below title on narrow phone screens
         char sumTxt[96];
         std::snprintf(sumTxt, sizeof(sumTxt), "%zu Tests   |   Avg %d WPM   |   %d%% Acc",
                       filtered.size(), avgWpm, avgAcc);
-        float sSz = 11.5f * s;
-        float sw = textW(sumTxt, sSz, 2) + 24.f * s;
-        float sh = 28.f * s;
-        float sx = W - padX - sw, sy = bcy - sh * 0.5f;
+        float sSz = (narrow ? 10.8f : 11.5f) * s;
+        float sw = std::min(W - 2.f * padX, textW(sumTxt, sSz, 2) + 22.f * s);
+        float sh = 26.f * s;
+        float sx = narrow ? padX : (W - padX - sw);
+        float sy = narrow ? (hdrH + 2.f * s) : (bcy - sh * 0.5f);
         fillRR(sx, sy, sw, sh, sh * 0.5f, hex(0x16263A, 0.90f));
         ringRR(sx, sy, sw, sh, sh * 0.5f, 1.f * s, hex(0x38BDF8, 0.35f));
-        drawTextCx(sumTxt, sx + sw * 0.5f, bcy - textH(sSz, 2) * 0.5f, sSz, hex(0xE0F2FE), 2);
+        drawTextCx(sumTxt, sx + sw * 0.5f, sy + (sh - textH(sSz, 2)) * 0.5f, sSz, hex(0xE0F2FE), 2);
     }
 
-    // ---- Filter Chips Row ----
+    // ---- Filter Chips Row (wraps cleanly on narrow screens) ----
+    float topArea = hdrH + (narrow ? 34.f * s : 4.f * s);
     {
-        float cx = padX, cy = hdrH + 4.f * s, ch = 28.f * s;
+        float cx = padX, cy = topArea, ch = 28.f * s;
         float cSz = 11.5f * s;
         for (int i = 0; i < 6; ++i) {
             std::string lbl = FILTERS[i];
             float cw = textW(lbl, cSz, 2) + 22.f * s;
+            if (cx > padX && cx + cw > W - padX) {
+                cx = padX;
+                cy += ch + 6.f * s;
+            }
             float t = animTo("flt:" + lbl, i == g_filterIdx ? 1.f : 0.f, 16.f);
             bool pr = pressedIn(cx, cy, cw, ch);
             SDL_Color bg = lerpCol(hex(0x132033, 0.85f), hex(0x0284C7, 0.92f), t);
@@ -510,9 +533,10 @@ void renderFrame() {
             }
             cx += cw + 8.f * s;
         }
+        topArea = cy + ch + 10.f * s;
     }
 
-    // ---- Scrollable 2-Column ("Left & Right") Cards Grid ----
+    // ---- Scrollable Cards Grid (1-col on narrow phone, 2-col on wide) ----
     const float listTop = topArea;
     const float listH = std::max(60.f, H - listTop - 10.f * s);
     SDL_Rect vp{(int)std::floor(0.f), (int)std::floor(listTop),
@@ -520,21 +544,22 @@ void renderFrame() {
     SDL_SetRenderClipRect(g_ren, &vp);
     g_clipTop = listTop; g_clipBot = listTop + listH;
 
+    const int cols = narrow ? 1 : 2;
     const float colGap = 14.f * s;
     const float rowGap = 12.f * s;
-    const float cardW = (W - 2.f * padX - colGap) * 0.5f;
+    const float cardW = (cols == 1) ? (W - 2.f * padX) : ((W - 2.f * padX - colGap) * 0.5f);
     const float cardH = 104.f * s;
 
     const int n = (int)filtered.size();
-    const int rows = (n + 1) / 2;
+    const int rows = (n + cols - 1) / cols;
     const float totalH = rows > 0 ? (rows * cardH + (rows - 1) * rowGap + 16.f * s) : cardH;
     g_scrollMax = std::max(0.f, totalH - listH);
     g_scrollY = clampf(g_scrollY, 0.f, g_scrollMax);
 
     for (int i = 0; i < n; ++i) {
         const Record& rec = *filtered[i];
-        int r = i / 2;
-        int c = i % 2;
+        int r = i / cols;
+        int c = i % cols;
         float x = padX + c * (cardW + colGap);
         float y = listTop + 4.f * s + r * (cardH + rowGap) - g_scrollY;
         if (y > listTop + listH + 8.f || y + cardH < listTop - 8.f) continue;
@@ -630,7 +655,8 @@ void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph) {
     g_ren = ren;
     if (pw > 0 && ph > 0) {
         g_pw = pw; g_ph = ph;
-        g_s = clampf((float)pw / 840.f, 0.72f, 2.5f);
+        const bool phoneNarrow = (pw < ph) || (pw < 760);
+        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
     }
     g_open = true;
     g_mouseDown = false;
@@ -681,7 +707,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
     if (!g_open) return;
     if (pw > 0 && ph > 0) {
         g_pw = pw; g_ph = ph;
-        g_s = clampf((float)pw / 840.f, 0.72f, 2.5f);
+        const bool phoneNarrow = (pw < ph) || (pw < 760);
+        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
     }
     if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) {
         g_seenFinger = true;
@@ -755,7 +782,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int pw, int ph) {
     g_dt = clampf(dt, 0.0005f, 0.05f);
     if (pw > 0 && ph > 0) {
         g_pw = pw; g_ph = ph;
-        g_s = clampf((float)pw / 840.f, 0.72f, 2.5f);
+        const bool phoneNarrow = (pw < ph) || (pw < 760);
+        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
     }
 
     if (g_mouseDown && g_dragging) {

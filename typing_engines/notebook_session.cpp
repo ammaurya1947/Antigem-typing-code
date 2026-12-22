@@ -1206,23 +1206,25 @@ void drawTile(float x, float y, float w, float h, const char* label, const std::
 
 void drawResultPage() {
     const float W = g_winW / S, H = g_winH / S;
+    const bool port = (W < H);
     gradientV(rgb(255, 255, 255), rgb(244, 247, 251));
 
     const Result& r = g_result;
     const float t = g_resT;
-    const float cw = std::min(640.f, W - 60.f), cx = (W - cw) * 0.5f;
+    const float cw = port ? std::min(520.f, W - 36.f) : std::min(640.f, W - 60.f), cx = (W - cw) * 0.5f;
 
     fillR(0.f, 0.f, W * easeOutCubic(t / 0.45f), 4.f, BLUE);
 
     float head = easeOutCubic(t / 0.35f);
-    TC(F_RT, "NOTEBOOK SESSION RESULT", W * 0.5f, 24.f - (1.f - head) * 10.f, withA(DARK, head), 1.6f);
-    TC(F_RL, upper(r.reason), W * 0.5f, 44.f - (1.f - head) * 10.f, withA(GRAYT, head), 1.2f);
+    float topPad = port ? 28.f : 0.f;
+    TC(F_RT, "NOTEBOOK SESSION RESULT", W * 0.5f, topPad + 24.f - (1.f - head) * 10.f, withA(DARK, head), 1.6f);
+    TC(F_RL, upper(r.reason), W * 0.5f, topPad + 44.f - (1.f - head) * 10.f, withA(GRAYT, head), 1.2f);
 
     float count = easeOutCubic((t - 0.05f) / 0.55f);
     int shown = (int)std::lround(r.wpm * count);
     float bigA = clamp01((t - 0.05f) / 0.25f);
-    TC(F_RBIG, std::to_string(shown), W * 0.5f, 86.f, withA(BLUE, bigA));
-    TC(F_RL, "WORDS PER MINUTE", W * 0.5f, 122.f, withA(GRAYT, bigA), 1.2f);
+    TC(F_RBIG, std::to_string(shown), W * 0.5f, topPad + 88.f, withA(BLUE, bigA));
+    TC(F_RL, "WORDS PER MINUTE", W * 0.5f, topPad + 124.f, withA(GRAYT, bigA), 1.2f);
 
     {
         const char* tag; Color col;
@@ -1232,12 +1234,15 @@ void drawResultPage() {
         else                 { tag = "BLAZING";    col = ORANGE; }
         float a = easeOutCubic((t - 0.35f) / 0.3f);
         float cwid = uiWidthDp(F_RL, tag, 1.2f) + 24.f, chh = 20.f;
-        float cyy = 140.f + (1.f - a) * 6.f;
+        float cyy = topPad + 144.f + (1.f - a) * 6.f;
         fillRound(W * 0.5f - cwid * 0.5f, cyy, cwid, chh, 10.f, withA(col, 0.14f * a));
         TC(F_RL, tag, W * 0.5f, cyy + chh * 0.5f, withA(col, a), 1.2f);
     }
 
-    float tw = (cw - 20.f) / 3.f, th = 46.f, ty = 170.f;
+    int cols = port ? 2 : 3;
+    int rows = (6 + cols - 1) / cols;
+    float tw = (cw - (cols - 1) * 10.f) / (float)cols;
+    float th = port ? 58.f : 46.f, ty = topPad + (port ? 186.f : 170.f);
     float c2 = easeOutCubic((t - 0.10f) / 0.55f);
     std::string wordVal = (g_cfg.targetEnabled && g_cfg.targetWords && g_cfg.targetValue > 0)
         ? fmtS("%d / %d", (int)std::lround(r.words * c2), g_cfg.targetValue)
@@ -1256,13 +1261,14 @@ void drawResultPage() {
         {"LONGEST WORD", std::to_string((int)std::lround(r.longest * c2)),           GREEN},
     };
     for (int k = 0; k < 6; ++k) {
-        int row = k / 3, col = k % 3;
+        int row = k / cols, col = k % cols;
         float delay = 0.08f + 0.12f * row + 0.04f * col;
-        drawTile(cx + col * (tw + 10.f), ty + row * (th + 8.f), tw, th, tiles[k].l, tiles[k].v, tiles[k].c, (t - delay) / 0.30f);
+        drawTile(cx + col * (tw + 10.f), ty + row * (th + (port ? 10.f : 8.f)), tw, th, tiles[k].l, tiles[k].v, tiles[k].c, (t - delay) / 0.30f);
     }
 
+    float tileBlockH = rows * th + (rows - 1) * (port ? 10.f : 8.f);
     if (g_cfg.targetEnabled && g_cfg.targetValue > 0) {
-        float by = ty + 2 * th + 30.f;
+        float by = ty + tileBlockH + (port ? 34.f : 28.f);
         float a = clamp01((t - 0.30f) / 0.35f);
         int cur = g_cfg.targetWords ? r.words : r.keys;
         float frac = std::min(1.f, (float)cur / (float)g_cfg.targetValue) * easeOutCubic((t - 0.30f) / 0.5f);
@@ -1272,7 +1278,7 @@ void drawResultPage() {
         fillRound(cx, by, cw, 7.f, 3.5f, rgb(228, 232, 238, (int)(255 * a)));
         if (frac > 0.002f) fillRound(cx, by, std::max(7.f, cw * frac), 7.f, 3.5f, withA(cur >= g_cfg.targetValue ? GREEN : BLUE, a));
     } else if (g_cfg.durationMin > 0) {
-        float by = ty + 2 * th + 30.f;
+        float by = ty + tileBlockH + (port ? 34.f : 28.f);
         float a = clamp01((t - 0.30f) / 0.35f);
         float frac = std::min(1.f, r.elapsed / (g_cfg.durationMin * 60.f)) * easeOutCubic((t - 0.30f) / 0.5f);
         TL(F_RL, "TIME USED", cx, by - 14.f, withA(GRAYT, a), 1.0f);
@@ -1283,9 +1289,13 @@ void drawResultPage() {
     }
 
     float bA = clamp01((t - 0.35f) / 0.30f);
-    float byy = H - 50.f + (1.f - easeOutCubic(bA)) * 16.f;
-    drawResultButton(ID_R_NEW, W * 0.5f - 165.f, byy, 155.f, 36.f, "NEW SESSION", BLUE, bA);
-    drawResultButton(ID_R_HOME, W * 0.5f + 10.f, byy, 155.f, 36.f, "BACK TO HOME", QUITC, bA);
+    float byy = H - (port ? 64.f : 50.f) + (1.f - easeOutCubic(bA)) * 16.f;
+    float bw = port ? (cw - 12.f) * 0.5f : 155.f;
+    float bh = port ? 42.f : 36.f;
+    float bx0 = port ? cx : (W * 0.5f - 165.f);
+    float bx1 = port ? (cx + bw + 12.f) : (W * 0.5f + 10.f);
+    drawResultButton(ID_R_NEW, bx0, byy, bw, bh, "NEW SESSION", BLUE, bA);
+    drawResultButton(ID_R_HOME, bx1, byy, bw, bh, "BACK TO HOME", QUITC, bA);
 
     float fade = 1.f - clamp01(t / 0.25f);
     if (fade > 0.01f) fillR(0.f, 0.f, W, H, rgb(255, 255, 255, (int)(255 * fade)));
@@ -1309,8 +1319,10 @@ void handleClick(int id) {
 
 void syncSize(int fw, int fh) {
     int nw = std::max(64, fw), nh = std::max(64, fh);
-    float newS = std::max(0.5f, (float)nh / REF_H_DP);
-    if (nw != g_winW || nh != g_winH || std::fabs(newS - g_wordCacheScale) > 0.01f) {
+    float newS = (g_hasResult && nw < nh)
+        ? std::max(0.5f, (float)nw / 390.f)
+        : std::max(0.5f, (float)nh / REF_H_DP);
+    if (nw != g_winW || nh != g_winH || std::fabs(newS - g_wordCacheScale) > 0.01f || std::fabs(newS - S) > 0.01f) {
         g_winW = nw;
         g_winH = nh;
         S = newS;
@@ -1391,7 +1403,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     case SDL_EVENT_TEXT_INPUT:
         if (!g_hasResult && !g_quitVisible && e.text.text &&
             (USE_TEXT_INPUT || TTS::Utils::hasNonAscii(e.text.text))) {
-            typeUtf8(e.text.text);
+            TTS::Utils::dispatchTextInputTokens(e.text.text, [&](const std::string& tok) { typeUtf8(tok); });
         }
         break;
     case SDL_EVENT_KEY_DOWN: {

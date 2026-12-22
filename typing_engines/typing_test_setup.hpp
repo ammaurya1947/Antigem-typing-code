@@ -48,6 +48,8 @@ bool isConfigOpen();
 bool isParagraphOpen();
 void openParagraphPanel();
 void closeParagraphPanel();
+void setSingleColumnMode(bool enabled);
+bool isSingleColumnMode();
 
 bool consumeNotification(std::string& outToast);
 

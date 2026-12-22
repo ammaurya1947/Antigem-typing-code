@@ -32,6 +32,11 @@ std::string utf8Encode(uint32_t cp);
 bool isCombiningDeva(uint32_t cp);
 std::string displayToken(const std::string& tok);
 
+// True when tok has no visible base glyph before its Devanagari mark(s) — e.g. a
+// bare keycap matra (ा, ि, ो, ्, ं ...) or the रकार keycap "्र". Such tokens must be
+// shaped without HarfBuzz's automatic dotted circle (U+25CC).
+bool isStandaloneDevaMark(const std::string& tok);
+
 // Multi-codepoint Hindi Shift+Number tokens (क्ष, त्र, ज्ञ, श्र, ्र, र्), longest first.
 const std::vector<std::vector<uint32_t>>& multiKeyTokens();
 int tokenLenAt(const std::vector<uint32_t>& cps, int pos, bool tokMode);

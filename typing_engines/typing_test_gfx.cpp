@@ -292,7 +292,7 @@ void beginFrame(SDL_Renderer* ren, int pw, int ph, float refW, float refH, Canva
     cs.ren = ren;
     cs.pxW = std::max(64, pw);
     cs.pxH = std::max(64, ph);
-    cs.dpScale = std::clamp(std::min((float)cs.pxW / refW, (float)cs.pxH / refH), 0.72f, 1.65f);
+    cs.dpScale = std::clamp(std::min((float)cs.pxW / refW, (float)cs.pxH / refH), 0.72f, 3.2f);
     cs.W = (float)cs.pxW / cs.dpScale;
     cs.H = (float)cs.pxH / cs.dpScale;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -709,7 +709,7 @@ void open(SDL_Window* /*win*/, SDL_Renderer* /*ren*/, int /*midW*/, int /*midH*/
     if (!playerName.empty()) st.cfg.playerName = playerName;
     st.configOpen = true;
     st.examOpen = false;
-    st.paragraphOpen = true;
+    st.paragraphOpen = !st.singleColumnMode;
     st.filterSeq++;
 }
 
@@ -724,7 +724,7 @@ void openParagraphForExam(const std::string& playerName, const std::string& lang
     st.cfg.selectedParagraphTopic.clear();
     st.configOpen = false;
     st.examOpen = true;
-    st.paragraphOpen = true;
+    st.paragraphOpen = !st.singleColumnMode;
     st.paragraphPulseT = 0.6f;
     st.filterSeq++;
 }
@@ -796,7 +796,7 @@ bool isParagraphOpen() {
 
 void openParagraphPanel() {
     auto& st = TypingTestGfx::shared();
-    if (st.configOpen) {
+    if (st.configOpen || st.examOpen) {
         st.paragraphOpen = true;
         st.paragraphPulseT = 1.f;
     }
@@ -804,6 +804,14 @@ void openParagraphPanel() {
 
 void closeParagraphPanel() {
     TypingTestGfx::shared().paragraphOpen = false;
+}
+
+void setSingleColumnMode(bool enabled) {
+    TypingTestGfx::shared().singleColumnMode = enabled;
+}
+
+bool isSingleColumnMode() {
+    return TypingTestGfx::shared().singleColumnMode;
 }
 
 bool consumeNotification(std::string& outToast) {

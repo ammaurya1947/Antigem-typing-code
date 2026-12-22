@@ -90,8 +90,10 @@ LayoutStore& store() {
                         ls.grid[1][sh][r].push_back(src);
                         continue;
                     }
-                    std::string lbl = HindiKeymap::displayToken(
-                        HindiKeymap::deckLabel(srcN.label.c_str(), sh != 0));
+                    // Keycaps show the bare matra/letter like a real InScript keyboard; a
+                    // dotted circle (U+25CC) hides the matra when the label is rendered
+                    // through the Latin UI font's Devanagari fallback.
+                    std::string lbl = HindiKeymap::deckLabel(srcN.label.c_str(), sh != 0);
                     KeySpec hk = src;
                     hk.label   = lbl;
                     hk.special = false;

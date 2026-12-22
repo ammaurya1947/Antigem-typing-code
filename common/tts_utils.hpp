@@ -64,6 +64,37 @@ inline bool isDevaCp(uint32_t cp) {
     return (cp >= 0x0900 && cp <= 0x097F) || cp == 0x200C || cp == 0x200D;
 }
 
+template <typename Fn>
+inline void dispatchTextInputTokens(const char* utf8, Fn&& fn) {
+    if (!utf8 || !*utf8) return;
+    std::string chunk;
+    auto pushCp = [&](char32_t cp) {
+        if (cp < 0x80) chunk.push_back((char)cp);
+        else if (cp < 0x800) {
+            chunk.push_back((char)(0xC0 | (cp >> 6)));
+            chunk.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            chunk.push_back((char)(0xE0 | (cp >> 12)));
+            chunk.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            chunk.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            chunk.push_back((char)(0xF0 | (cp >> 18)));
+            chunk.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            chunk.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            chunk.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    };
+    for (char32_t cp : utf8ToU32(utf8)) {
+        if (cp == U' ') {
+            if (!chunk.empty()) { fn(chunk); chunk.clear(); }
+            fn(std::string(" "));
+        } else if (cp >= 32 && cp != 127) {
+            pushCp(cp);
+        }
+    }
+    if (!chunk.empty()) fn(chunk);
+}
+
 struct ScriptSeg {
     std::u32string text;
     int cpOffset = 0;

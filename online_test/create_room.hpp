@@ -18,6 +18,9 @@ struct ActiveState {
     std::string myAttemptId;
     std::string myName;
     std::string statusBanner;
+    bool nameAdjusted = false;
+    std::string requestedName;
+    std::string nameAdjustedMsg;
 
     // Multi-session + change tracking
     bool flowStarted = false;        // exam launched for this candidate (prevents duplicate launches)
@@ -37,6 +40,8 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
 void joinRoomById(const std::string& roomId,
                   const std::string& candidateName,
                   std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb);
+void openRoomForReview(const std::string& roomId,
+                       std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb);
 
 // Room actions
 void leaveRoom();

@@ -47,6 +47,7 @@ bool        gUsingRealAuth = false;
 bool        gAuthInFlight = false;
 
 std::atomic<int64_t> gServerOffsetMs{0};
+std::atomic<bool> gServerOffsetSynced{false};
 
 struct PendingResult {
     Callback cb;
@@ -513,6 +514,7 @@ int64_t localEpochMs() {
         .count();
 }
 
+bool serverOffsetSynced() { return gServerOffsetSynced.load(); }
 int64_t serverOffsetMs() { return gServerOffsetMs.load(); }
 int64_t serverNowMs() { return localEpochMs() + gServerOffsetMs.load(); }
 
@@ -589,6 +591,7 @@ void syncServerTimeOffsetAsync(std::function<void(bool ok, int64_t offsetMs)> cb
                 int64_t mid = t0 + (t1 - t0) / 2;
                 off = srv - mid;
                 gServerOffsetMs.store(off);
+                gServerOffsetSynced.store(true);
                 ok = true;
             }
         }

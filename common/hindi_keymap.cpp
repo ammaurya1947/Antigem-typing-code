@@ -140,6 +140,14 @@ std::string displayToken(const std::string& tok) {
     return tok;
 }
 
+bool isStandaloneDevaMark(const std::string& tok) {
+    for (uint32_t cp : utf8Decode(tok)) {
+        if (cp == 0x200C || cp == 0x200D || cp == 0xFEFF) continue; // joiners/BOM are invisible
+        return isCombiningDeva(cp);
+    }
+    return false;
+}
+
 const std::vector<std::vector<uint32_t>>& multiKeyTokens() {
     static std::vector<std::vector<uint32_t>> v;
     if (v.empty()) {
