@@ -22,6 +22,7 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <random>
 #include <set>
 #include <string>
@@ -112,7 +113,33 @@ static inline bool rcFill(SDL_Renderer* r, const SDL_Rect* d) {
 
 // Texture cache & SDF 9-sliced shapes
 struct Tex { SDL_Texture* t = nullptr; int w = 0, h = 0; };
-static unordered_map<string, Tex> texCache;
+static const size_t MAX_TEX_CACHE = 1600;
+static std::list<pair<string, Tex>> texLru;
+static unordered_map<string, std::list<pair<string, Tex>>::iterator> texCache;
+static Tex* texFind(const string& key) {
+    auto it = texCache.find(key);
+    if (it == texCache.end()) return nullptr;
+    if (it->second != texLru.begin()) texLru.splice(texLru.begin(), texLru, it->second);
+    return &it->second->second;
+}
+static Tex& texPut(const string& key, Tex t) {
+    auto it = texCache.find(key);
+    if (it != texCache.end()) {
+        if (it->second->second.t && it->second->second.t != t.t) SDL_DestroyTexture(it->second->second.t);
+        it->second->second = t;
+        if (it->second != texLru.begin()) texLru.splice(texLru.begin(), texLru, it->second);
+        return it->second->second;
+    }
+    while (texLru.size() >= MAX_TEX_CACHE) {
+        auto last = std::prev(texLru.end());
+        if (last->second.t) SDL_DestroyTexture(last->second.t);
+        texCache.erase(last->first);
+        texLru.pop_back();
+    }
+    texLru.emplace_front(key, t);
+    texCache.emplace(key, texLru.begin());
+    return texLru.front().second;
+}
 static Tex makeAlphaTex(const vector<Uint8>& a, int w, int h) {
     Tex t; t.w = w; t.h = h;
     t.t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
@@ -151,7 +178,7 @@ static void rectPx(int x, int y, int w, int h, Col c) {
 }
 static Tex& quadTex(int kind, int rx, int ry, int bw) {
     char key[64]; snprintf(key, sizeof key, "q|%d|%d|%d|%d", kind, rx, ry, bw);
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
+    if (Tex* found = texFind(key)) return *found;
     vector<Uint8> a((size_t)rx * ry);
     int irx = rx - bw, iry = ry - bw;
     for (int j = 0; j < ry; j++) for (int i = 0; i < rx; i++) {
@@ -167,7 +194,7 @@ static Tex& quadTex(int kind, int rx, int ry, int bw) {
         }
         a[(size_t)j * rx + i] = (Uint8)(clampf(v, 0, 1) * 255.f + 0.5f);
     }
-    return texCache[key] = makeAlphaTex(a, rx, ry);
+    return texPut(key, makeAlphaTex(a, rx, ry));
 }
 static void blitQuad(const Tex& t, int x, int y, bool fh, bool fv, Col c) {
     if (!t.t) return;
@@ -182,11 +209,7 @@ static Tex& rrFull(int w, int h, float rtx, float rty, float rbx, float rby, int
     char key[160];
     snprintf(key, sizeof key, "rf|%d|%d|%d|%d|%d|%d|%d|%d", w, h, (int)(rtx * 4), (int)(rty * 4),
              (int)(rbx * 4), (int)(rby * 4), kind, (int)(bw * 4));
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
-    if (texCache.size() > 1800) {
-        for (auto& kv : texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
-        texCache.clear();
-    }
+    if (Tex* found = texFind(key)) return *found;
     vector<Uint8> a((size_t)w * h);
     float hw = w / 2.f, hh = h / 2.f, ihw = hw - bw, ihh = hh - bw;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
@@ -201,7 +224,7 @@ static Tex& rrFull(int w, int h, float rtx, float rty, float rbx, float rby, int
         }
         a[(size_t)y * w + x] = (Uint8)(clampf(v, 0, 1) * 255.f + 0.5f);
     }
-    return texCache[key] = makeAlphaTex(a, w, h);
+    return texPut(key, makeAlphaTex(a, w, h));
 }
 static bool gQuant = false;
 static const int SMALL_SHAPE_PX = 30000;
@@ -263,13 +286,13 @@ static void ringRR(float x, float y, float w, float h, float r, float bw, Col c)
     blitQuad(q, ix, iy, false, false, c); blitQuad(q, ix + iw - ri, iy, true, false, c);
     blitQuad(q, ix, iy + ih - ri, false, true, c); blitQuad(q, ix + iw - ri, iy + ih - ri, true, true, c);
 }
-static void invRR(float x, float y, float w, float h, float r, Col c) {
+static void invRR(float x, float y, float w, float h, float r, Col cTL, Col cTR, Col cBL, Col cBR) {
     int ix = iround(x), iy = iround(y), iw = iround(x + w) - ix, ih = iround(y + h) - iy;
     if (iw <= 0 || ih <= 0) return;
     int ri = iround(min(r, min(iw, ih) / 2.f)); if (ri <= 0) return;
     Tex& q = quadTex(2, ri, ri, 0);
-    blitQuad(q, ix, iy, false, false, c); blitQuad(q, ix + iw - ri, iy, true, false, c);
-    blitQuad(q, ix, iy + ih - ri, false, true, c); blitQuad(q, ix + iw - ri, iy + ih - ri, true, true, c);
+    blitQuad(q, ix, iy, false, false, cTL); blitQuad(q, ix + iw - ri, iy, true, false, cTR);
+    blitQuad(q, ix, iy + ih - ri, false, true, cBL); blitQuad(q, ix + iw - ri, iy + ih - ri, true, true, cBR);
 }
 static void boxPass(vector<float>& a, vector<float>& tmp, int w, int h, int r, bool horiz) {
     if (r <= 0) return;
@@ -301,8 +324,8 @@ static void blurBox(vector<float>& src, int bw, int bh, int kr, float sigma) {
     for (int i = 0; i < n; i++) { int r = ((i < m ? wl : wu) - 1) / 2; boxPass(src, tmp, bw, bh, r, true); }
     for (int i = 0; i < n; i++) { int r = ((i < m ? wl : wu) - 1) / 2; boxPass(src, tmp, bw, bh, r, false); }
 }
-static Tex& shadowMaster(int bw_, int bh_, int ri, float sigma, int pad, const char* key) {
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
+static Tex& shadowMaster(int bw_, int bh_, int ri, float sigma, int pad, int sdx, int sdy, const char* key) {
+    if (Tex* found = texFind(key)) return *found;
     int tw = bw_ + 2 * pad, th = bh_ + 2 * pad;
     vector<float> src((size_t)tw * th, 0.f);
     for (int yy = 0; yy < bh_; yy++) for (int xx = 0; xx < bw_; xx++) {
@@ -311,25 +334,34 @@ static Tex& shadowMaster(int bw_, int bh_, int ri, float sigma, int pad, const c
     }
     blurBox(src, tw, th, pad, sigma);
     vector<Uint8> a((size_t)tw * th);
-    for (size_t i = 0; i < a.size(); i++) a[i] = (Uint8)(clampf(src[i], 0, 1) * 255.f + 0.5f);
-    return texCache[key] = makeAlphaTex(a, tw, th);
+    // Mask out the unshifted card interior so translucent cards never show darkened shadow bleed underneath.
+    const float htw = tw / 2.f, hth = th / 2.f, hbw = bw_ / 2.f, hbh = bh_ / 2.f, rf = (float)ri;
+    for (int yy = 0; yy < th; yy++) for (int xx = 0; xx < tw; xx++) {
+        float px = xx + 0.5f - htw + (float)sdx;
+        float py = yy + 0.5f - hth + (float)sdy;
+        float cardCov = covOf(sdfRR(px, py, hbw, hbh, rf, rf, rf, rf));
+        float outA = src[(size_t)yy * tw + xx] * (1.f - cardCov);
+        a[(size_t)yy * tw + xx] = (Uint8)(clampf(outA, 0, 1) * 255.f + 0.5f);
+    }
+    return texPut(key, makeAlphaTex(a, tw, th));
 }
 static void shadowRR(float x, float y, float w, float h, float r, float dx, float dy, float blur, Col c) {
     int ix = iround(x), iy = iround(y), iw = iround(x + w) - ix, ih = iround(y + h) - iy;
     if (iw <= 0 || ih <= 0 || c.a <= 0 || blur <= 0) return;
     float sigma = blur / 2.f;
-    int ri = iround(min(r, min(iw, ih) / 2.f)); if (ri > 4) ri = ((ri + 3) / 6) * 6;
+    int sdx = iround(dx), sdy = iround(dy);
+    int ri = iround(min(r, min(iw, ih) / 2.f)); if (ri > 4) ri = ((ri + 1) / 2) * 2;
     sigma = floorf(sigma * 2.f + 0.5f) / 2.f; if (sigma < 0.5f) sigma = 0.5f;
     int pad = (int)ceilf(sigma * 3.f) + 1;
-    int cc = max(ri, (int)ceilf(3 * sigma)) + 1;
-    int ox = ix + iround(dx) - pad, oy = iy + iround(dy) - pad, W = iw + 2 * pad, H = ih + 2 * pad;
+    int cc = max(ri, (int)ceilf(3 * sigma)) + max(abs(sdx), abs(sdy)) + 1;
+    int ox = ix + sdx - pad, oy = iy + sdy - pad, W = iw + 2 * pad, H = ih + 2 * pad;
     if (iw >= 2 * cc && ih >= 2 * cc) {
-        char key[64]; snprintf(key, sizeof key, "shm|%d|%d", ri, (int)(sigma * 4));
-        Tex& m = shadowMaster(2 * cc + 2, 2 * cc + 2, ri, sigma, pad, key);
+        char key[80]; snprintf(key, sizeof key, "shm|%d|%d|%d|%d", ri, (int)(sigma * 4), sdx, sdy);
+        Tex& m = shadowMaster(2 * cc + 2, 2 * cc + 2, ri, sigma, pad, sdx, sdy, key);
         if (!m.t) return;
         int pc = pad + cc, ts = m.w;
         float a = c.a * gAlpha; if (a <= 0.001f) return;
-        SDL_SetTextureColorMod(m.t, (Uint8)c.r, (Uint8)c.g, (Uint8)c.b);
+        SDL_SetTextureColorMod(m.t, (Uint8)clampf(c.r, 0, 255), (Uint8)clampf(c.g, 0, 255), (Uint8)clampf(c.b, 0, 255));
         SDL_SetTextureAlphaMod(m.t, (Uint8)clampf(a * 255.f + 0.5f, 0, 255));
         auto cp = [&](int sx, int sy, int sw, int sh, int dx_, int dy_, int dw, int dh) {
             SDL_Rect s{sx, sy, sw, sh}, d{dx_, dy_, dw, dh};
@@ -339,11 +371,10 @@ static void shadowRR(float x, float y, float w, float h, float r, float dx, floa
         cp(0, ts - pc, pc, pc, ox, oy + H - pc, pc, pc); cp(ts - pc, ts - pc, pc, pc, ox + W - pc, oy + H - pc, pc, pc);
         cp(pc, 0, 2, pc, ox + pc, oy, W - 2 * pc, pc); cp(pc, ts - pc, 2, pc, ox + pc, oy + H - pc, W - 2 * pc, pc);
         cp(0, pc, pc, 2, ox, oy + pc, pc, H - 2 * pc); cp(ts - pc, pc, pc, 2, ox + W - pc, oy + pc, pc, H - 2 * pc);
-        rectPx(ox + pc, oy + pc, W - 2 * pc, H - 2 * pc, c);
         return;
     }
-    char key[96]; snprintf(key, sizeof key, "shd|%d|%d|%d|%d", iw, ih, ri, (int)(sigma * 4));
-    Tex& t = shadowMaster(iw, ih, ri, sigma, pad, key);
+    char key[112]; snprintf(key, sizeof key, "shd|%d|%d|%d|%d|%d|%d", iw, ih, ri, (int)(sigma * 4), sdx, sdy);
+    Tex& t = shadowMaster(iw, ih, ri, sigma, pad, sdx, sdy, key);
     blitTex(t, ox, oy, t.w, t.h, c);
 }
 
@@ -397,9 +428,8 @@ static float segDist(float px, float py, float ax, float ay, float bx, float by)
 static void drawShape(ShapeKind k, float x, float y, float w, float h, float strokePx, Col c) {
     int ix = iround(x), iy = iround(y), iw = max(1, iround(w)), ih = max(1, iround(h));
     char key[96]; snprintf(key, sizeof key, "sp|%d|%d|%d|%d", (int)k, iw, ih, (int)(strokePx * 4));
-    auto it = texCache.find(key); Tex* tp;
-    if (it != texCache.end()) tp = &it->second;
-    else {
+    Tex* tp = texFind(key);
+    if (!tp) {
         vector<Uint8> a((size_t)iw * ih);
         for (int yy = 0; yy < ih; yy++) for (int xx = 0; xx < iw; xx++) {
             float X = ((xx + 0.5f) / iw) * iw, Y = ((yy + 0.5f) / ih) * ih, cov = 0;
@@ -427,8 +457,7 @@ static void drawShape(ShapeKind k, float x, float y, float w, float h, float str
             }
             a[(size_t)yy * iw + xx] = (Uint8)(clampf(cov, 0, 1) * 255.f + 0.5f);
         }
-        texCache[key] = makeAlphaTex(a, iw, ih);
-        tp = &texCache[key];
+        tp = &texPut(key, makeAlphaTex(a, iw, ih));
     }
     blitTex(*tp, ix, iy, iw, ih, c);
 }
@@ -449,6 +478,7 @@ static const vector<unsigned char>& fontData(Role r) {
     fontDecoded[r] = true;
     const char* s = LearnTypingFonts::FB64[r];
     vector<unsigned char>& out = fontBytes[r];
+    if (!s || !*s) return out;
     static int T[256]; static bool init = false;
     if (!init) {
         for (int i = 0; i < 256; i++) T[i] = -1;
@@ -464,15 +494,43 @@ static const vector<unsigned char>& fontData(Role r) {
     }
     return out;
 }
-static unordered_map<int, TTF_Font*> fontCache;
+static uint64_t gFrameGen = 0;
+static uint64_t gFontUseSeq = 0;
+struct FontEntry { TTF_Font* f = nullptr; uint64_t lastUse = 0; uint64_t lastFrame = 0; };
+static const size_t MAX_FONT_CACHE = 96;
+static unordered_map<int, FontEntry> fontCache;
+static void evictTextForFont(TTF_Font* oldFont);
 static TTF_Font* getFont(Role r, int px) {
     px = max(1, px);
     int key = (int)r * 10000 + px;
-    auto it = fontCache.find(key); if (it != fontCache.end()) return it->second;
+    auto it = fontCache.find(key);
+    if (it != fontCache.end()) {
+        it->second.lastUse = ++gFontUseSeq;
+        it->second.lastFrame = gFrameGen;
+        return it->second.f;
+    }
+    while (fontCache.size() >= MAX_FONT_CACHE) {
+        auto victim = fontCache.end();
+        for (auto jt = fontCache.begin(); jt != fontCache.end(); ++jt) {
+            if (jt->second.lastFrame == gFrameGen) continue;
+            if (victim == fontCache.end() || jt->second.lastUse < victim->second.lastUse) victim = jt;
+        }
+        if (victim == fontCache.end()) break; // defer eviction while all entries are active this frame
+        TTF_Font* oldF = victim->second.f;
+        fontCache.erase(victim);
+        if (oldF) {
+            evictTextForFont(oldF);
+            TTF_CloseFont(oldF);
+        }
+    }
     const vector<unsigned char>& d = fontData(r);
-    TTF_Font* f = d.empty() ? nullptr : TTF_OpenFontIO(SDL_IOFromConstMem(d.data(), (size_t)d.size()), true, (float)px);
+    TTF_Font* f = nullptr;
+    if (!d.empty()) {
+        if (SDL_IOStream* io = SDL_IOFromConstMem(d.data(), (size_t)d.size()))
+            f = TTF_OpenFontIO(io, true, (float)px);
+    }
     if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
-    fontCache[key] = f;
+    fontCache[key] = FontEntry{f, ++gFontUseSeq, gFrameGen};
     return f;
 }
 
@@ -558,8 +616,45 @@ static void drawPremultTexture(SDL_Texture* t, const SDL_Rect& d, float a) {
     rcCopy(ren, t, nullptr, &d);
 }
 
+static void drawPremultSubTexture(SDL_Texture* t, const SDL_FRect& s, const SDL_Rect& d, float a) {
+    Uint8 v = (Uint8)clampf(a * 255.f + 0.5f, 0, 255);
+    if (premultSupported()) SDL_SetTextureColorMod(t, v, v, v);
+    else SDL_SetTextureColorMod(t, 255, 255, 255);
+    SDL_SetTextureAlphaMod(t, v);
+    SDL_FRect fd = FRc(d);
+    SDL_RenderTexture(ren, t, &s, &fd);
+}
+
 static SDL_Texture* clipLayerTex = nullptr;
+static SDL_Renderer* clipLayerRen = nullptr;
 static int clipLayerW = 0, clipLayerH = 0;
+static int clipLayerOwner = 0; // 0 = none, 1 = menu, 2 = session
+static uint64_t clipLayerSig = 0;
+
+static bool ensureClipLayerTex(int outW, int outH) {
+    if (clipLayerRen != ren) {
+        if (clipLayerTex) SDL_DestroyTexture(clipLayerTex);
+        clipLayerTex = nullptr;
+        clipLayerW = clipLayerH = 0;
+        clipLayerOwner = 0; clipLayerSig = 0;
+        clipLayerRen = ren;
+    }
+    const int needW = (outW + 63) & ~63;
+    const int needH = (outH + 63) & ~63;
+    const bool tooSmall = !clipLayerTex || needW > clipLayerW || needH > clipLayerH;
+    const bool muchTooBig = clipLayerTex && (clipLayerW > needW * 2 + 256 || clipLayerH > needH * 2 + 256);
+    if (tooSmall || muchTooBig) {
+        if (clipLayerTex) SDL_DestroyTexture(clipLayerTex);
+        const int allocW = muchTooBig ? needW : max(needW, clipLayerW);
+        const int allocH = muchTooBig ? needH : max(needH, clipLayerH);
+        clipLayerTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, allocW, allocH);
+        clipLayerW = clipLayerTex ? allocW : 0;
+        clipLayerH = clipLayerTex ? allocH : 0;
+        clipLayerOwner = 0; clipLayerSig = 0;
+        if (clipLayerTex) setPremultBlend(clipLayerTex);
+    }
+    return clipLayerTex != nullptr;
+}
 
 static bool beginClipLayer(float xDp, float yDp, float wDp, float hDp,
                            SDL_Texture*& prevTarget, bool& hadClip, SDL_Rect& oldClip,
@@ -567,13 +662,7 @@ static bool beginClipLayer(float xDp, float yDp, float wDp, float hDp,
     outX = iround(D(xDp)); outY = iround(D(yDp));
     outW = max(1, iround(D(xDp + wDp)) - outX);
     outH = max(1, iround(D(yDp + hDp)) - outY);
-    if (!clipLayerTex || clipLayerW != outW || clipLayerH != outH) {
-        if (clipLayerTex) SDL_DestroyTexture(clipLayerTex);
-        clipLayerTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, outW, outH);
-        clipLayerW = outW; clipLayerH = outH;
-        if (clipLayerTex) setPremultBlend(clipLayerTex);
-    }
-    if (!clipLayerTex) return false;
+    if (!ensureClipLayerTex(outW, outH)) return false;
     prevTarget = SDL_GetRenderTarget(ren);
     hadClip = SDL_RenderClipEnabled(ren);
     if (hadClip) SDL_GetRenderClipRect(ren, &oldClip);
@@ -585,20 +674,20 @@ static bool beginClipLayer(float xDp, float yDp, float wDp, float hDp,
     return true;
 }
 
-static void endClipLayerRounded(SDL_Texture* prevTarget, bool hadClip, const SDL_Rect& oldClip,
-                                int x, int y, int w, int h, float radPx, float alpha = 1.f) {
-    SDL_SetRenderTarget(ren, prevTarget);
-    if (hadClip) SDL_SetRenderClipRect(ren, &oldClip);
-    else SDL_SetRenderClipRect(ren, nullptr);
-    if (!clipLayerTex || w <= 0 || h <= 0 || alpha <= 0.001f) return;
+static void compositeClipLayerRounded(int x, int y, int w, int h, float radPx, float alpha = 1.f) {
+    if (!clipLayerTex || clipLayerW <= 0 || clipLayerH <= 0 || w <= 0 || h <= 0 || alpha <= 0.001f) return;
 
     float r = clampf(radPx, 0.f, min(w, h) * 0.5f - 0.5f);
     if (r < 1.f) {
+        SDL_FRect s{0.f, 0.f, (float)w, (float)h};
         SDL_Rect d{x, y, w, h};
-        drawPremultTexture(clipLayerTex, d, alpha);
+        drawPremultSubTexture(clipLayerTex, s, d, alpha);
         return;
     }
-    vector<SDL_FPoint> ring;
+    static vector<SDL_FPoint> ring;
+    static vector<SDL_Vertex> verts;
+    static vector<int> idx;
+    ring.clear(); verts.clear(); idx.clear();
     const int seg = 14;
     auto arc = [&](float cx, float cy, float a0, float a1) {
         for (int i = 0; i <= seg; ++i) {
@@ -614,15 +703,13 @@ static void endClipLayerRounded(SDL_Texture* prevTarget, bool hadClip, const SDL
 
     int n = (int)ring.size();
     float mx = (x0 + x1) * 0.5f, my = (y0 + y1) * 0.5f;
-    float invW = 1.f / (float)w, invH = 1.f / (float)h;
+    float invW = 1.f / (float)clipLayerW, invH = 1.f / (float)clipLayerH;
     bool pm = premultSupported();
     auto vc = [&](float cov) -> SDL_FColor {
         float c = clampf(cov, 0.f, 1.f) * alpha;
         return pm ? SDL_FColor{c, c, c, c} : SDL_FColor{1.f, 1.f, 1.f, c};
     };
 
-    vector<SDL_Vertex> verts;
-    vector<int> idx;
     verts.reserve(1 + 2 * n);
     verts.push_back({{mx, my}, vc(1.f), {(mx - x0) * invW, (my - y0) * invH}});
 
@@ -652,6 +739,14 @@ static void endClipLayerRounded(SDL_Texture* prevTarget, bool hadClip, const SDL
     SDL_SetTextureColorMod(clipLayerTex, 255, 255, 255);
     SDL_SetTextureAlphaMod(clipLayerTex, 255);
     SDL_RenderGeometry(ren, clipLayerTex, verts.data(), (int)verts.size(), idx.data(), (int)idx.size());
+}
+
+static void endClipLayerRounded(SDL_Texture* prevTarget, bool hadClip, const SDL_Rect& oldClip,
+                                int x, int y, int w, int h, float radPx, float alpha = 1.f) {
+    SDL_SetRenderTarget(ren, prevTarget);
+    if (hadClip) SDL_SetRenderClipRect(ren, &oldClip);
+    else SDL_SetRenderClipRect(ren, nullptr);
+    compositeClipLayerRounded(x, y, w, h, radPx, alpha);
 }
 struct TM { float w = 0; int asc = 0, desc = 0; };
 static Role devaOf(Role r) { return roleBold(r) ? RL_DEVA_BOLD : RL_DEVA; }
@@ -688,7 +783,6 @@ static unordered_map<string, HbShaped> gHbShapeCache;
 static const HbShaped& hbShape(Role dr, int px, const string& s) {
     char hk[24]; snprintf(hk, sizeof hk, "%d|%d|", (int)dr, px); string key = string(hk) + s;
     auto it = gHbShapeCache.find(key); if (it != gHbShapeCache.end()) return it->second;
-    if (gHbShapeCache.size() > 20000) gHbShapeCache.clear();
     HbShaped out; vector<uint32_t> u = utf8Decode(s); out.ncp = (int)u.size(); HbFace* f = hbFaceFor(dr, px);
     if (f && !u.empty()) {
         // Bare Hindi keycap matras have no base glyph: shape them as Common without
@@ -738,7 +832,7 @@ static const HbShaped& hbShape(Role dr, int px, const string& s) {
     }
     return gHbShapeCache[key] = out;
 }
-struct HbGlyphTex { SDL_Texture* t = nullptr; int w = 0, h = 0, left = 0, top = 0; vector<uint8_t> a; };
+struct HbGlyphTex { SDL_Texture* t = nullptr; int w = 0, h = 0, left = 0, top = 0; };
 static unordered_map<uint64_t, HbGlyphTex> gHbGlyph;
 static HbGlyphTex& hbGlyphTex(Role dr, int px, uint32_t gid) {
     uint64_t key = ((uint64_t)(dr == RL_DEVA_BOLD ? 1 : 0) << 62) | ((uint64_t)(uint32_t)px << 32) | gid;
@@ -749,7 +843,6 @@ static HbGlyphTex& hbGlyphTex(Role dr, int px, uint32_t gid) {
         FT_GlyphSlot sl = f->ft->glyph; FT_Bitmap& bm = sl->bitmap;
         e.left = sl->bitmap_left; e.top = sl->bitmap_top; e.w = (int)bm.width; e.h = (int)bm.rows;
         if (e.w > 0 && e.h > 0) {
-            e.a.assign((size_t)e.w * e.h, 0);
             SDL_Surface* sf = SDL_CreateSurface(e.w, e.h, SDL_PIXELFORMAT_RGBA32);
             if (sf) {
                 for (int y = 0; y < e.h; y++) {
@@ -758,7 +851,6 @@ static HbGlyphTex& hbGlyphTex(Role dr, int px, uint32_t gid) {
                     for (int x = 0; x < e.w; x++) {
                         Uint8 a = (bm.pixel_mode == FT_PIXEL_MODE_MONO) ? (((row[x >> 3] >> (7 - (x & 7))) & 1) ? 255 : 0) : row[x];
                         d[x * 4] = 255; d[x * 4 + 1] = 255; d[x * 4 + 2] = 255; d[x * 4 + 3] = a;
-                        e.a[(size_t)y * e.w + x] = a;
                     }
                 }
                 e.t = SDL_CreateTextureFromSurface(ren, sf);
@@ -795,8 +887,23 @@ static void hbClearPieces() {
 }
 struct HbBmp { int left = 0, top = 0, w = 0, h = 0; vector<uint8_t> a; };
 static HbBmp hbBmpOf(Role dr, int px, uint32_t gid) {
-    HbGlyphTex& e = hbGlyphTex(dr, px, gid);
-    HbBmp b; b.left = e.left; b.top = e.top; b.w = e.w; b.h = e.h; b.a = e.a;
+    // Rasterize on demand on gHbPieces cache miss so gHbGlyph does not retain CPU bitmaps after GPU upload.
+    HbBmp b;
+    HbFace* f = hbFaceFor(dr, px);
+    if (f && FT_Load_Glyph(f->ft, gid, FT_LOAD_RENDER | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) == 0) {
+        FT_GlyphSlot sl = f->ft->glyph; FT_Bitmap& bm = sl->bitmap;
+        b.left = sl->bitmap_left; b.top = sl->bitmap_top; b.w = (int)bm.width; b.h = (int)bm.rows;
+        if (b.w > 0 && b.h > 0) {
+            b.a.assign((size_t)b.w * b.h, 0);
+            for (int y = 0; y < b.h; y++) {
+                const Uint8* row = bm.buffer + (ptrdiff_t)y * bm.pitch;
+                for (int x = 0; x < b.w; x++) {
+                    Uint8 a = (bm.pixel_mode == FT_PIXEL_MODE_MONO) ? (((row[x >> 3] >> (7 - (x & 7))) & 1) ? 255 : 0) : row[x];
+                    b.a[(size_t)y * b.w + x] = a;
+                }
+            }
+        }
+    }
     return b;
 }
 static const HbPieces& hbPieces(Role dr, int px, const HbGlyph& g, const vector<uint32_t>& cps) {
@@ -812,7 +919,7 @@ static const HbPieces& hbPieces(Role dr, int px, const HbGlyph& g, const vector<
         vector<vector<Pg>> pre((size_t)n);
         for (int k = 1; k <= n; k++) {
             string ps; for (int i = 0; i < k; i++) ps += utf8Encode(cps[g.cpA + i]);
-            const HbShaped sp = hbShape(dr, px, ps);
+            const HbShaped& sp = hbShape(dr, px, ps);
             for (const HbGlyph& pg : sp.g) {
                 Pg q; q.b = hbBmpOf(dr, px, pg.gid);
                 q.x = ((pg.x + 32) >> 6) + q.b.left; q.y = -(((pg.y + 32) >> 6) + q.b.top);
@@ -892,13 +999,27 @@ static TM measureText(const string& s, Role role, int px, float ls = 0) {
 }
 static int lineHpx(const string& s, Role role, int px) { TM m = measureText(s, role, px); return m.asc + m.desc; }
 
-struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; };
+struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; TTF_Font* font = nullptr; };
 static unordered_map<string, TextTex> textCache;
+static void evictTextForFont(TTF_Font* oldFont) {
+    if (!oldFont) return;
+    for (auto it = textCache.begin(); it != textCache.end();) {
+        if (it->second.font == oldFont) {
+            if (it->second.t) SDL_DestroyTexture(it->second.t);
+            it = textCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+static void trimFrameCaches() {
+    if (gHbShapeCache.size() > 20000) gHbShapeCache.clear();
+}
 static TextTex& textTex(TTF_Font* f, const string& s) {
     char hk[40]; snprintf(hk, sizeof hk, "%p|", (void*)f); string key = hk + s;
     auto it = textCache.find(key); if (it != textCache.end()) return it->second;
     if (textCache.size() > 4000) { for (auto& kv : textCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t); textCache.clear(); }
-    TextTex tt; SDL_Color white{255, 255, 255, 255};
+    TextTex tt; tt.font = f; SDL_Color white{255, 255, 255, 255};
     SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, white);
     if (sf) {
         tt.t = SDL_CreateTextureFromSurface(ren, sf); tt.w = sf->w; tt.h = sf->h; SDL_DestroySurface(sf);
@@ -930,7 +1051,14 @@ static float drawText(const string& s, float x, float y, Role role, int px, Col 
     return cx - x;
 }
 static int fitPx(const string& s, Role role, int px, float maxW, float minScale) {
-    int p = px, mn = max(1, (int)ceilf(px * minScale));
+    if (s.empty() || px <= 1) return max(1, px);
+    int mn = max(1, (int)ceilf(px * minScale));
+    if (px <= mn) return px;
+    float w0 = measureText(s, role, px).w;
+    if (w0 <= maxW || w0 <= 0.f) return px;
+    if (maxW <= 0.f) return mn;
+    // Jump directly to linear estimate to avoid opening a TTF_Font at every intermediate pixel size.
+    int p = max(mn, min(px - 1, (int)floorf((float)px * (maxW / w0))));
     while (p > mn && measureText(s, role, p).w > maxW) p--;
     return p;
 }
@@ -1093,36 +1221,154 @@ static const float TUT_ICON = 28;
 static vector<string> chapterTokens(const Chapter& ch) { return parseLetters(ch.letters); }
 static float tutBlockH() { return TUT_ICON + 1 + lineHdp("Tutorial", RL_INTER_SEMI, 9); }
 static float tutW() { return max(TUT_ICON, textWdp("Tutorial", RL_INTER_SEMI, 9)); }
-static float chapterTextH(const Chapter& ch) { return lineHdp("CHAPTER 1", RL_SYS, 10) + 1 + lineHdp(ch.title, RL_INTER_BOLD, 15); }
+static vector<string> wrapLinesDp(const string& s, Role role, float sp, float maxW) {
+    vector<string> lines;
+    if (s.empty()) { lines.push_back(""); return lines; }
+    if (maxW <= 0.f || textWdp(s, role, sp) <= maxW) { lines.push_back(s); return lines; }
+    string cur;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        while (i < n && s[i] == ' ') i++;
+        if (i >= n) break;
+        size_t j = i;
+        while (j < n && s[j] != ' ') j++;
+        string word = s.substr(i, j - i);
+        string cand = cur.empty() ? word : (cur + " " + word);
+        if (!cur.empty() && textWdp(cand, role, sp) > maxW) {
+            lines.push_back(cur);
+            cur = std::move(word);
+        } else {
+            cur = std::move(cand);
+        }
+        i = j;
+    }
+    if (!cur.empty()) lines.push_back(std::move(cur));
+    if (lines.empty()) lines.push_back(s);
+    return lines;
+}
+static vector<string> chapterTitleLines(const Chapter& ch, float iw) {
+    float maxTitleW = max(40.f, iw - tutW() - 10.f);
+    return wrapLinesDp(ch.title, RL_INTER_BOLD, 15, maxTitleW);
+}
+static float chapterTextH(const Chapter& ch, float iw) {
+    float labelLH = lineHdp("CHAPTER 1", RL_SYS, 10);
+    float titleLH = lineHdp(ch.title, RL_INTER_BOLD, 15);
+    size_t nl = max<size_t>(1, chapterTitleLines(ch, iw).size());
+    return labelLH + 1 + nl * titleLH + (nl > 1 ? (nl - 1) * 1.f : 0.f);
+}
 static string chapterTokenLine(const Chapter& ch) {
     string s; for (auto& t : chapterTokens(ch)) s += displayToken(t) + " "; return s;
 }
-static float chapterBoxH(const Chapter& ch) { return 10 + lineHdp(chapterTokenLine(ch), RL_INTER_SEMI, 13); }
-static float chapterRowH(const Chapter& ch) { return max(chapterTextH(ch), tutBlockH()); }
-static float chapterContentH(const Chapter& ch) { return chapterRowH(ch) + 6 + chapterBoxH(ch); }
-static float tutTopOffset(const Chapter& ch) { return (chapterRowH(ch) - tutBlockH()) / 2; }
-static float chapterCardH(const Chapter& ch, float cardW) { (void)cardW; return 3 + 20 + chapterContentH(ch); }
+struct ChTokenLayout {
+    int fpx = 13;
+    vector<string> tx;
+    vector<vector<int>> rows;
+    float rowH = 0;
+    float boxH = 0;
+    float availPx = 0;
+};
+static ChTokenLayout layoutChapterTokens(const Chapter& ch, float iw) {
+    ChTokenLayout L;
+    vector<string> tk = chapterTokens(ch);
+    int n = (int)tk.size();
+    L.tx.reserve(tk.size());
+    for (auto& t : tk) L.tx.push_back(displayToken(t));
+    int basePx = PX(13), minPx = max(1, (int)ceilf(basePx * 0.55f));
+    L.availPx = max(20.f, D(iw - 22));
+    if (n == 0) {
+        L.fpx = basePx;
+        L.rowH = lineHdp("a", RL_INTER_SEMI, 13);
+        L.boxH = 10.f + L.rowH;
+        return L;
+    }
+    auto totalAt = [&](int p) { float s = 0; for (auto& t : L.tx) s += measureText(t, RL_INTER_SEMI, p).w; return s; };
+    const float minGapPx = D(5), allGaps = minGapPx * max(0, n - 1);
+    int fpx = basePx;
+    float sw = totalAt(basePx);
+    if (sw + allGaps > L.availPx && sw > 0.f) {
+        float textAvail = L.availPx - allGaps;
+        if (textAvail > 0.f) {
+            int est = (int)floorf((float)basePx * (textAvail / sw));
+            fpx = max(minPx, min(basePx, est));
+            sw = totalAt(fpx);
+            while (fpx > minPx && sw + allGaps > L.availPx) { fpx--; sw = totalAt(fpx); }
+        } else {
+            fpx = minPx;
+            sw = totalAt(fpx);
+        }
+    }
+    L.fpx = fpx;
+    if (sw + allGaps <= L.availPx || n == 1) {
+        vector<int> row; row.reserve(n);
+        for (int i = 0; i < n; i++) row.push_back(i);
+        L.rows.push_back(std::move(row));
+    } else {
+        int wrapPx = max(PX(10), minPx);
+        L.fpx = wrapPx;
+        vector<int> row; float rw = 0.f;
+        for (int i = 0; i < n; i++) {
+            float tw = measureText(L.tx[i], RL_INTER_SEMI, wrapPx).w;
+            float add = row.empty() ? tw : (minGapPx + tw);
+            if (!row.empty() && rw + add > L.availPx) {
+                L.rows.push_back(std::move(row));
+                row.clear(); row.push_back(i); rw = tw;
+            } else {
+                row.push_back(i); rw += add;
+            }
+        }
+        if (!row.empty()) L.rows.push_back(std::move(row));
+    }
+    L.rowH = (float)lineHpx(chapterTokenLine(ch), RL_INTER_SEMI, L.fpx) / dp;
+    int nr = (int)L.rows.size();
+    L.boxH = 10.f + nr * L.rowH + (nr > 1 ? (nr - 1) * 4.f : 0.f);
+    return L;
+}
+static float chapterBoxH(const Chapter& ch, float iw) { return layoutChapterTokens(ch, iw).boxH; }
+static float chapterRowH(const Chapter& ch, float iw) { return max(chapterTextH(ch, iw), tutBlockH()); }
+static float chapterContentH(const Chapter& ch, float iw) { return chapterRowH(ch, iw) + 6 + chapterBoxH(ch, iw); }
+static float tutTopOffset(const Chapter& ch, float iw) { return (chapterRowH(ch, iw) - tutBlockH()) / 2; }
+static float chapterCardH(const Chapter& ch, float cardW) {
+    float iw = max(60.f, cardW - 27.f);
+    return 3 + 20 + chapterContentH(ch, iw);
+}
 
 static void drawChapterStatic(const Chapter& ch, float x, float y, float iw) {
-    float labelLH = lineHdp("CHAPTER 1", RL_SYS, 10), textH = chapterTextH(ch), boxH = chapterBoxH(ch);
-    float tw = tutW(), rowH = chapterRowH(ch), ty = y + (rowH - textH) / 2;
+    ChTokenLayout tok = layoutChapterTokens(ch, iw);
+    float labelLH = lineHdp("CHAPTER 1", RL_SYS, 10), titleLH = lineHdp(ch.title, RL_INTER_BOLD, 15);
+    vector<string> tLines = chapterTitleLines(ch, iw);
+    float textH = labelLH + 1 + max<size_t>(1, tLines.size()) * titleLH + (tLines.size() > 1 ? (tLines.size() - 1) * 1.f : 0.f);
+    float boxH = tok.boxH;
+    float tw = tutW(), rowH = max(textH, tutBlockH()), ty = y + (rowH - textH) / 2;
     drawTextDp("CHAPTER " + std::to_string(ch.n), x, ty, RL_SYS, 10, HEX(0x8a96a0), 0.6f);
-    drawTextDp(ch.title, x, ty + labelLH + 1, RL_INTER_BOLD, 15, HEX(0x1A5276));
-    drawTextCenterDp("Tutorial", x + iw - tw / 2, y + tutTopOffset(ch) + TUT_ICON + 1,
+    float lyy = ty + labelLH + 1;
+    for (size_t li = 0; li < tLines.size(); li++) {
+        drawTextDp(tLines[li], x, lyy, RL_INTER_BOLD, 15, HEX(0x1A5276));
+        lyy += titleLH + 1;
+    }
+    drawTextCenterDp("Tutorial", x + iw - tw / 2, y + (rowH - tutBlockH()) / 2 + TUT_ICON + 1,
                      lineHdp("Tutorial", RL_INTER_SEMI, 9), RL_INTER_SEMI, 9, HEX(0x6b7782));
     float by = y + rowH + 6;
     FRR(x, by, iw, boxH, 9, HEX(0x1A5276, 0.055f));
-    vector<string> tk = chapterTokens(ch); int n = (int)tk.size(); if (n == 0) return;
-    vector<string> tx; for (auto& t : tk) tx.push_back(displayToken(t));
-    auto total = [&](int p) { float s = 0; for (auto& t : tx) s += measureText(t, RL_INTER_SEMI, p).w; return s; };
-    const float availPx = D(iw - 22); int fpx = PX(13), minPx = max(1, (int)ceilf(fpx * 0.55f));
-    while (fpx > minPx && total(fpx) + D(5) * (n - 1) > availPx) fpx--;
-    float sw = total(fpx), gap = n > 1 ? clampf((availPx - sw) / (n - 1), D(5), D(30)) : 0;
-    float tot = sw + gap * (n - 1), cx = D(x + iw / 2) - tot / 2;
-    for (int k = 0; k < n; k++) {
-        TM m = measureText(tx[k], RL_INTER_SEMI, fpx);
-        drawText(tx[k], cx, D(by + boxH / 2) - (m.asc + m.desc) / 2.f, RL_INTER_SEMI, fpx, HEX(0x2C3E50));
-        cx += m.w + gap;
+    if (tok.rows.empty()) return;
+    const bool multi = tok.rows.size() > 1;
+    for (size_t ri = 0; ri < tok.rows.size(); ri++) {
+        const auto& row = tok.rows[ri];
+        int rn = (int)row.size();
+        float rowW = 0.f;
+        for (int idx : row) rowW += measureText(tok.tx[idx], RL_INTER_SEMI, tok.fpx).w;
+        float gap = 0.f;
+        if (rn > 1) {
+            gap = multi ? min(D(8), max(D(5), (tok.availPx - rowW) / (rn - 1)))
+                        : clampf((tok.availPx - rowW) / (rn - 1), D(5), D(30));
+        }
+        float tot = rowW + gap * max(0, rn - 1);
+        float cx = D(x + iw / 2) - tot / 2;
+        float cy = D(by + 5.f + ri * (tok.rowH + 4.f) + tok.rowH * 0.5f);
+        for (int idx : row) {
+            TM m = measureText(tok.tx[idx], RL_INTER_SEMI, tok.fpx);
+            drawText(tok.tx[idx], cx, cy - (m.asc + m.desc) / 2.f, RL_INTER_SEMI, tok.fpx, HEX(0x2C3E50));
+            cx += m.w + gap;
+        }
     }
 }
 
@@ -1138,7 +1384,7 @@ static CardLayer* cardLayer(const Chapter& ch, bool hi, float iw, bool allowBuil
     auto it = cardLayers.find(key);
     if (it != cardLayers.end()) return it->second.t ? &it->second : nullptr;
     if (!allowBuild) return nullptr;
-    CardLayer L; L.w = max(2, iround(D(iw))); L.h = max(2, iround(D(chapterContentH(ch))));
+    CardLayer L; L.w = max(2, iround(D(iw))); L.h = max(2, iround(D(chapterContentH(ch, iw))));
     L.t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, L.w, L.h);
     if (L.t) {
         SDL_Texture* prev = SDL_GetRenderTarget(ren);
@@ -1221,21 +1467,22 @@ static void drawMenu(Uint32 now) {
     const float padTop = INSET_TOP_DP + 10;
     const float rowH = 34.f;
     const float navH = padTop + rowH + 8;
+    const float backX = landscapeMenu ? max(16.f, cX) : 16.f;
     {
         gAlpha = isPressed(ID_BACK) ? 0.6f : 1.f;
-        drawTextCenterDp("\xE2\x80\xB9", 16 + 18, padTop + 1, 32, RL_INTER_SEMI, 28, WHITE);
+        drawTextCenterDp("\xE2\x80\xB9", backX + 18, padTop + 1, 32, RL_INTER_SEMI, 28, WHITE);
         gAlpha = 1.f;
-        addHit(ID_BACK, 16 - 10, padTop - 8, 36 + 20, 36 + 16);
+        addHit(ID_BACK, backX - 10, padTop - 8, 36 + 20, 36 + 16);
     }
     {
-        float x0 = 16 + 36, x1 = W - 16 - 36;
+        float x0 = backX + 36, x1 = (landscapeMenu ? min(W - 16.f, cX + cW) : (W - 16.f)) - 36;
         drawTextCenterDp("Learn Typing", (x0 + x1) / 2, padTop, rowH, RL_INTER_BOLD, 17, WHITE);
     }
 
     // Control card
     const float cY = navH;
-    const float tbLH = lineHdp("Character Practice", RL_INTER_SEMI, 13), tbH = 18 + tbLH, trH = 8 + tbH;
-    const float lbLH = lineHdp("English", RL_INTER_SEMI, 12), lbH = 12 + lbLH, lrH = 6 + lbH;
+    const float tbLH = lineHdp("Character Practice", RL_INTER_SEMI, 13), tbH = max(42.f, 18 + tbLH), trH = 8 + tbH;
+    const float lbLH = lineHdp("English", RL_INTER_SEMI, 12), lbH = max(40.f, 12 + lbLH), lrH = 6 + lbH;
     const float cH = 2 + 24 + trH + 10 + lrH;
     SHAD(cX, cY, cW, cH, 18, 0, 4, 12, RGBA(0, 0, 0, 0.12f));
     FRR(cX, cY, cW, cH, 18, RGBA(255, 255, 255, 0.88f));
@@ -1280,7 +1527,10 @@ static void drawMenu(Uint32 now) {
     // Footer geometry computed first so ScrollView takes all remaining height cleanly
     const float padBot = INSET_BOTTOM_DP + 12, padTopF = 10, pv = 12;
     const float sLH = lineHdp("Start Lesson", RL_INTER_BOLD, 16);
-    const float btnH = 2 * pv + sLH, fH = padTopF + btnH + padBot, fy = H - fH;
+    const float btnH = max(44.f, 2 * pv + sLH), fH = padTopF + btnH + padBot, fy = H - fH;
+    const bool toastActive = (now < noticeUntil && !noticeMsg.empty());
+    const float toastH = toastActive ? 28.f : 0.f;
+    const float toastGap = toastActive ? 8.f : 0.f;
 
     // Content card (ScrollView)
     const float bX = cX, bY = cY + cH + 10, bW = cW;
@@ -1300,8 +1550,8 @@ static void drawMenu(Uint32 now) {
         size_t rows = (wordSets.size() + wordCols - 1) / wordCols;
         contentH += rows * tileH + (rows > 0 ? (rows - 1) * 10 : 0);
     }
-    const float avail = max(40.f, fy - bY - 10.f);
-    const float maxH = landscapeMenu ? avail : min(0.55f * H, avail);
+    const float avail = max(40.f, fy - bY - 10.f - toastH - toastGap);
+    const float maxH = avail;
     const float bH = max(0.f, min(contentH + 2, maxH)), vpH = max(0.f, bH - 2), maxScroll = max(0.f, contentH - vpH);
     gMaxScroll = maxScroll;
     scrollY = clampf(scrollY, -140.f, maxScroll + 140.f);
@@ -1309,114 +1559,175 @@ static void drawMenu(Uint32 now) {
 
     vpPx = {iround(D(bX + 1)), iround(D(bY + 1)), iround(D(bW - 2)), iround(D(vpH))};
     vpValid = vpPx.w > 0 && vpPx.h > 0;
-    SHAD(bX, bY, bW, bH, 22, 0, 6, 16, RGBA(0, 0, 0, 0.1f));
-    SDL_Texture* prevT = nullptr; bool hadC = false; SDL_Rect oldC{0, 0, 0, 0};
-    int clX = 0, clY = 0, clW = 0, clH = 0;
-    bool usingLayer = vpValid && beginClipLayer(bX + 1, bY + 1, bW - 2, vpH, prevT, hadC, oldC, clX, clY, clW, clH);
-    float ox = usingLayer ? (bX + 1) : 0.f;
-    float oy = usingLayer ? (bY + 1) : 0.f;
-    if (usingLayer) {
-        // Fill ScrollView surface inside the offscreen target so rounded corners clip both
-        // the translucent panel fill and scrolled cards together without double-blending.
-        FRECT(0, 0, bW - 2, vpH, RGBA(255, 255, 255, 0.95f));
+    const float sY = roundf(scrollY * dp) / dp;
+    const float vis = maxScroll > 0 ? clampf((lastScrollT + 900.f - now) / 300.f, 0, 1) : 0.f;
+    bool menuAnim = (vis > 0.01f && vis < 0.99f);
+    uint64_t menuSig = 1469598103934665603ULL;
+    auto mixMenu = [&](uint64_t v) { menuSig ^= v; menuSig *= 1099511628211ULL; };
+    mixMenu(modeWord ? 1 : 0); mixMenu(hindi ? 1 : 0); mixMenu(landscapeMenu ? 1 : 0);
+    mixMenu((uint64_t)wordCols); mixMenu((uint64_t)(selChapter + 1));
+    mixMenu((uint64_t)vpPx.w); mixMenu((uint64_t)vpPx.h);
+    mixMenu((uint64_t)iround(dp * 1000.f)); mixMenu((uint64_t)(int64_t)iround(D(sY)));
+    mixMenu((uint64_t)(maxScroll > 0 ? 1 : 0)); mixMenu((uint64_t)iround(vis * 255.f));
+    mixMenu((uint64_t)iround(D(bW - 2))); mixMenu((uint64_t)iround(D(vpH)));
+    mixMenu((uint64_t)iround(D(contentH)));
+
+    // Always register hits and advance animations before deciding whether to reuse clipLayerTex.
+    const float cardX = bX + 1 + 14, cardW = bW - 2 - 28, listY0 = bY + 1 + 14 - sY;
+    if (!modeWord) {
+        float y = listY0;
+        for (size_t idx = 0; idx < chapters.size(); idx++) {
+            const Chapter& ch = chapters[idx];
+            float h = cardHs[idx];
+            if (!animMounted.count(ch.n)) { animMounted.insert(ch.n); animStart[ch.n] = now + (Uint32)(idx * 65); }
+            float p = now >= animStart[ch.n] ? easeOut((now - animStart[ch.n]) / 360.f) : 0.f;
+            addHit(ID_CHAPTER + (int)idx, cardX, y, cardW, h, true);
+            float ix = cardX + 13.5f, iw = cardW - 27, cy0 = y + 11.5f, tw = tutW(), tTop = tutTopOffset(ch, iw);
+            addHit(ID_TUT + (int)idx, ix + iw - tw - 8, cy0 + tTop - 7, tw + 16, tutBlockH() + 14, true);
+            if (y + h > bY && y < bY + 1 + vpH) {
+                float sa = selAnim[min<size_t>(idx, 15)];
+                if (p < 0.999f || (sa > 0.001f && sa < 0.999f) ||
+                    pressOf(ID_CHAPTER + (int)idx) > 0.001f || pressOf(ID_TUT + (int)idx) > 0.001f)
+                    menuAnim = true;
+                mixMenu((uint64_t)(idx + 1));
+                mixMenu((uint64_t)(sa > 0.5f ? 1 : 0));
+            }
+            y += h + 8;
+        }
     } else {
-        FRR(bX, bY, bW, bH, 22, RGBA(255, 255, 255, 0.95f));
-        clipDp(bX + 1, bY + 1, bW - 2, vpH);
-    }
-    {
-        float sY = roundf(scrollY * dp) / dp;
-        float cardX = bX + 1 + 14, cardW = bW - 2 - 28, y = bY + 1 + 14 - sY;
-        if (!modeWord) {
-            for (size_t idx = 0; idx < chapters.size(); idx++) {
-                const Chapter& ch = chapters[idx];
-                float h = cardHs[idx];
-                if (!animMounted.count(ch.n)) { animMounted.insert(ch.n); animStart[ch.n] = now + (Uint32)(idx * 65); }
-                float p = now >= animStart[ch.n] ? easeOut((now - animStart[ch.n]) / 360.f) : 0.f;
-                addHit(ID_CHAPTER + (int)idx, cardX, y, cardW, h, true);
-                float ix = cardX + 13.5f, iw = cardW - 27, cy0 = y + 11.5f, tw = tutW(), tTop = tutTopOffset(ch);
-                addHit(ID_TUT + (int)idx, ix + iw - tw - 8, cy0 + tTop - 7, tw + 16, tutBlockH() + 14, true);
-                if (y + h > bY && y < bY + 1 + vpH) {
-                    float dy = (1 - p) * 20;
-                    gAlpha = p * (1.f - 0.05f * pressOf(ID_CHAPTER + (int)idx));
-                    float yy = y + dy;
-                    float sa = selAnim[min<size_t>(idx, 15)];
-                    float sx = cardX - ox, sy = yy - oy, six = ix - ox, scy = sy + 11.5f;
-                    SHAD(sx, sy, cardW, h, 13, 0, 2, 6, RGBA(0, 0, 0, 0.07f * (1.f - 0.6f * sa)));
-                    if (sa > 0.01f) { float g0 = gAlpha; gAlpha *= sa; SHAD(sx, sy, cardW, h, 13, 0, 6, 16, HEX(0x1A5276, 0.30f)); gAlpha = g0; }
-                    FRR(sx, sy, cardW, h, 13, lerpCol(HEX(0xffffff), HEX(0xDCEEFB), sa));
-                    CardLayer* L = cardLayer(ch, hindi, iw, true);
-                    if (L) { SDL_Rect d{iround(D(six)), iround(D(scy)), L->w, L->h}; drawPremultTexture(L->t, d, gAlpha); }
-                    else drawChapterStatic(ch, six, scy, iw);
-                    RING(sx, sy, cardW, h, 13, lerpf(1.5f, 2.2f, sa), lerpCol(HEX(0xe9edf0), NAVY, sa));
-                    {
-                        gQuant = true;
-                        float ps = 1.f - 0.10f * pressOf(ID_TUT + (int)idx);
-                        float s = TUT_ICON * ps, bx = six + iw - tw / 2 - s / 2, by = scy + tTop + (TUT_ICON - s) / 2;
-                        FRR(bx, by, s, s, 10, HEX(0xFF3838));
-                        FRR(bx + 1, by + 1, s - 2, s * 0.46f, 9, RGBA(255, 255, 255, 0.09f));
-                        float tw2 = s * 0.40f, th2 = s * 0.44f;
-                        drawShape(SH_PLAY, D(bx + s / 2 - tw2 / 2 + s * 0.03f), D(by + s / 2 - th2 / 2), D(tw2), D(th2), 0, WHITE);
-                        gQuant = false;
-                    }
-                    gAlpha = 1;
-                }
-                y += h + 8;
+        float tileW = (wordCols == 2) ? (cardW - wordColGap) * 0.5f : cardW;
+        for (size_t i = 0; i < wordSets.size(); i++) {
+            const WordSet& s = wordSets[i];
+            bool on = checkedSets.count(s.id) > 0;
+            int tk = 500 + (int)i;
+            if (!tileMounted.count(tk)) { tileMounted.insert(tk); animStart[tk] = now + (Uint32)(i * 55); }
+            float p = now >= animStart[tk] ? easeOut((now - animStart[tk]) / 280.f) : 0.f;
+            float& caRef = chkAnim[min<size_t>(i, 15)];
+            float tgt = on ? 1.f : 0.f;
+            caRef += (tgt - caRef) * min(1.f, gDt * 16.f);
+            if (fabsf(tgt - caRef) <= 0.01f) caRef = tgt;
+            size_t col = i % wordCols, row = i / wordCols;
+            float tx = cardX + col * (tileW + wordColGap);
+            float ty = listY0 + row * (tileH + 10);
+            if (ty + tileH > bY && ty < bY + 1 + vpH) {
+                if (p < 0.999f || (caRef > 0.001f && caRef < 0.999f)) menuAnim = true;
+                mixMenu(((uint64_t)(i + 1) << 1) | (on ? 1ULL : 0ULL));
             }
-        } else {
-            float tileW = (wordCols == 2) ? (cardW - wordColGap) * 0.5f : cardW;
-            for (size_t i = 0; i < wordSets.size(); i++) {
-                const WordSet& s = wordSets[i];
-                bool on = checkedSets.count(s.id) > 0;
-                int tk = 500 + (int)i;
-                if (!tileMounted.count(tk)) { tileMounted.insert(tk); animStart[tk] = now + (Uint32)(i * 55); }
-                float p = now >= animStart[tk] ? easeOut((now - animStart[tk]) / 280.f) : 0.f;
-                float ca = chkAnim[min<size_t>(i, 15)];
-                {
-                    float k = min(1.f, gDt * 16.f);
-                    chkAnim[min<size_t>(i, 15)] += ((on ? 1.f : 0.f) - ca) * k;
-                    if (fabsf((on ? 1.f : 0.f) - ca) <= 0.01f) chkAnim[min<size_t>(i, 15)] = on ? 1.f : 0.f;
-                }
-                size_t col = i % wordCols;
-                size_t row = i / wordCols;
-                float tx = cardX + col * (tileW + wordColGap);
-                float ty = y + row * (tileH + 10);
-                if (ty + tileH > bY && ty < bY + 1 + vpH) {
-                    gAlpha = p;
-                    float stx = tx - ox, yy = ty + (1 - p) * 14 - oy;
-                    FRR(stx, yy, tileW, tileH, 12, on ? RGBA(26, 82, 118, 0.08f) : RGBA(26, 82, 118, 0.04f));
-                    RING(stx, yy, tileW, tileH, 12, 1, on ? RGBA(26, 82, 118, 0.25f) : RGBA(26, 82, 118, 0.09f));
-                    float cbx = stx + 1 + 14, cby = yy + tileH / 2 - 11;
-                    FRR(cbx, cby, 22, 22, 5, HEX(0x1A5276, ca));
-                    RING(cbx, cby, 22, 22, 5, 2, lerpCol(HEX(0xbbbbbb), NAVY, ca));
-                    if (ca > 0.02f) {
-                        float sz = 11 * (0.6f + 0.4f * ca);
-                        gAlpha = p * ca;
-                        drawShape(SH_CHECK, D(cbx + 11 - sz / 2), D(cby + 11 - sz / 2), D(sz), D(sz), D(2.0f), WHITE);
-                        gAlpha = p;
-                    }
-                    drawTextDp(s.label, cbx + 22 + 12, yy, RL_INTER_MED, 14, HEX(0x333333), 0, tileH);
-                    gAlpha = 1;
-                }
-                addHit(ID_TILE + (int)i, tx, ty, tileW, tileH, true);
-            }
+            addHit(ID_TILE + (int)i, tx, ty, tileW, tileH, true);
         }
     }
-    if (maxScroll > 0) {
-        float fadeTop = clampf(scrollY / 24.f, 0, 1), fadeBot = clampf((maxScroll - scrollY) / 24.f, 0, 1);
-        float fx0 = usingLayer ? 0.f : (bX + 21), fy0 = usingLayer ? 0.f : (bY + 1), fw0 = usingLayer ? (bW - 2) : (bW - 42);
-        drawFadeV(fx0, fy0, fw0, 24, RGBA(245, 248, 246, 0.96f * fadeTop), true);
-        drawFadeV(fx0, fy0 + vpH - 24, fw0, 24, RGBA(245, 248, 246, 0.96f * fadeBot), false);
-        float vis = clampf((lastScrollT + 900.f - now) / 300.f, 0, 1);
-        float th = max(36.f, vpH * vpH / contentH), ty = bY + 1 + 6 + clampf(scrollY / maxScroll, 0, 1) * (vpH - 12 - th);
-        if (vis > 0.01f) FRR((bX + bW - 1 - 7) - ox, ty - oy, 3.5f, th, 1.75f, RGBA(26, 82, 118, 0.35f * vis));
+
+    SHAD(bX, bY, bW, bH, 22, 0, 6, 16, RGBA(0, 0, 0, 0.1f));
+    const int mClX = iround(D(bX + 1)), mClY = iround(D(bY + 1));
+    const int mClW = max(1, iround(D(bX + 1 + bW - 2)) - mClX);
+    const int mClH = max(1, iround(D(bY + 1 + vpH)) - mClY);
+    const bool reuseMenuLayer = vpValid && !menuAnim && clipLayerTex && clipLayerRen == ren &&
+                                clipLayerOwner == 1 && clipLayerSig == menuSig &&
+                                mClW <= clipLayerW && mClH <= clipLayerH;
+    if (reuseMenuLayer) {
+        compositeClipLayerRounded(mClX, mClY, mClW, mClH, D(21.f), 1.f);
+    } else {
+        SDL_Texture* prevT = nullptr; bool hadC = false; SDL_Rect oldC{0, 0, 0, 0};
+        int clX = 0, clY = 0, clW = 0, clH = 0;
+        bool usingLayer = vpValid && beginClipLayer(bX + 1, bY + 1, bW - 2, vpH, prevT, hadC, oldC, clX, clY, clW, clH);
+        float ox = usingLayer ? (bX + 1) : 0.f;
+        float oy = usingLayer ? (bY + 1) : 0.f;
+        if (usingLayer) {
+            // Fill ScrollView surface inside the offscreen target so rounded corners clip both
+            // the translucent panel fill and scrolled cards together without double-blending.
+            FRECT(0, 0, bW - 2, vpH, RGBA(255, 255, 255, 0.95f));
+        } else {
+            FRR(bX, bY, bW, bH, 22, RGBA(255, 255, 255, 0.95f));
+            clipDp(bX + 1, bY + 1, bW - 2, vpH);
+        }
+        {
+            float y = listY0;
+            if (!modeWord) {
+                for (size_t idx = 0; idx < chapters.size(); idx++) {
+                    const Chapter& ch = chapters[idx];
+                    float h = cardHs[idx];
+                    float p = now >= animStart[ch.n] ? easeOut((now - animStart[ch.n]) / 360.f) : 0.f;
+                    float ix = cardX + 13.5f, iw = cardW - 27, tw = tutW(), tTop = tutTopOffset(ch, iw);
+                    if (y + h > bY && y < bY + 1 + vpH) {
+                        float dy = (1 - p) * 20;
+                        gAlpha = p * (1.f - 0.05f * pressOf(ID_CHAPTER + (int)idx));
+                        float yy = y + dy;
+                        float sa = selAnim[min<size_t>(idx, 15)];
+                        float sx = cardX - ox, sy = yy - oy, six = ix - ox, scy = sy + 11.5f;
+                        SHAD(sx, sy, cardW, h, 13, 0, 2, 6, RGBA(0, 0, 0, 0.07f * (1.f - 0.6f * sa)));
+                        if (sa > 0.01f) { float g0 = gAlpha; gAlpha *= sa; SHAD(sx, sy, cardW, h, 13, 0, 6, 16, HEX(0x1A5276, 0.30f)); gAlpha = g0; }
+                        FRR(sx, sy, cardW, h, 13, lerpCol(HEX(0xffffff), HEX(0xDCEEFB), sa));
+                        CardLayer* L = cardLayer(ch, hindi, iw, true);
+                        if (L) { SDL_Rect d{iround(D(six)), iround(D(scy)), L->w, L->h}; drawPremultTexture(L->t, d, gAlpha); }
+                        else drawChapterStatic(ch, six, scy, iw);
+                        RING(sx, sy, cardW, h, 13, lerpf(1.5f, 2.2f, sa), lerpCol(HEX(0xe9edf0), NAVY, sa));
+                        {
+                            gQuant = true;
+                            float ps = 1.f - 0.10f * pressOf(ID_TUT + (int)idx);
+                            float s = TUT_ICON * ps, bx = six + iw - tw / 2 - s / 2, by = scy + tTop + (TUT_ICON - s) / 2;
+                            FRR(bx, by, s, s, 10, HEX(0xFF3838));
+                            FRR(bx + 1, by + 1, s - 2, s * 0.46f, 9, RGBA(255, 255, 255, 0.09f));
+                            float tw2 = s * 0.40f, th2 = s * 0.44f;
+                            drawShape(SH_PLAY, D(bx + s / 2 - tw2 / 2 + s * 0.03f), D(by + s / 2 - th2 / 2), D(tw2), D(th2), 0, WHITE);
+                            gQuant = false;
+                        }
+                        gAlpha = 1;
+                    }
+                    y += h + 8;
+                }
+            } else {
+                float tileW = (wordCols == 2) ? (cardW - wordColGap) * 0.5f : cardW;
+                for (size_t i = 0; i < wordSets.size(); i++) {
+                    const WordSet& s = wordSets[i];
+                    bool on = checkedSets.count(s.id) > 0;
+                    int tk = 500 + (int)i;
+                    float p = now >= animStart[tk] ? easeOut((now - animStart[tk]) / 280.f) : 0.f;
+                    float ca = chkAnim[min<size_t>(i, 15)];
+                    size_t col = i % wordCols, row = i / wordCols;
+                    float tx = cardX + col * (tileW + wordColGap);
+                    float ty = y + row * (tileH + 10);
+                    if (ty + tileH > bY && ty < bY + 1 + vpH) {
+                        gAlpha = p;
+                        float stx = tx - ox, yy = ty + (1 - p) * 14 - oy;
+                        FRR(stx, yy, tileW, tileH, 12, on ? RGBA(26, 82, 118, 0.08f) : RGBA(26, 82, 118, 0.04f));
+                        RING(stx, yy, tileW, tileH, 12, 1, on ? RGBA(26, 82, 118, 0.25f) : RGBA(26, 82, 118, 0.09f));
+                        float cbx = stx + 1 + 14, cby = yy + tileH / 2 - 11;
+                        FRR(cbx, cby, 22, 22, 5, HEX(0x1A5276, ca));
+                        RING(cbx, cby, 22, 22, 5, 2, lerpCol(HEX(0xbbbbbb), NAVY, ca));
+                        if (ca > 0.02f) {
+                            float sz = 11 * (0.6f + 0.4f * ca);
+                            gAlpha = p * ca;
+                            drawShape(SH_CHECK, D(cbx + 11 - sz / 2), D(cby + 11 - sz / 2), D(sz), D(sz), D(2.0f), WHITE);
+                            gAlpha = p;
+                        }
+                        drawTextDp(s.label, cbx + 22 + 12, yy, RL_INTER_MED, 14, HEX(0x333333), 0, tileH);
+                        gAlpha = 1;
+                    }
+                }
+            }
+        }
+        if (maxScroll > 0) {
+            float fadeTop = clampf(scrollY / 24.f, 0, 1), fadeBot = clampf((maxScroll - scrollY) / 24.f, 0, 1);
+            float fx0 = usingLayer ? 0.f : (bX + 21), fy0 = usingLayer ? 0.f : (bY + 1), fw0 = usingLayer ? (bW - 2) : (bW - 42);
+            drawFadeV(fx0, fy0, fw0, 24, RGBA(245, 248, 246, 0.96f * fadeTop), true);
+            drawFadeV(fx0, fy0 + vpH - 24, fw0, 24, RGBA(245, 248, 246, 0.96f * fadeBot), false);
+            float th = max(36.f, vpH * vpH / contentH), ty = bY + 1 + 6 + clampf(scrollY / maxScroll, 0, 1) * (vpH - 12 - th);
+            if (vis > 0.01f) FRR((bX + bW - 1 - 7) - ox, ty - oy, 3.5f, th, 1.75f, RGBA(26, 82, 118, 0.35f * vis));
+        }
+        if (usingLayer) {
+            endClipLayerRounded(prevT, hadC, oldC, clX, clY, clW, clH, D(21.f), 1.f);
+            clipLayerOwner = menuAnim ? 0 : 1;
+            clipLayerSig = menuSig;
+        } else {
+            clipOff();
+            clipLayerOwner = 0;
+        }
     }
-    if (usingLayer) endClipLayerRounded(prevT, hadC, oldC, clX, clY, clW, clH, D(21.f), 1.f);
-    else clipOff();
     RING(bX, bY, bW, bH, 22, 1, RGBA(255, 255, 255, 0.5f));
 
-    // Inline notice toast when needed (e.g., no word rows selected)
-    if (now < noticeUntil && !noticeMsg.empty()) {
-        float nw = min(cW, textWdp(noticeMsg, RL_INTER_SEMI, 12) + 28.f), nh = 28.f;
+    // Inline notice toast sits cleanly in the reserved gap between ScrollView and footer
+    if (toastActive) {
+        float nw = min(cW, textWdp(noticeMsg, RL_INTER_SEMI, 12) + 28.f), nh = toastH;
         float nx = (W - nw) * 0.5f, ny = fy - nh - 8.f;
         FRR(nx, ny, nw, nh, 14, HEX(0x111827, 0.9f));
         RING(nx, ny, nw, nh, 14, 1, HEX(0xF59E0B, 0.8f));
@@ -1515,6 +1826,10 @@ struct Sess {
     bool heatShift = false;
     int inspR = 2, inspC = 4;
     Uint32 lastKeyMs = 0;
+    int cachedCpsIdx = -1;
+    string cachedCpsStr;
+    vector<uint32_t> cachedCps;
+    bool cachedHasDeva = false;
 } S;
 
 struct SM {
@@ -1525,20 +1840,21 @@ static SM sessMetrics(bool word) {
     SM m;
     const bool portrait = surfW < surfH;
     if (portrait) {
-        // Unrotated portrait fallback: use the real portrait width/height and size the
-        // keyboard from the available width (the 4-row keypad is ~3:1 wide).
+        // Portrait layout keeps the keyboard full-width and taller; finger-guide hands stack below it.
         m.W = surfW / dp; m.H = surfH / dp;
-        m.topBarH = jsRound(clampf(m.W * 0.165f, 54.f, 76.f));
-        m.stripH = jsRound(min(m.W * 0.30f, m.H * 0.20f));
+        m.topBarH = jsRound(clampf(m.W * 0.145f, 50.f, 64.f));
+        m.stripH = jsRound(min(m.W * 0.25f, m.H * 0.18f));
         m.itemH = jsRound(m.stripH * 0.75f); m.itemFont = jsRound(m.itemH * 0.43f);
-        m.gapV = jsRound(clampf(m.W * 0.032f, 10.f, 20.f));
-        m.bottomM = jsRound(clampf(m.W * 0.045f, 12.f, 24.f));
-        m.kbSideM = jsRound(m.W * 0.035f);
+        m.gapV = jsRound(clampf(m.W * 0.032f, 10.f, 18.f));
+        m.bottomM = jsRound(clampf(m.W * 0.040f, 12.f, 20.f));
+        m.kbSideM = jsRound(clampf(m.W * 0.025f, 8.f, 16.f));
         const float kwFull = m.W - 2.f * m.kbSideM;
-        m.kbH = jsRound(kwFull * 0.345f);
+        const float availKbH = max(120.f, m.H - m.topBarH - m.stripH - m.gapV - m.bottomM);
+        const float maxKbFrac = availKbH < 280.f ? 0.52f : 0.46f;
+        m.kbH = jsRound(clampf(kwFull * 0.48f, 140.f, min(260.f, availKbH * maxKbFrac)));
         m.kbPadV = jsRound(m.kbH * 0.038f); m.kbPadH = jsRound(m.W * 0.007f);
         m.rowGap = max(3.f, jsRound(m.kbH * 0.016f)); m.keyRadius = jsRound(m.kbH * 0.038f);
-        m.keyFont = jsRound(m.kbH * 0.068f); m.itemGap = jsRound(m.W * 0.010f);
+        m.keyFont = max(10.f, jsRound(m.kbH * 0.072f)); m.itemGap = jsRound(m.W * 0.010f);
         m.charItemW = m.itemH + m.itemGap; m.wordItemW = jsRound(m.itemH * 2.1f) + m.itemGap;
         m.itemW = word ? m.wordItemW : m.charItemW;
         m.ringD = jsRound(m.stripH * 0.86f); m.ringX = 10; m.stripX = m.ringX + m.ringD + m.itemGap;
@@ -1548,11 +1864,13 @@ static SM sessMetrics(bool word) {
     m.H = uiShortPx / dp; m.W = uiLongPx / dp;
     m.topBarH = jsRound(m.H * 0.130f); m.stripH = jsRound(m.H * 0.195f);
     m.itemH = jsRound(m.stripH * 0.75f); m.itemFont = jsRound(m.itemH * 0.43f);
-    m.gapV = jsRound(m.H * 0.030f); m.bottomM = jsRound(m.H * 0.022f); m.kbSideM = jsRound(m.W * 0.055f);
-    m.kbH = jsRound((m.H - m.topBarH - m.stripH - m.gapV - m.bottomM) * 0.90f);
+    m.gapV = jsRound(m.H * 0.030f); m.bottomM = jsRound(m.H * 0.022f);
+    m.kbSideM = jsRound(m.W * (m.W < 600.f ? 0.025f : 0.055f));
+    const float kwFull = m.W - 2.f * m.kbSideM;
+    m.kbH = jsRound(min((m.H - m.topBarH - m.stripH - m.gapV - m.bottomM) * 0.90f, kwFull * 0.45f));
     m.kbPadV = jsRound(m.kbH * 0.038f); m.kbPadH = jsRound(m.W * 0.007f);
     m.rowGap = max(3.f, jsRound(m.kbH * 0.016f)); m.keyRadius = jsRound(m.kbH * 0.038f);
-    m.keyFont = jsRound(m.kbH * 0.068f); m.itemGap = jsRound(m.W * 0.010f);
+    m.keyFont = max(10.f, jsRound(m.kbH * 0.068f)); m.itemGap = jsRound(m.W * 0.010f);
     m.charItemW = m.itemH + m.itemGap; m.wordItemW = jsRound(m.itemH * 2.1f) + m.itemGap;
     m.itemW = word ? m.wordItemW : m.charItemW;
     m.ringD = jsRound(m.stripH * 0.86f); m.ringX = 10; m.stripX = m.ringX + m.ringD + m.itemGap;
@@ -1791,7 +2109,7 @@ static float hgHand(float ux, float uy) {
 }
 static Tex& hgTex(int w, int h, int id) {
     char key[48]; snprintf(key, sizeof key, "hg2|%d|%d|%d", w, h, id);
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
+    if (Tex* found = texFind(key)) return *found;
     Tex t; t.w = w; t.h = h;
     t.t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
     vector<Uint32> px((size_t)w * h); const float sc = w / HG_W;
@@ -1865,7 +2183,7 @@ static Tex& hgTex(int w, int h, int id) {
     }
     SDL_UpdateTexture(t.t, nullptr, px.data(), w * 4);
     SDL_SetTextureBlendMode(t.t, SDL_BLENDMODE_BLEND);
-    return texCache[key] = t;
+    return texPut(key, t);
 }
 static bool fingerFor(const string& base, int& hand, int& fing) {
     static const char* L[4] = {"`1qaz", "2wsx", "3edc", "45rtfgvb"};
@@ -1877,12 +2195,36 @@ static bool fingerFor(const string& base, int& hand, int& fing) {
     for (int i = 0; i < 4; i++) if (strchr(Rr[i], c)) { hand = 1; fing = i; return true; }
     return false;
 }
-static void drawHands(float kx, float kw, float ky, float kbH, float handW, float g, Uint32 now) {
+static inline bool isStackedGuide() { return surfW < surfH; }
+static inline float guideHandW(float W, float availH = 0.f, float kbH = 0.f) {
+    if (isStackedGuide()) {
+        float kw = W - 2.f * jsRound(clampf(W * 0.025f, 8.f, 16.f));
+        float maxH = availH > 0.f ? max(56.f, availH - kbH - 14.f) : 160.f;
+        return clampf(min(kw * 0.34f, maxH * (HG_W / HG_H)), 56.f, 130.f);
+    }
+    return jsRound(W * (W < 600.f ? 0.115f : 0.135f));
+}
+static inline float guideGap(float W) {
+    return (!isStackedGuide() && W < 600.f) ? 4.f : HG_GAP_DP;
+}
+static void drawHands(float kx, float kw, float ky, float kbH, float handW, float g, Uint32 now,
+                      bool stacked, float stackY, float W) {
     (void)now;
     if (g < 0.01f) return;
     const float s = handW / HG_W, handH = HG_H * s;
-    const float hx[2] = {kx - HG_GAP_DP - HG_EXT_R * s, kx + kw + HG_GAP_DP - (HG_W - HG_EXT_R) * s};
-    const float hy = ky + kbH / 2 - handH * 0.5f;
+    float hx[2], hy;
+    if (stacked) {
+        const float innerGap = clampf(W * 0.05f, 14.f, 24.f);
+        const float cx = kx + kw * 0.5f;
+        hx[0] = cx - innerGap * 0.5f - HG_EXT_R * s;
+        hx[1] = cx + innerGap * 0.5f - (HG_W - HG_EXT_R) * s;
+        hy = stackY + (1.f - g) * 14.f;
+    } else {
+        const float gap = guideGap(W);
+        hx[0] = kx - gap - HG_EXT_R * s;
+        hx[1] = kx + kw + gap - (HG_W - HG_EXT_R) * s;
+        hy = ky + kbH / 2 - handH * 0.5f;
+    }
     const int wpx = max(8, iround(D(handW))), hpx = max(8, (int)lroundf(wpx * HG_H / HG_W));
     Tex& ht = hgTex(wpx, hpx, -1); if (!ht.t) return;
     int hand = -1, fing = -1;
@@ -1925,11 +2267,15 @@ static void drawHands(float kx, float kw, float ky, float kbH, float handW, floa
 // Cached Keyboard
 struct KbGeom { float kw, kbH, padV, padH, rowGap, keyR, keyF, kr; };
 static KbGeom kbGeom(const SM& m, float W, float visW, int gs) {
-    float kwFull = W - 2 * m.kbSideM, kwSmall = W - 2 * (m.kbSideM + visW + HG_GAP_DP), s = gs ? kwSmall / kwFull : 1.f;
+    const bool stacked = isStackedGuide();
+    const float gap = guideGap(W);
+    float kwFull = W - 2 * m.kbSideM;
+    float kwSmall = stacked ? kwFull : max(120.f, W - 2 * (m.kbSideM + visW + gap));
+    float s = (gs && !stacked) ? (kwSmall / kwFull) : 1.f;
     KbGeom G; G.kw = kwFull * s; G.kbH = jsRound(m.kbH * s); G.padV = jsRound(G.kbH * 0.038f);
     G.padH = s >= 0.999f ? m.kbPadH : jsRound(m.kbPadH * s);
     G.rowGap = max(3.f, jsRound(G.kbH * 0.016f)); G.keyR = jsRound(G.kbH * 0.038f);
-    G.keyF = jsRound(G.kbH * 0.068f); G.kr = jsRound(G.kbH * 0.09f);
+    G.keyF = max(10.f, jsRound(G.kbH * (stacked ? 0.072f : 0.068f))); G.kr = jsRound(G.kbH * 0.09f);
     return G;
 }
 static void drawKeyboardContent(const KbGeom& G, Uint32 now) {
@@ -1961,7 +2307,7 @@ static void drawKeyboardContent(const KbGeom& G, Uint32 now) {
             fillRRc(D(x), D(ry + oy), D(kwid), D(rowH), D(r), D(r), D(r), D(r), lip);
             fillRRc(D(x), D(ry + oy), D(kwid), D(rowH - 3 - (pr ? 1.f : 0.f)), D(r), D(r), D(r), D(max(0.f, r - 3)), face);
             string lbl = keyDisplay(k, S.kbShift); bool dark = isA || isSh || isF;
-            int px = fitPx(lbl, RL_SYS_BOLD, PX(G.keyF), D(kwid), 0.45f);
+            int px = fitPx(lbl, RL_SYS_BOLD, PX(G.keyF), D(max(4.f, kwid - 3.f)), 0.45f);
             TM t = measureText(lbl, RL_SYS_BOLD, px);
             drawText(lbl, D(x + kwid / 2) - t.w / 2, D(ry + oy + (rowH - 3) / 2) - (t.asc + t.desc) / 2.f,
                      RL_SYS_BOLD, px, dark ? HEX(0x000000) : WHITE);
@@ -2037,7 +2383,7 @@ static void drawStripItem(const SM& m, int idx, float x, float y, Uint32 now) {
     float bw = (cur ? 3.f : (st || fl ? 2.f : 1.f)) * sc;
     const float tsc = (idx == S.ci) ? 1.07f : 1.f, wT = baseW * tsc, bwT = (cur ? 3.f : (st || fl ? 2.f : 1.f)) * tsc;
     gQuant = (fabsf(sc - 1.f) > 0.0005f && fabsf(sc - 1.07f) > 0.0005f);
-    if (cur) SHAD(xx, yy, w, h, jsRound(m.itemH * 0.22f) * 1.07f, 0, 0, 10, HEX(0xF1C40F, 0.55f));
+    if (cur) SHAD(xx, yy, w, h, radius, 0, 0, 10, HEX(0xF1C40F, 0.55f));
     FRR(xx, yy, w, h, radius, bg); RING(xx, yy, w, h, radius, bw, bc); gQuant = false;
     const string& item = S.items[idx];
     if (isChar || !cur) {
@@ -2051,10 +2397,20 @@ static void drawStripItem(const SM& m, int idx, float x, float y, Uint32 now) {
         px = fitPx(item, RL_MONO_BOLD, px, D(wT - 2 * bwT - 2 * padH), 0.45f);
         TM t = measureText(item, RL_MONO_BOLD, px);
         float tx = D(xx + w / 2) - t.w / 2, ty = D(yy + h / 2) - (t.asc + t.desc) / 2.f;
-        auto cps = utf8Decode(item); int wci = min(S.wci, (int)cps.size());
-        if (S.hi && hasDevaCp(item) && hbFaceFor(devaOf(RL_MONO_BOLD), px)) {
+        if (S.cachedCpsIdx != idx || S.cachedCpsStr != item) {
+            S.cachedCpsIdx = idx;
+            S.cachedCpsStr = item;
+            S.cachedCps = utf8Decode(item);
+            S.cachedHasDeva = false;
+            for (uint32_t cp : S.cachedCps) {
+                if (cp >= 0x0900 && cp <= 0x097F) { S.cachedHasDeva = true; break; }
+            }
+        }
+        const vector<uint32_t>& cps = S.cachedCps;
+        int wci = min(S.wci, (int)cps.size());
+        if (S.hi && S.cachedHasDeva && hbFaceFor(devaOf(RL_MONO_BOLD), px)) {
             const Role dr = devaOf(RL_MONO_BOLD);
-            const HbShaped sh = hbShape(dr, px, item);
+            const HbShaped& sh = hbShape(dr, px, item);
             const int bx = iround(tx), bl = iround(ty + t.asc), boxH = t.asc + t.desc;
             const int curLen = HindiKeymap::tokenLenAt(cps, wci, S.tokMode[idx] != 0), curEnd = wci + curLen - 1;
             const Col navy = HEX(0x1A3A5C), fade = RGBA(26, 58, 92, 0.3f), hot = HEX(0xE8590C);
@@ -2098,19 +2454,19 @@ static void drawStripItem(const SM& m, int idx, float x, float y, Uint32 now) {
 
 static Tex& ringAlphaTex(int Dp, int bw) {
     char key[48]; snprintf(key, sizeof key, "pr|%d|%d", Dp, bw);
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
+    if (Tex* found = texFind(key)) return *found;
     int T = Dp + 4; vector<Uint8> a((size_t)T * T); float c = T / 2.f, rMid = Dp / 2.f - bw / 2.f;
     for (int y = 0; y < T; y++) for (int x = 0; x < T; x++)
         a[(size_t)y * T + x] = (Uint8)(covOf(fabsf(hypotf(x + 0.5f - c, y + 0.5f - c) - rMid) - bw / 2.f) * 255.f + 0.5f);
-    return texCache[key] = makeAlphaTex(a, T, T);
+    return texPut(key, makeAlphaTex(a, T, T));
 }
 static Tex& ringDotTex(int d) {
     char key[32]; snprintf(key, sizeof key, "pd|%d", d);
-    auto it = texCache.find(key); if (it != texCache.end()) return it->second;
+    if (Tex* found = texFind(key)) return *found;
     int T = d + 2; vector<Uint8> a((size_t)T * T); float c = T / 2.f;
     for (int y = 0; y < T; y++) for (int x = 0; x < T; x++)
         a[(size_t)y * T + x] = (Uint8)(covOf(hypotf(x + 0.5f - c, y + 0.5f - c) - d / 2.f) * 255.f + 0.5f);
-    return texCache[key] = makeAlphaTex(a, T, T);
+    return texPut(key, makeAlphaTex(a, T, T));
 }
 static void drawArcPx(float cx, float cy, int Dp, int bw, float frac, Col c) {
     float al = c.a * gAlpha; if (frac <= 0.003f || al <= 0.002f) return;
@@ -2119,7 +2475,9 @@ static void drawArcPx(float cx, float cy, int Dp, int bw, float frac, Col c) {
     const float a0 = -1.5707963f, sweep = frac * 6.2831853f, Rr = Dp / 2.f + 1.5f, T = (float)rt.w, rMid = Dp / 2.f - bw / 2.f;
     int n = max(2, (int)ceilf(sweep / 0.0873f));
     SDL_FColor col{c.r / 255.f, c.g / 255.f, c.b / 255.f, al};
-    vector<SDL_Vertex> v; v.reserve(n + 2); vector<int> ix; ix.reserve((size_t)n * 3);
+    static vector<SDL_Vertex> v; static vector<int> ix;
+    v.clear(); ix.clear();
+    v.reserve(n + 2); ix.reserve((size_t)n * 3);
     v.push_back(SDL_Vertex{{cx, cy}, col, {0.5f, 0.5f}});
     for (int i = 0; i <= n; i++) {
         float an = a0 + sweep * i / n, ca = cosf(an), sa = sinf(an);
@@ -2213,39 +2571,47 @@ static void drawSession(Uint32 now) {
 
     // Top bar
     {
-        int fs = (int)jsRound(m.H * 0.030f), tfs = (int)jsRound(m.H * 0.036f);
+        const float topRef = min(m.H, m.W);
+        int fs = max(10, (int)jsRound(topRef * 0.030f)), tfs = max(11, (int)jsRound(topRef * 0.036f));
         float cLH = lineHdp("Cancel", RL_SYS_BOLD, fs), crossAdv = fs * 0.84f, sp = textWdp(" ", RL_SYS_BOLD, fs);
-        float cw = 13 * 2 + crossAdv + 2 * sp + textWdp("Cancel", RL_SYS_BOLD, fs, 0.2f), ch = 10 + cLH;
+        float cw = 13 * 2 + crossAdv + 2 * sp + textWdp("Cancel", RL_SYS_BOLD, fs, 0.2f), ch = max(28.f, 10 + cLH);
         float cx = 14, cy = (m.topBarH - ch) / 2;
         gAlpha = isPressed(ID_CANCEL) ? 0.85f : 1.f;
         SHAD(cx, cy, cw, ch, 40, 0, 3, 7, HEX(0xE74C3C, 0.4f)); FRR(cx, cy, cw, ch, 40, RD); RING(cx, cy, cw, ch, 40, 1, RGBA(255, 255, 255, 0.28f));
         drawShape(SH_CROSS, D(cx + 13 + crossAdv * 0.12f), D(cy + ch / 2 - fs * 0.28f), D(fs * 0.56f), D(fs * 0.56f), D(fs * 0.10f), WHITE);
-        drawTextDp("Cancel", cx + 13 + crossAdv + 2 * sp, cy + 5, RL_SYS_BOLD, fs, WHITE, 0.2f, cLH);
-        addHit(ID_CANCEL, cx, cy, cw, ch); gAlpha = 1;
-        {
-            const bool narrowBar = W < 480.f;
-            int gf = (int)jsRound(m.H * 0.026f);
-            float gLH = lineHdp("Finger guide", RL_SYS_BOLD, gf), tw2 = textWdp("Finger guide", RL_SYS_BOLD, gf);
-            float sw = narrowBar ? 36 : 32, shh = narrowBar ? 20 : 18;
-            float gw = narrowBar ? (sw + 20) : (14 + tw2 + 9 + sw + 10);
-            float gh = narrowBar ? (shh + 14) : (10 + gLH);
-            float gx = (W - gw) / 2, gy = (m.topBarH - gh) / 2;
-            gAlpha = isPressed(ID_GUIDE) ? 0.85f : 1.f; float gt = guideT.get(now);
-            FRR(gx, gy, gw, gh, 40, RGBA(0, 0, 0, 0.20f)); RING(gx, gy, gw, gh, 40, 1, RGBA(255, 255, 255, 0.22f));
-            if (!narrowBar) drawTextDp("Finger guide", gx + 14, gy + 5, RL_SYS_BOLD, gf, RGBA(255, 255, 255, 0.95f), 0, gLH);
-            float tx0 = narrowBar ? (gx + 10) : (gx + 14 + tw2 + 9), ty0 = gy + (gh - shh) / 2;
-            FRR(tx0, ty0, sw, shh, shh / 2, lerpCol(RGBA(255, 255, 255, 0.32f), HEX(0x2ECC71), gt));
-            float kn = shh - 4; FRR(tx0 + 2 + gt * (sw - kn - 4), ty0 + 2, kn, kn, kn / 2, HEX(0xffffff));
-            addHit(ID_GUIDE, gx, gy, gw, gh); gAlpha = 1;
-        }
+        drawTextDp("Cancel", cx + 13 + crossAdv + 2 * sp, cy, RL_SYS_BOLD, fs, WHITE, 0.2f, ch);
+        { float hh = max(40.f, ch); addHit(ID_CANCEL, cx - 2.f, cy + (ch - hh) * 0.5f, cw + 4.f, hh); }
+        gAlpha = 1;
         string tl = S.paused ? "PAUSED" : fmtTime(S.remain); float ls = S.paused ? 0.5f : 1.5f;
         float tLH = lineHdp("00:00", RL_MONO_BOLD, tfs), glyphAdv = S.paused ? tfs * 1.0f : 0, tsp = S.paused ? 2 * textWdp(" ", RL_MONO_BOLD, tfs, ls) : 0;
-        float tw = textWdp(tl, RL_MONO_BOLD, tfs, ls) + glyphAdv + tsp, pw = 15 * 2 + tw, ph = 10 + tLH, px = W - 14 - pw, py = (m.topBarH - ph) / 2;
+        float tw = textWdp(tl, RL_MONO_BOLD, tfs, ls) + glyphAdv + tsp, pw = 15 * 2 + tw, ph = max(28.f, 10 + tLH), px = W - 14 - pw, py = (m.topBarH - ph) / 2;
+        {
+            const bool narrowBar = W < 480.f;
+            const char* gLabel = narrowBar ? "Guide" : "Finger guide";
+            int gf = max(10, (int)jsRound(topRef * (narrowBar ? 0.028f : 0.026f)));
+            float gLH = lineHdp(gLabel, RL_SYS_BOLD, gf), tw2 = textWdp(gLabel, RL_SYS_BOLD, gf);
+            float sw = narrowBar ? 32 : 32, shh = narrowBar ? 18 : 18;
+            float lPad = narrowBar ? 11.f : 14.f, lGap = narrowBar ? 6.f : 9.f, rPad = narrowBar ? 8.f : 10.f;
+            float gw = lPad + tw2 + lGap + sw + rPad;
+            float gh = max(30.f, max(shh + 12.f, 10 + gLH));
+            float gx = (W - gw) * 0.5f;
+            float minGx = cx + cw + 6.f, maxGx = px - 6.f - gw;
+            if (maxGx >= minGx) gx = clampf(gx, minGx, maxGx);
+            float gy = (m.topBarH - gh) / 2;
+            gAlpha = isPressed(ID_GUIDE) ? 0.85f : 1.f; float gt = guideT.get(now);
+            FRR(gx, gy, gw, gh, 40, RGBA(0, 0, 0, 0.20f)); RING(gx, gy, gw, gh, 40, 1, RGBA(255, 255, 255, 0.22f));
+            drawTextDp(gLabel, gx + lPad, gy, RL_SYS_BOLD, gf, RGBA(255, 255, 255, 0.95f), 0, gh);
+            float tx0 = gx + lPad + tw2 + lGap, ty0 = gy + (gh - shh) / 2;
+            FRR(tx0, ty0, sw, shh, shh / 2, lerpCol(RGBA(255, 255, 255, 0.32f), HEX(0x2ECC71), gt));
+            float kn = shh - 4; FRR(tx0 + 2 + gt * (sw - kn - 4), ty0 + 2, kn, kn, kn / 2, HEX(0xffffff));
+            { float hh = max(40.f, gh); addHit(ID_GUIDE, gx - 2.f, gy + (gh - hh) * 0.5f, gw + 4.f, hh); }
+            gAlpha = 1;
+        }
         Col pc = S.paused ? HEX(0xe67e22) : BL;
         SHAD(px, py, pw, ph, 40, 0, 3, 7, Col{pc.r, pc.g, pc.b, 0.4f}); FRR(px, py, pw, ph, 40, pc); RING(px, py, pw, ph, 40, 1, RGBA(255, 255, 255, 0.28f));
         float tx = px + 15;
         if (S.paused) { drawShape(SH_PAUSE, D(tx + tfs * 0.1f), D(py + ph / 2 - tfs * 0.32f), D(tfs * 0.7f), D(tfs * 0.64f), 0, WHITE); tx += glyphAdv + tsp; }
-        drawTextDp(tl, tx, py + 5, RL_MONO_BOLD, tfs, WHITE, ls, tLH);
+        drawTextDp(tl, tx, py, RL_MONO_BOLD, tfs, WHITE, ls, ph);
     }
 
     // Strip + ring
@@ -2257,35 +2623,89 @@ static void drawSession(Uint32 now) {
         SM mm = m; S.itemWdp = mm.itemW; S.itemGapDp = mm.itemGap; S.vwDp = ww - 2; S.target = centerOff(S.ci);
         stripStep(min(gDt, 0.05f));
         float off = roundf(S.off * dp) / dp;
-        SDL_Texture* sPrevT = nullptr; bool sHadC = false; SDL_Rect sOldC{0, 0, 0, 0};
-        int slX = 0, slY = 0, slW = 0, slH = 0;
-        bool usingStripLayer = beginClipLayer(wx + 1, wy + 1, ww - 2, wh - 2, sPrevT, sHadC, sOldC, slX, slY, slW, slH);
-        float sox = usingStripLayer ? (wx + 1) : 0.f;
-        float soy = usingStripLayer ? (wy + 1) : 0.f;
-        if (!usingStripLayer) setClipPx(SDL_Rect{iround(D(wx + 1)), iround(D(wy + 1)), iround(D(ww - 2)), iround(D(wh - 2))});
         int i0 = max(0, (int)floorf((off - 14) / mm.itemW) - 1);
         int i1 = min(SESSION_ITEMS - 1, (int)ceilf((off - 14 + S.vwDp) / mm.itemW) + 1);
         int cur = S.ci; float iy = wy + (wh - mm.itemH) / 2;
-        auto itemAt = [&](int i) {
-            for (auto& f : S.flies) if (f.idx == i) return;
-            float ix = wx + 1 + 14 + i * mm.itemW - off;
-            float cx = ix + mm.itemW / 2 - wx - ww / 2, ed = min(1.f, max(0.f, (ww / 2 - fabsf(cx) - 8) / 38.f));
-            gAlpha = ent * (0.30f + 0.70f * ed * ed * (3 - 2 * ed));
-            drawStripItem(mm, i, ix - sox, iy - soy, now); gAlpha = ent;
-        };
-        for (int i = i0; i <= i1; i++) { if (i == cur || i == S.prevCi) continue; itemAt(i); }
-        if (S.prevCi >= i0 && S.prevCi <= i1 && S.prevCi != cur) itemAt(S.prevCi);
-        if (cur >= i0 && cur <= i1) itemAt(cur);
-        if (S.rippleIdx >= 0 && now - S.rippleT0 < 420) {
-            float rt = (now - S.rippleT0) / 420.f, e2 = easeOut(rt);
-            float ix = wx + 1 + 14 + S.rippleIdx * mm.itemW - off;
-            float bw = (S.word ? jsRound(mm.itemH * 2.1f) : mm.itemH), g2 = bw * (1 + 0.55f * e2), h2 = mm.itemH * (1 + 0.55f * e2);
-            gAlpha = ent * (1.f - rt) * 0.55f;
-            RING((ix - sox) + bw / 2 - g2 / 2, (iy - soy) + mm.itemH / 2 - h2 / 2, g2, h2, jsRound(mm.itemH * 0.22f) * (1 + 0.55f * e2), 2.f, HEX(0x2ecc71));
-            gAlpha = ent;
+        const int sSlX = iround(D(wx + 1)), sSlY = iround(D(wy + 1));
+        const int sSlW = max(1, iround(D(wx + 1 + ww - 2)) - sSlX);
+        const int sSlH = max(1, iround(D(wy + 1 + wh - 2)) - sSlY);
+        bool stripAnim = (ent < 0.999f)
+            || (S.wrongT0 && now - S.wrongT0 < 400)
+            || (S.prevCi >= 0 && now - S.scaleT0 < 1200)
+            || (S.rippleIdx >= 0 && now - S.rippleT0 < 420)
+            || !S.flies.empty()
+            || fabsf(S.vel) > 0.05f || fabsf(S.off - S.target) > 0.05f;
+        uint64_t stripSig = 1469598103934665603ULL;
+        auto mixStrip = [&](uint64_t v) { stripSig ^= v; stripSig *= 1099511628211ULL; };
+        mixStrip(S.startT); mixStrip(S.word ? 1 : 0); mixStrip(S.hi ? 1 : 0);
+        mixStrip((uint64_t)(S.ci + 1)); mixStrip((uint64_t)(S.wci + 1)); mixStrip((uint64_t)(S.prevCi + 2));
+        mixStrip((uint64_t)(int64_t)iround(D(off)));
+        mixStrip((uint64_t)sSlW); mixStrip((uint64_t)sSlH);
+        mixStrip((uint64_t)iround(dp * 1000.f)); mixStrip((uint64_t)iround(ent * 255.f));
+        mixStrip((uint64_t)iround(D(mm.itemH))); mixStrip((uint64_t)iround(D(mm.itemW)));
+        mixStrip((uint64_t)(i0 + 1)); mixStrip((uint64_t)(i1 + 1));
+        for (int i = i0; i <= i1; i++) {
+            if (S.flash[i] != 0) stripAnim = true;
+            mixStrip(((uint64_t)(uint8_t)S.status[i] << 8) | (uint64_t)(uint8_t)S.flash[i]);
         }
-        if (usingStripLayer) endClipLayerRounded(sPrevT, sHadC, sOldC, slX, slY, slW, slH, D(r - 1.f), 1.f);
-        else { clearClip(); invRR(D(wx + 1), D(wy + 1), D(ww - 2), D(wh - 2), D(r - 1), GREEN); }
+        const bool reuseStripLayer = !stripAnim && clipLayerTex && clipLayerRen == ren &&
+                                     clipLayerOwner == 2 && clipLayerSig == stripSig &&
+                                     sSlW <= clipLayerW && sSlH <= clipLayerH;
+        if (reuseStripLayer) {
+            compositeClipLayerRounded(sSlX, sSlY, sSlW, sSlH, D(r - 1.f), 1.f);
+        } else {
+            SDL_Texture* sPrevT = nullptr; bool sHadC = false; SDL_Rect sOldC{0, 0, 0, 0};
+            int slX = 0, slY = 0, slW = 0, slH = 0;
+            bool usingStripLayer = beginClipLayer(wx + 1, wy + 1, ww - 2, wh - 2, sPrevT, sHadC, sOldC, slX, slY, slW, slH);
+            float sox = usingStripLayer ? (wx + 1) : 0.f;
+            float soy = usingStripLayer ? (wy + 1) : 0.f;
+            if (!usingStripLayer) setClipPx(SDL_Rect{iround(D(wx + 1)), iround(D(wy + 1)), iround(D(ww - 2)), iround(D(wh - 2))});
+            auto itemAt = [&](int i) {
+                for (auto& f : S.flies) if (f.idx == i) return;
+                float ix = wx + 1 + 14 + i * mm.itemW - off;
+                float cx = ix + mm.itemW / 2 - wx - ww / 2, ed = min(1.f, max(0.f, (ww / 2 - fabsf(cx) - 8) / 38.f));
+                gAlpha = ent * (0.30f + 0.70f * ed * ed * (3 - 2 * ed));
+                drawStripItem(mm, i, ix - sox, iy - soy, now); gAlpha = ent;
+            };
+            for (int i = i0; i <= i1; i++) { if (i == cur || i == S.prevCi) continue; itemAt(i); }
+            if (S.prevCi >= i0 && S.prevCi <= i1 && S.prevCi != cur) itemAt(S.prevCi);
+            if (cur >= i0 && cur <= i1) itemAt(cur);
+            if (S.rippleIdx >= 0 && now - S.rippleT0 < 420) {
+                float rt = (now - S.rippleT0) / 420.f, e2 = easeOut(rt);
+                float ix = wx + 1 + 14 + S.rippleIdx * mm.itemW - off;
+                float bw = (S.word ? jsRound(mm.itemH * 2.1f) : mm.itemH), g2 = bw * (1 + 0.55f * e2), h2 = mm.itemH * (1 + 0.55f * e2);
+                gAlpha = ent * (1.f - rt) * 0.55f;
+                RING((ix - sox) + bw / 2 - g2 / 2, (iy - soy) + mm.itemH / 2 - h2 / 2, g2, h2, jsRound(mm.itemH * 0.22f) * (1 + 0.55f * e2), 2.f, HEX(0x2ecc71));
+                gAlpha = ent;
+            }
+            if (usingStripLayer) {
+                endClipLayerRounded(sPrevT, sHadC, sOldC, slX, slY, slW, slH, D(r - 1.f), 1.f);
+                clipLayerOwner = stripAnim ? 0 : 2;
+                clipLayerSig = stripSig;
+            } else {
+                clearClip();
+                clipLayerOwner = 0;
+                // Sample exact background gradient + radial glows at each corner instead of flat GREEN.
+                auto bgCornerAt = [&](float pxDp, float pyDp) -> Col {
+                    float t = surfH > 1 ? clampf(D(pyDp) / (float)(surfH - 1), 0.f, 1.f) : 0.f;
+                    Col c = lerpCol(HEX(0x27AE60), HEX(0x145A32), t);
+                    auto blendGlow = [&](float gx, float gy, float rad, Col gc) {
+                        float d = hypotf((pxDp - gx) / rad, (pyDp - gy) / rad);
+                        float v = clampf(1.f - d, 0.f, 1.f);
+                        float a = v * v * (3.f - 2.f * v) * gc.a;
+                        c.r = lerpf(c.r, gc.r, a); c.g = lerpf(c.g, gc.g, a); c.b = lerpf(c.b, gc.b, a);
+                    };
+                    blendGlow(W * 0.5f, -30.f, 330.f, RGBA(255, 255, 255, 0.11f));
+                    blendGlow(W * 0.5f, H + 70.f, 420.f, RGBA(0, 0, 0, 0.17f));
+                    c.a = 1.f;
+                    return c;
+                };
+                gAlpha = 1.f;
+                invRR(D(wx + 1), D(wy + 1), D(ww - 2), D(wh - 2), D(r - 1),
+                      bgCornerAt(wx + 1, wy + 1), bgCornerAt(wx + ww - 1, wy + 1),
+                      bgCornerAt(wx + 1, wy + wh - 1), bgCornerAt(wx + ww - 1, wy + wh - 1));
+            }
+        }
         gAlpha = ent; RING(wx, wy, ww, wh, r, 1, RGBA(255, 255, 255, 0.10f)); gAlpha = 1;
         drawProgressRing(m, wx, wy, wh, ent, now);
     }
@@ -2294,15 +2714,22 @@ static void drawSession(Uint32 now) {
     {
         guideT.dur = 420; guideT.set(fingerGuide ? 1.f : 0.f, now);
         float g = guideT.get(now); bool animG = (g != guideT.to);
-        float handW = jsRound(W * 0.135f), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
-        float kwFull = W - 2 * m.kbSideM, kwSmall = W - 2 * (m.kbSideM + visW + HG_GAP_DP), s = lerpf(1.f, kwSmall / kwFull, g);
+        const bool stacked = isStackedGuide();
+        float aTop = m.topBarH + m.stripH + m.gapV, aBot = H - m.bottomM;
+        float availH = max(80.f, aBot - aTop);
+        float handW = guideHandW(W, availH, m.kbH), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
+        float gap = guideGap(W);
+        float kwFull = W - 2 * m.kbSideM;
+        float kwSmall = stacked ? kwFull : max(120.f, W - 2 * (m.kbSideM + visW + gap));
+        float s = stacked ? 1.f : lerpf(1.f, kwSmall / kwFull, g);
         int gs = fingerGuide ? 1 : 0; KbGeom GT = kbGeom(m, W, visW, gs);
-        const bool portrait = surfW < surfH;
-        float kbH = m.kbH * s, kw = kwFull * s, kx = (W - kw) / 2, yFull = H - m.bottomM - m.kbH;
-        float aTop = m.topBarH + m.stripH + m.gapV, aBot = H - m.bottomM, yMid = aTop + (aBot - aTop - kbH) / 2.f;
-        if (portrait) yFull = yMid;
+        float kbH = m.kbH * s, kw = kwFull * s, kx = (W - kw) / 2;
+        float handH = HG_H * (handW / HG_W);
+        float yFull = stacked ? (aTop + (availH - kbH) * 0.5f) : (H - m.bottomM - m.kbH);
+        float yMid = stacked ? (aTop + max(0.f, (availH - (kbH + 14.f + handH)) * 0.5f))
+                             : (aTop + (availH - kbH) / 2.f);
         float ky = lerpf(yFull, yMid, g);
-        drawHands(kx, kw, ky, kbH, handW, g, now);
+        drawHands(kx, kw, ky, kbH, handW, g, now, stacked, ky + kbH + 14.f, W);
         SDL_Texture* kt = kbTexture(GT, gs, now);
         if (kt) {
             int tw = KBS[gs].w, th = KBS[gs].h;
@@ -2329,22 +2756,41 @@ static void drawSession(Uint32 now) {
         const string sub = std::to_string(S.ci) + (S.word ? " words" : " letters") + " typed   \xE2\x80\xA2   target " +
                            std::to_string(G) + "   \xE2\x80\xA2   progress " + std::to_string(pct) + "%";
         FRECT(0, 0, W, H, RGBA(0, 0, 0, 0.8f)); addHit(ID_BLOCK, 0, 0, W, H);
-        const bool narrowModal = (W < 560.f);
+        // Use side-by-side layout on short 4:3 landscape tablets so heatmap rows stay tall and readable.
+        const bool narrowModal = (W < 560.f && H >= 440.f) || (W < 460.f);
         const float cw = min(0.94f * W, narrowModal ? 480.f : 720.f);
-        const float chh = min(0.94f * H, narrowModal ? 424.f : 344.f), cx = (W - cw) / 2;
-        const float cy = (H - chh) / 2 + (1 - easeOut(p)) * 16, pad = 16, bH = 34;
+        const float chh = min(0.94f * H, narrowModal ? 460.f : 364.f), cx = (W - cw) / 2;
+        const float cy = (H - chh) / 2 + (1 - easeOut(p)) * 16, pad = 16, bH = 40;
         if (ok) {
             float t = (now - S.doneAt) / 1000.f;
             if (t < 3.4f) {
                 static const unsigned pal[6] = {0xF1C40F, 0xE74C3C, 0x3498DB, 0x2ECC71, 0xE91E63, 0x9B59B6};
+                static vector<SDL_Vertex> cVerts;
+                static vector<int> cIdx;
+                cVerts.clear(); cIdx.clear();
+                cVerts.reserve(90 * 4); cIdx.reserve(90 * 6);
+                const float fadeA = clampf((3.4f - t) / 0.7f, 0, 1) * p;
                 for (int i = 0; i < 90; i++) {
                     auto rn = [&](int k) { float v = sinf((i + 1) * 12.9898f + k * 78.233f) * 43758.5453f; return v - floorf(v); };
                     float x = rn(1) * W + sinf(t * (2.f + rn(2) * 3.f) + rn(3) * 6.f) * 16.f;
-                    float y = -16 + t * (150.f + rn(4) * 200.f) * (0.7f + 0.3f * t), sz = 5 + rn(5) * 5, a = clampf((3.4f - t) / 0.7f, 0, 1);
+                    float y = -16 + t * (150.f + rn(4) * 200.f) * (0.7f + 0.3f * t), sz = 5 + rn(5) * 5;
                     if (y > H + 10) continue;
-                    gAlpha = a * p; FRR(x, y, sz, sz * (0.5f + rn(6) * 0.5f), 2, HEX(pal[i % 6]));
+                    float sh = sz * (0.5f + rn(6) * 0.5f);
+                    unsigned hx = pal[i % 6];
+                    SDL_FColor col{((hx >> 16) & 255) / 255.f, ((hx >> 8) & 255) / 255.f, (hx & 255) / 255.f, fadeA};
+                    float x0 = D(x), y0 = D(y), x1 = D(x + sz), y1 = D(y + sh);
+                    int base = (int)cVerts.size();
+                    cVerts.push_back({{x0, y0}, col, {0.f, 0.f}});
+                    cVerts.push_back({{x1, y0}, col, {0.f, 0.f}});
+                    cVerts.push_back({{x1, y1}, col, {0.f, 0.f}});
+                    cVerts.push_back({{x0, y1}, col, {0.f, 0.f}});
+                    cIdx.push_back(base); cIdx.push_back(base + 1); cIdx.push_back(base + 2);
+                    cIdx.push_back(base); cIdx.push_back(base + 2); cIdx.push_back(base + 3);
                 }
-                gAlpha = p;
+                if (!cVerts.empty()) {
+                    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+                    SDL_RenderGeometry(ren, nullptr, cVerts.data(), (int)cVerts.size(), cIdx.data(), (int)cIdx.size());
+                }
             }
         }
         FRR(cx, cy, cw, chh, 26, WHITE);
@@ -2353,8 +2799,8 @@ static void drawSession(Uint32 now) {
         drawTextCenterDp(title, cx + cw / 2, y, tLH, RL_SYS_BOLD, 20, ok ? GREEN : HEX(0x2C3E50)); y += tLH + 2;
         drawTextCenterDp(sub, cx + cw / 2, y, sLH, RL_SYS, 12, HEX(0x666666)); y += sLH + 10;
         const float btnY = cy + chh - pad - bH, bodyY = y, bodyH = btnY - 10 - bodyY;
-        const float lw = narrowModal ? (cw - 2 * pad) : cw * 0.34f;
-        const float statsX = cx + pad, statsY = bodyY, statsW = cw - 2 * pad, statsH = narrowModal ? 64.f : bodyH;
+        const float lw = narrowModal ? (cw - 2 * pad) : min(220.f, max(168.f, cw * 0.32f));
+        const float statsX = cx + pad, statsY = bodyY, statsW = cw - 2 * pad, statsH = narrowModal ? 68.f : bodyH;
         const float rx = narrowModal ? (cx + pad) : (cx + pad * 2 + lw);
         const float rw = narrowModal ? (cw - 2 * pad) : (cx + cw - pad - rx);
         const float hy0 = narrowModal ? (bodyY + statsH + 8.f) : bodyY;
@@ -2372,8 +2818,10 @@ static void drawSession(Uint32 now) {
                 for (int i = 0; i < 4; i++) {
                     float tx = statsX + i * (tw + tg), ty = statsY;
                     FRR(tx, ty, tw, th, 12, HEX(0xF3F6F9));
-                    drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.10f, th * 0.46f, RL_SYS_BOLD, vsp, st[i].c);
-                    drawTextCenterDp(st[i].l, tx + tw / 2, ty + th * 0.64f, th * 0.22f, RL_SYS_BOLD, 8.4f, HEX(0x7F8C8D));
+                    drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.08f, th * 0.48f, RL_SYS_BOLD, vsp, st[i].c);
+                    int lpx = fitPx(st[i].l, RL_SYS_BOLD, PX(10.f), D(max(20.f, tw - 6.f)), 0.78f);
+                    TM lm = measureText(st[i].l, RL_SYS_BOLD, lpx);
+                    drawText(st[i].l, D(tx + tw / 2) - lm.w * 0.5f, D(ty + th * 0.73f) - (lm.asc + lm.desc) * 0.5f, RL_SYS_BOLD, lpx, HEX(0x7F8C8D));
                 }
             } else {
                 const float tg = 8, tw = (lw - tg) / 2, th = (bodyH - tg) / 2, vsp = min(26.f, th * 0.32f);
@@ -2381,7 +2829,9 @@ static void drawSession(Uint32 now) {
                     float tx = cx + pad + (i % 2) * (tw + tg), ty = bodyY + (i / 2) * (th + tg);
                     FRR(tx, ty, tw, th, 14, HEX(0xF3F6F9));
                     drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.14f, th * 0.50f, RL_SYS_BOLD, vsp, st[i].c);
-                    drawTextCenterDp(st[i].l, tx + tw / 2, ty + th * 0.66f, th * 0.22f, RL_SYS_BOLD, 9, HEX(0x7F8C8D));
+                    int lpx = fitPx(st[i].l, RL_SYS_BOLD, PX(10.f), D(max(20.f, tw - 6.f)), 0.78f);
+                    TM lm = measureText(st[i].l, RL_SYS_BOLD, lpx);
+                    drawText(st[i].l, D(tx + tw / 2) - lm.w * 0.5f, D(ty + th * 0.77f) - (lm.asc + lm.desc) * 0.5f, RL_SYS_BOLD, lpx, HEX(0x7F8C8D));
                 }
             }
         }
@@ -2391,17 +2841,26 @@ static void drawSession(Uint32 now) {
             FRR(rx, hy0, rw, hh, 14, HEX(0x0B101E));
             RING(rx, hy0, rw, hh, 14, 1.2f, HEX(0x334155));
 
-            drawTextDp(KeymapHeatmap::deckTitle(langIdx, shIdx), rx + 12, hy0 + 8, RL_SYS_BOLD, 11.f, HEX(0xF1F5F9), 0, 16);
+            const float sbw = 58.f, sbh = 24.f, sbx = rx + rw - 10.f - sbw, sby = hy0 + 6.f;
             {
-                const float sbw = 44.f, sbh = 16.f, sbx = rx + rw - 10.f - sbw, sby = hy0 + 8.f;
+                const char* dTitle = KeymapHeatmap::deckTitle(langIdx, shIdx);
+                float titleMaxW = max(40.f, sbx - (rx + 12.f) - 8.f);
+                int tpx = fitPx(dTitle, RL_SYS_BOLD, PX(11.f), D(titleMaxW), 0.75f);
+                TM tm = measureText(dTitle, RL_SYS_BOLD, tpx);
+                drawText(dTitle, D(rx + 12.f), D(sby + sbh * 0.5f) - (tm.asc + tm.desc) * 0.5f, RL_SYS_BOLD, tpx, HEX(0xF1F5F9));
+            }
+            {
                 FRR(sbx, sby, sbw, sbh, sbh * 0.5f, S.heatShift ? HEX(0x25637A) : HEX(0x151C2C));
                 RING(sbx, sby, sbw, sbh, sbh * 0.5f, 1.f, S.heatShift ? HEX(0x7DD3FC) : HEX(0x334155));
-                drawTextCenterDp("SHIFT", sbx + sbw * 0.5f, sby, sbh, RL_SYS_BOLD, 8.f, S.heatShift ? HEX(0xE0F2FE) : HEX(0xE2E8F0));
-                addHit(ID_HEAT_SHIFT, sbx, sby, sbw, sbh);
+                drawTextCenterDp("SHIFT", sbx + sbw * 0.5f, sby, sbh, RL_SYS_BOLD, 10.f, S.heatShift ? HEX(0xE0F2FE) : HEX(0xE2E8F0));
+                addHit(ID_HEAT_SHIFT, sbx - 4.f, sby - 8.f, sbw + 8.f, 40.f);
             }
 
+            // Clip heatmap interior so narrow panels never spill keys, inspector text, or legend outside the card.
+            clipSub(iround(D(rx + 4.f)), iround(D(hy0 + 30.f)), max(1, iround(D(rw - 8.f))), max(1, iround(D(hh - 32.f))));
+
             // Key telemetry inspector strip (matches HUD Keymap Deck)
-            const float inspY = hy0 + 27.f, inspH = 22.f;
+            const float inspY = hy0 + 34.f, inspH = 24.f;
             FRR(rx + 10.f, inspY, rw - 20.f, inspH, 6, HEX(0x070B1A));
             RING(rx + 10.f, inspY, rw - 20.f, inspH, 6, 1.f, RGBA(255, 255, 255, 0.12f));
             {
@@ -2410,19 +2869,52 @@ static void drawSession(Uint32 now) {
                 const auto& ik = rSpec[(size_t)c];
                 const auto& ks = S.heatGrid[shIdx].at(S.inspR, c);
                 KeymapHeatmap::HeatPalette hp = KeymapHeatmap::heatColors(ik.special, ks.hasData(), ks.acc());
-                float bdw = max(22.f, textWdp(ik.label, RL_SYS_BOLD, 9.5f) + 10.f);
-                FRR(rx + 15.f, inspY + 3.f, bdw, 16.f, 4, HEX(hp.fill));
-                RING(rx + 15.f, inspY + 3.f, bdw, 16.f, 4, 1.f, HEX(hp.border));
-                drawTextCenterDp(ik.label, rx + 15.f + bdw * 0.5f, inspY + 3.f, 16.f, RL_SYS_BOLD, 9.5f, HEX(hp.text));
-                string mStr = ks.hasData()
-                    ? ("Hits: " + std::to_string(ks.hits) + "  |  Acc: " + std::to_string(ks.acc()) + "%  |  Miss: " + std::to_string(ks.errPct()) + "%")
-                    : "Untyped key  |  Tap any key";
-                drawTextDp(mStr, rx + rw - 16.f - textWdp(mStr, RL_SYS_BOLD, 8.8f), inspY + 4.f, RL_SYS_BOLD, 8.8f, HEX(0xB6B9E6), 0, 14.f);
+                float bdw = max(24.f, textWdp(ik.label, RL_SYS_BOLD, 10.f) + 12.f);
+                FRR(rx + 15.f, inspY + 3.f, bdw, 18.f, 4, HEX(hp.fill));
+                RING(rx + 15.f, inspY + 3.f, bdw, 18.f, 4, 1.f, HEX(hp.border));
+                drawTextCenterDp(ik.label, rx + 15.f + bdw * 0.5f, inspY + 3.f, 18.f, RL_SYS_BOLD, 10.f, HEX(hp.text));
+
+                const float msgLeft = rx + 15.f + bdw + 8.f;
+                const float msgRight = rx + rw - 14.f;
+                const float msgAvail = max(0.f, msgRight - msgLeft);
+                if (msgAvail > 12.f) {
+                    string mStr = ks.hasData()
+                        ? ("Hits: " + std::to_string(ks.hits) + "  |  Acc: " + std::to_string(ks.acc()) + "%  |  Miss: " + std::to_string(ks.errPct()) + "%")
+                        : "Untyped key  |  Tap any key";
+                    if (textWdp(mStr, RL_SYS_BOLD, 10.f) > msgAvail) {
+                        mStr = ks.hasData()
+                            ? ("H:" + std::to_string(ks.hits) + "  A:" + std::to_string(ks.acc()) + "%  M:" + std::to_string(ks.errPct()) + "%")
+                            : "Tap any key";
+                    }
+                    int mpx = fitPx(mStr, RL_SYS_BOLD, PX(10.f), D(msgAvail), 0.78f);
+                    TM mm = measureText(mStr, RL_SYS_BOLD, mpx);
+                    clipSub(iround(D(msgLeft)), iround(D(inspY)), max(1, iround(D(msgAvail))), max(1, iround(D(inspH))));
+                    drawText(mStr, D(msgRight) - mm.w, D(inspY + inspH * 0.5f) - (mm.asc + mm.desc) * 0.5f, RL_SYS_BOLD, mpx, HEX(0xB6B9E6));
+                    restoreClip();
+                    clipSub(iround(D(rx + 4.f)), iround(D(hy0 + 30.f)), max(1, iround(D(rw - 8.f))), max(1, iround(D(hh - 32.f))));
+                }
             }
 
+            // Compute legend layout first so keyboard height reserves exact room (1 or 2 rows at 10dp).
+            const auto& lg = KeymapHeatmap::legendItems();
+            const float baseFs = 10.f, baseGap = 10.f, baseDot = 6.f;
+            const float legAvail = max(40.f, rw - 16.f);
+            auto legRowW = [&](size_t a, size_t b, float fs, float gap2, float dot) {
+                float w = 0.f;
+                for (size_t i = a; i < b; i++) {
+                    w += dot * 1.5f + textWdp(lg[i].label, RL_SYS_BOLD, fs);
+                    if (i + 1 < b) w += gap2;
+                }
+                return w;
+            };
+            const bool twoLegRows = (legRowW(0, lg.size(), baseFs, baseGap, baseDot) > legAvail && lg.size() >= 2);
+            const size_t legSplit = twoLegRows ? (lg.size() + 1) / 2 : lg.size();
+            const float legRowH = max(13.f, lineHdp("A", RL_SYS_BOLD, baseFs));
+            const float legendH = twoLegRows ? (2.f * legRowH + 8.f) : (legRowH + 6.f);
+
             const float kx0 = rx + 10.f, kw0 = rw - 20.f, ky0 = inspY + inspH + 5.f;
-            const float kh0 = hy0 + hh - ky0 - 24.f, gap = 2.5f;
-            const float rowH = min((kh0 - 3 * gap) / 4.f, 30.f), kbTotal = 4 * rowH + 3 * gap;
+            const float kh0 = max(40.f, hy0 + hh - ky0 - legendH - 4.f), gap = 2.5f;
+            const float rowH = min((kh0 - 3 * gap) / 4.f, 34.f), kbTotal = 4 * rowH + 3 * gap;
             const float kyS = ky0 + max(0.f, (kh0 - kbTotal) / 2.f);
             for (int ri = 0; ri < KeymapHeatmap::NUM_ROWS; ++ri) {
                 const auto& row = KeymapHeatmap::rowLayout(langIdx, shIdx, ri);
@@ -2445,33 +2937,38 @@ static void drawSession(Uint32 now) {
                     FRR(kx + 1.f, ky + 1.f, max(2.f, kwid - 2.f), max(2.f, faceH - 2.f), 3.6f, face);
 
                     bool hiLbl = S.hi && !k.special && !k.shift && !k.label.empty();
-                    float sp = (k.special || k.shift) ? 7.f : min(hiLbl ? 13.f : 10.f, faceH * (hiLbl ? 0.54f : 0.44f));
-                    while (sp > 5.f && textWdp(k.label, RL_SYS_BOLD, sp) > kwid - 3.f) sp -= 0.5f;
-                    drawTextCenterDp(k.label, kx + kwid * 0.5f, ky, faceH, RL_SYS_BOLD, sp, txt);
+                    float startSp = (k.special || k.shift) ? min(10.f, faceH * 0.44f) : min(hiLbl ? 13.f : 10.5f, faceH * (hiLbl ? 0.54f : 0.46f));
+                    int kpx = fitPx(k.label, RL_SYS_BOLD, max(1, PX(startSp)), D(max(3.f, kwid - 3.f)), 0.55f);
+                    TM km = measureText(k.label, RL_SYS_BOLD, kpx);
+                    drawText(k.label, D(kx + kwid * 0.5f) - km.w * 0.5f, D(ky + faceH * 0.5f) - (km.asc + km.desc) * 0.5f, RL_SYS_BOLD, kpx, txt);
                     if (k.homing) FRR(kx + kwid * 0.5f - 4.f, ky + faceH - 4.f, 8.f, 1.5f, 0.8f, txt);
                     addHit(ID_HEAT_KEY + ri * 20 + (int)ki, kx, ky, kwid, rowH);
                     kx += kwid + gap;
                 }
             }
-            {   // Exact HUD 5-tier legend dots (scaled down to fit narrow panels)
-                const auto& lg = KeymapHeatmap::legendItems();
-                const float ly = hy0 + hh - 16.f;
-                const float baseFs = 8.2f, baseGap = 10.f, baseDot = 6.f;
-                float tot = 0.f;
-                for (const auto& it : lg) tot += baseGap + textWdp(it.label, RL_SYS_BOLD, baseFs) + baseGap;
-                tot -= baseGap;
-                const float avail = max(40.f, rw - 12.f);
-                const float k = min(1.f, avail / max(1.f, tot));
-                const float fs = baseFs * k, gap2 = baseGap * k, dot = max(3.5f, baseDot * k);
-                const float lx0 = rx + (rw - tot * k) * 0.5f;
-                float lx = lx0;
-                for (const auto& it : lg) {
-                    FRR(lx, ly + (12.f - dot) * 0.5f, dot, dot, dot * 0.5f, HEX(it.dotRgb));
-                    lx += dot * 1.5f;
-                    drawTextDp(it.label, lx, ly + (1.f - k) * 6.f, RL_SYS_BOLD, fs, HEX(0xB6B9E6), 0, 12.f);
-                    lx += textWdp(it.label, RL_SYS_BOLD, fs) + gap2;
+            {   // Exact HUD 5-tier legend dots (10dp base, wrapped to 2 rows on narrow panels)
+                auto drawLegRow = [&](size_t a, size_t b, float ly) {
+                    float tot = legRowW(a, b, baseFs, baseGap, baseDot);
+                    float k = min(1.f, legAvail / max(1.f, tot));
+                    float fs = max(8.f, baseFs * k), gap2 = baseGap * k, dot = max(4.f, baseDot * k);
+                    float rwActual = legRowW(a, b, fs, gap2, dot);
+                    float lx = rx + (rw - rwActual) * 0.5f;
+                    for (size_t i = a; i < b; i++) {
+                        FRR(lx, ly + (legRowH - dot) * 0.5f, dot, dot, dot * 0.5f, HEX(lg[i].dotRgb));
+                        lx += dot * 1.5f;
+                        drawTextDp(lg[i].label, lx, ly, RL_SYS_BOLD, fs, HEX(0xB6B9E6), 0, legRowH);
+                        lx += textWdp(lg[i].label, RL_SYS_BOLD, fs) + gap2;
+                    }
+                };
+                if (!twoLegRows) {
+                    drawLegRow(0, lg.size(), hy0 + hh - legRowH - 4.f);
+                } else {
+                    float ly0 = hy0 + hh - 2.f * legRowH - 6.f;
+                    drawLegRow(0, legSplit, ly0);
+                    drawLegRow(legSplit, lg.size(), ly0 + legRowH + 2.f);
                 }
             }
+            restoreClip();
         }
         gAlpha = p * (isPressed(ID_DONE) ? 0.85f : 1.f);
         {
@@ -2486,13 +2983,16 @@ static void drawSession(Uint32 now) {
 
 // Frame orchestration inside HUD target or fullscreen
 static void sessionPrepare(Uint32 now) {
-    const SM m = sessMetrics(S.word); const float W = surfW / dp;
-    float handW = jsRound(W * 0.135f), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
+    const SM m = sessMetrics(S.word); const float W = surfW / dp, H = surfH / dp;
+    float availH = max(80.f, (H - m.bottomM) - (m.topBarH + m.stripH + m.gapV));
+    float handW = guideHandW(W, availH, m.kbH), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
     int gs = fingerGuide ? 1 : 0;
     kbTexture(kbGeom(m, W, visW, gs), gs, now);
 }
 
 static void renderEmbeddedFrame(int outW, int outH, Uint32 now) {
+    gFrameGen++;
+    trimFrameCaches();
     winPxW = max(64, outW); winPxH = max(64, outH);
     const int iw = winPxW, ih = winPxH;
     surfW = iw; surfH = ih; uiShortPx = min(iw, ih); uiLongPx = max(iw, ih);
@@ -2689,6 +3189,7 @@ void open(SDL_Window* w, SDL_Renderer* rd, int pw, int ph, int fw, int fh, const
         guideT.snap(fingerGuide ? 1.f : 0.f);
         replayContent(nowMs());
     }
+#ifdef DEBUG
     if (const char* dbg = std::getenv("LT_DEBUG")) {   // TEMP screenshot hook
         if (!std::strcmp(dbg, "session") || !std::strcmp(dbg, "done")) {
             Uint32 t = nowMs();
@@ -2703,6 +3204,7 @@ void open(SDL_Window* w, SDL_Renderer* rd, int pw, int ph, int fw, int fh, const
             }
         }
     }
+#endif
 }
 
 void close() {
@@ -2786,7 +3288,8 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int w, int h) {
 }
 
 void resetAssets() {
-    for (auto& kv : texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
+    for (auto& kv : texLru) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
+    texLru.clear();
     texCache.clear();
     for (auto& kv : textCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     textCache.clear();
@@ -2795,11 +3298,14 @@ void resetAssets() {
     hbClearPieces();
     for (auto& kv : cardLayers) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     cardLayers.clear();
-    glowTex = nullptr; rampTex = nullptr;
+    if (glowTex) { SDL_DestroyTexture(glowTex); glowTex = nullptr; }
+    if (rampTex) { SDL_DestroyTexture(rampTex); rampTex = nullptr; }
     for (auto& s : KBS) { if (s.t) SDL_DestroyTexture(s.t); s = KbSlot(); }
     if (gradTex) { SDL_DestroyTexture(gradTex); gradTex = nullptr; }
     if (clipLayerTex) { SDL_DestroyTexture(clipLayerTex); clipLayerTex = nullptr; }
+    clipLayerRen = nullptr;
     clipLayerW = clipLayerH = 0;
+    clipLayerOwner = 0; clipLayerSig = 0;
     gPremultOK = -1;
 }
 

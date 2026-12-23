@@ -46,10 +46,23 @@ void ensureAttemptsLoaded() {
 }
 
 void saveAttempts() {
-    std::ofstream out(attemptsFilePath(), std::ios::trunc);
-    if (!out.good()) return;
-    for (const auto& kv : gAttempts) {
-        out << kv.first << '=' << kv.second << '\n';
+    std::string path = attemptsFilePath();
+    std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+        if (!out.good()) return;
+        for (const auto& kv : gAttempts) {
+            out << kv.first << '=' << kv.second << '\n';
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::remove(tmp.c_str());
+            return;
+        }
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
     }
 }
 
@@ -204,17 +217,26 @@ std::string sanitizeInlinePreview(const std::string& src) {
     std::string out;
     out.reserve(std::min<size_t>(src.size(), 260));
     bool prevSpace = true;
-    for (char ch : src) {
-        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+    for (size_t i = 0; i < src.size();) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
             if (!prevSpace) {
+                if (out.size() + 1 > 260) break;
                 out.push_back(' ');
                 prevSpace = true;
             }
-        } else {
-            out.push_back(ch);
-            prevSpace = false;
+            ++i;
+            continue;
         }
-        if (out.size() >= 260) break;
+        size_t n = 1;
+        if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        if (i + n > src.size()) break;
+        if (out.size() + n > 260) break;
+        out.append(src, i, n);
+        prevSpace = false;
+        i += n;
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out;

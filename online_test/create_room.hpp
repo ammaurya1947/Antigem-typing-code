@@ -42,13 +42,15 @@ void joinRoomById(const std::string& roomId,
                   std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb);
 void openRoomForReview(const std::string& roomId,
                        std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb);
+void openLiveAnalysis(const std::string& roomId,
+                      std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb);
 
 // Room actions
 void leaveRoom();
 void toggleReady();
 void startExam();
 void removeCandidate(const std::string& pid);
-void cancelRoom();
+void cancelRoom(std::function<void()> onDone = {});
 void updatePreTestSettings(const OnlineTest::TestSettings& ts);
 
 // Typing engine live & final sync hooks

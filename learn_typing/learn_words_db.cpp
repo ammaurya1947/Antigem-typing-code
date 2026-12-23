@@ -1,9 +1,18 @@
+#if !defined(_WIN32)
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#include <sys/types.h>
+#endif
 #include "learn_words_db.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <limits>
+#include <string_view>
 #include <unordered_map>
 
 namespace LearnWordsDB {
@@ -72,16 +81,36 @@ static bool parseJsonString(const char*& p, const char* end, std::string& out) {
     return false;
 }
 
-static void parseStringArray(const std::string& line, const char* key, std::vector<std::string>& out) {
-    std::string pat = std::string("\"") + key + "\":[";
-    size_t pos = line.find(pat);
-    if (pos == std::string::npos) {
-        pat = std::string("\"") + key + "\": [";
-        pos = line.find(pat);
-        if (pos == std::string::npos) return;
+static inline bool startsWith(std::string_view sv, std::string_view pfx) {
+    return sv.size() >= pfx.size() && sv.compare(0, pfx.size(), pfx) == 0;
+}
+
+static size_t findJsonKeyValue(std::string_view line, std::string_view key) {
+    size_t pos = 0;
+    while (pos < line.size()) {
+        size_t q = line.find('"', pos);
+        if (q == std::string_view::npos) return std::string_view::npos;
+        size_t start = q + 1;
+        if (start + key.size() < line.size() &&
+            line.compare(start, key.size(), key) == 0 &&
+            line[start + key.size()] == '"') {
+            size_t after = start + key.size() + 1;
+            while (after < line.size() && (line[after] == ' ' || line[after] == '\t')) after++;
+            if (after < line.size() && line[after] == ':') return after + 1;
+        }
+        pos = start;
     }
-    const char* p = line.data() + pos + pat.size();
+    return std::string_view::npos;
+}
+
+static void parseStringArray(std::string_view line, std::string_view key, std::vector<std::string>& out) {
+    size_t valPos = findJsonKeyValue(line, key);
+    if (valPos == std::string_view::npos) return;
+    const char* p = line.data() + valPos;
     const char* end = line.data() + line.size();
+    skipWs(p, end);
+    if (p >= end || *p != '[') return;
+    p++;
     std::string item;
     while (p < end) {
         skipWs(p, end);
@@ -96,22 +125,20 @@ static void parseStringArray(const std::string& line, const char* key, std::vect
     }
 }
 
-static std::string parseFieldString(const std::string& line, const char* key) {
-    std::string pat = std::string("\"") + key + "\":";
-    size_t pos = line.find(pat);
-    if (pos == std::string::npos) return {};
-    const char* p = line.data() + pos + pat.size();
+static std::string parseFieldString(std::string_view line, std::string_view key) {
+    size_t valPos = findJsonKeyValue(line, key);
+    if (valPos == std::string_view::npos) return {};
+    const char* p = line.data() + valPos;
     const char* end = line.data() + line.size();
     std::string out;
     parseJsonString(p, end, out);
     return out;
 }
 
-static int parseFieldInt(const std::string& line, const char* key) {
-    std::string pat = std::string("\"") + key + "\":";
-    size_t pos = line.find(pat);
-    if (pos == std::string::npos) return 0;
-    const char* p = line.data() + pos + pat.size();
+static int parseFieldInt(std::string_view line, std::string_view key) {
+    size_t valPos = findJsonKeyValue(line, key);
+    if (valPos == std::string_view::npos) return 0;
+    const char* p = line.data() + valPos;
     const char* end = line.data() + line.size();
     skipWs(p, end);
     int v = 0;
@@ -134,20 +161,20 @@ static void ensureIndex() {
     std::string buf;
     char chunk[8192];
 
-    auto processLine = [&](uint64_t lineStart, const std::string& line) {
+    auto processLine = [&](uint64_t lineStart, std::string_view line) {
         size_t first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) return;
-        const std::string trimmed = line.substr(first);
-        if (trimmed.rfind("\"hindi\"", 0) == 0) { curLang = 1; inCombos = false; return; }
-        if (trimmed.rfind("\"english\"", 0) == 0) { curLang = 0; inCombos = false; return; }
-        if (curLang >= 0 && trimmed.rfind("\"combinations\"", 0) == 0) { inCombos = true; return; }
+        if (first == std::string_view::npos) return;
+        std::string_view trimmed = line.substr(first);
+        if (startsWith(trimmed, "\"hindi\"")) { curLang = 1; inCombos = false; return; }
+        if (startsWith(trimmed, "\"english\"")) { curLang = 0; inCombos = false; return; }
+        if (curLang >= 0 && startsWith(trimmed, "\"combinations\"")) { inCombos = true; return; }
         if (inCombos && curLang >= 0) {
             if (trimmed[0] == ']') { inCombos = false; return; }
-            if (trimmed.rfind("{\"id\":\"", 0) == 0) {
+            if (startsWith(trimmed, "{\"id\":\"")) {
                 size_t q = trimmed.find('"', 7);
-                if (q != std::string::npos) {
-                    std::string id = trimmed.substr(7, q - 7);
-                    idx.entries[curLang][id] = {lineStart, (uint32_t)line.size()};
+                if (q != std::string_view::npos) {
+                    std::string_view id = trimmed.substr(7, q - 7);
+                    idx.entries[curLang].emplace(std::string(id), EntryLoc{lineStart, static_cast<uint32_t>(line.size())});
                 }
             }
         }
@@ -161,9 +188,13 @@ static void ensureIndex() {
         size_t seg = 0;
         for (size_t i = 0; i < n; i++) {
             if (chunk[i] == '\n') {
-                buf.append(chunk + seg, i - seg);
-                processLine(lineStart, buf);
-                buf.clear();
+                if (buf.empty()) {
+                    processLine(lineStart, std::string_view(chunk + seg, i - seg));
+                } else {
+                    buf.append(chunk + seg, i - seg);
+                    processLine(lineStart, std::string_view(buf.data(), buf.size()));
+                    buf.clear();
+                }
                 lineStart = pos + i + 1;
                 seg = i + 1;
             }
@@ -171,7 +202,7 @@ static void ensureIndex() {
         if (seg < n) buf.append(chunk + seg, n - seg);
         pos += n;
     }
-    if (!buf.empty()) processLine(lineStart, buf);
+    if (!buf.empty()) processLine(lineStart, std::string_view(buf.data(), buf.size()));
     std::fclose(fp);
 }
 
@@ -208,9 +239,17 @@ bool loadPracticePool(bool hindi, const std::vector<std::string>& setIds, Practi
     FILE* fp = std::fopen(idx.path.c_str(), "rb");
     if (!fp) return false;
 #if defined(_WIN32)
-    _fseeki64(fp, (long long)it->second.offset, SEEK_SET);
+    if (it->second.offset > static_cast<uint64_t>(std::numeric_limits<long long>::max()) ||
+        _fseeki64(fp, static_cast<long long>(it->second.offset), SEEK_SET) != 0) {
+        std::fclose(fp);
+        return false;
+    }
 #else
-    std::fseek(fp, (long)it->second.offset, SEEK_SET);
+    if (it->second.offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+        fseeko(fp, static_cast<off_t>(it->second.offset), SEEK_SET) != 0) {
+        std::fclose(fp);
+        return false;
+    }
 #endif
     std::string line(it->second.length, '\0');
     size_t got = std::fread(&line[0], 1, line.size(), fp);
@@ -218,12 +257,13 @@ bool loadPracticePool(bool hindi, const std::vector<std::string>& setIds, Practi
     if (got == 0) return false;
     line.resize(got);
 
-    out.type = parseFieldString(line, "type");
-    out.realWordCount = parseFieldInt(line, "realWordCount");
+    std::string_view lineView(line.data(), line.size());
+    out.type = parseFieldString(lineView, "type");
+    out.realWordCount = parseFieldInt(lineView, "realWordCount");
 
     std::vector<std::string> words, nums;
-    if (out.type != "number_practice") parseStringArray(line, "words", words);
-    if (out.type == "number_practice" || out.type == "mixed_practice") parseStringArray(line, "numberSequences", nums);
+    if (out.type != "number_practice") parseStringArray(lineView, "words", words);
+    if (out.type == "number_practice" || out.type == "mixed_practice") parseStringArray(lineView, "numberSequences", nums);
 
     out.items.reserve(words.size() + nums.size());
     out.items.insert(out.items.end(), std::make_move_iterator(words.begin()), std::make_move_iterator(words.end()));

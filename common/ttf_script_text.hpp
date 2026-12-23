@@ -75,9 +75,17 @@ inline TTF_Font* openMemFont(int idx, float px, TTF_HintingFlags hinting = TTF_H
 inline TTF_Font* openDevaFont(bool bold, float px, TTF_HintingFlags hinting = TTF_HINTING_LIGHT, const char* preferredPath = nullptr) {
     TTF_Font* fb = nullptr;
     bool fromBoldFace = bold;
-    if (preferredPath && *preferredPath && fileExists(preferredPath)) {
-        fb = TTF_OpenFont(preferredPath, px);
-        fromBoldFace = false;
+    if (preferredPath && *preferredPath) {
+        static std::string cachedPrefPath;
+        static bool cachedPrefExists = false;
+        if (cachedPrefPath != preferredPath) {
+            cachedPrefPath = preferredPath;
+            cachedPrefExists = fileExists(preferredPath);
+        }
+        if (cachedPrefExists) {
+            fb = TTF_OpenFont(preferredPath, px);
+            fromBoldFace = false;
+        }
     }
     if (!fb) {
         fb = openMemFont(bold ? 10 : 9, px, hinting);
@@ -96,13 +104,19 @@ inline TTF_Font* openDevaFont(bool bold, float px, TTF_HintingFlags hinting = TT
             "/System/Library/Fonts/Kohinoor.ttc",
             "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",
         };
-        for (const char* p : cands) {
-            if (!fileExists(p)) continue;
-            fb = TTF_OpenFont(p, px);
-            if (fb) {
-                fromBoldFace = false;
+        static const char* cachedCand = nullptr;
+        static bool candProbed = false;
+        if (!candProbed) {
+            candProbed = true;
+            for (const char* p : cands) {
+                if (!fileExists(p)) continue;
+                cachedCand = p;
                 break;
             }
+        }
+        if (cachedCand) {
+            fb = TTF_OpenFont(cachedCand, px);
+            if (fb) fromBoldFace = false;
         }
     }
     if (fb) {
@@ -150,8 +164,10 @@ inline void splitRuns(TTF_Font* latFont, TTF_Font* devaFont, const char* s, size
         bool deva;
         bool neutral;
     };
-    std::vector<Tok> toks;
-    toks.reserve(n);
+    thread_local std::vector<Tok> toks;
+    thread_local std::vector<uint8_t> nextNonNeutralDeva;
+    toks.clear();
+    if (toks.capacity() < n) toks.reserve(n);
 
     size_t i = 0;
     while (i < n) {
@@ -161,13 +177,19 @@ inline void splitRuns(TTF_Font* latFont, TTF_Font* devaFont, const char* s, size
         if (c0 < 0x80) {
             cp = c0;
             i += 1;
-        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n) {
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n &&
+                   ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
             cp = ((c0 & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
             i += 2;
-        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n) {
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n &&
+                   ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
             cp = ((c0 & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F);
             i += 3;
-        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n) {
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n &&
+                   ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 2] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 3] & 0xC0) == 0x80) {
             cp = ((c0 & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12) |
                  (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
             i += 4;
@@ -186,22 +208,23 @@ inline void splitRuns(TTF_Font* latFont, TTF_Font* devaFont, const char* s, size
 
     if (toks.empty()) return;
 
+    const size_t m = toks.size();
+    nextNonNeutralDeva.resize(m);
+    bool upcomingDeva = true; // trailing neutrals after Devanagari stay Devanagari
+    for (size_t k = m; k-- > 0;) {
+        if (!toks[k].neutral) upcomingDeva = toks[k].deva;
+        nextNonNeutralDeva[k] = upcomingDeva ? 1 : 0;
+    }
+
     bool curDeva = false;
     bool haveCur = false;
     size_t runStart = 0;
 
-    for (size_t k = 0; k < toks.size(); ++k) {
+    for (size_t k = 0; k < m; ++k) {
         bool wantDeva = toks[k].deva;
         if (toks[k].neutral) {
             if (haveCur && curDeva) {
-                bool nextIsDevaOrEos = true;
-                for (size_t m = k + 1; m < toks.size(); ++m) {
-                    if (!toks[m].neutral) {
-                        nextIsDevaOrEos = toks[m].deva;
-                        break;
-                    }
-                }
-                wantDeva = nextIsDevaOrEos;
+                wantDeva = (k + 1 < m) ? (nextNonNeutralDeva[k + 1] != 0) : true;
             } else {
                 wantDeva = false;
             }
@@ -227,9 +250,38 @@ inline void splitRuns(TTF_Font* latFont, TTF_Font* devaFont, const char* s, size
 inline void withBareMarkScript(TTF_Font* f, bool isDeva, const char* s, size_t n, bool& didOverride) {
     didOverride = false;
     if (!f || !isDeva || n == 0) return;
-    if (HindiKeymap::isStandaloneDevaMark(std::string(s, n))) {
-        TTF_SetFontScript(f, TTF_GetGlyphScript(' '));
-        didOverride = true;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c0 = (unsigned char)s[i];
+        uint32_t cp = 0;
+        if (c0 < 0x80) {
+            cp = c0;
+            i += 1;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+            cp = ((c0 & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            i += 2;
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n &&
+                   ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
+            cp = ((c0 & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F);
+            i += 3;
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n &&
+                   ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 2] & 0xC0) == 0x80 &&
+                   ((unsigned char)s[i + 3] & 0xC0) == 0x80) {
+            cp = ((c0 & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12) |
+                 (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
+            i += 4;
+        } else {
+            i += 1;
+            continue;
+        }
+        if (cp == 0x200C || cp == 0x200D || cp == 0xFEFF) continue;
+        if (HindiKeymap::isCombiningDeva(cp)) {
+            TTF_SetFontScript(f, TTF_GetGlyphScript(' '));
+            didOverride = true;
+        }
+        return;
     }
 }
 
@@ -246,7 +298,7 @@ inline bool measureString(TTF_Font* latFont, TTF_Font* devaFont, const char* s, 
         return TTF_GetStringSize(f, s, n, outW, outH);
     }
 
-    static std::vector<ScriptRun> runs;
+    thread_local std::vector<ScriptRun> runs;
     splitRuns(latFont, devaFont, s, n, runs);
     if (runs.empty()) return true;
 
@@ -289,7 +341,7 @@ inline SDL_Surface* renderStringBlended(TTF_Font* latFont, TTF_Font* devaFont, c
         return TTF_RenderText_Blended(f, s, n, col);
     }
 
-    static std::vector<ScriptRun> runs;
+    thread_local std::vector<ScriptRun> runs;
     splitRuns(latFont, devaFont, s, n, runs);
     if (runs.empty()) return nullptr;
 
@@ -359,19 +411,45 @@ inline SDL_Surface* renderStringBlended(TTF_Font* latFont, TTF_Font* devaFont, c
 inline void appendUtf8Capped(std::string& dst, const std::string& src, size_t maxCodepoints) {
     size_t cp = 0;
     for (unsigned char c : dst) {
-        if ((c & 0xC0) != 0x80) ++cp;
+        if ((c & 0xC0) != 0x80) {
+            if (++cp >= maxCodepoints) return;
+        }
     }
-    for (size_t i = 0; i < src.size();) {
+    const size_t srcLen = src.size();
+    size_t runStart = 0;
+    auto flushRun = [&](size_t end) {
+        if (end > runStart) dst.append(src, runStart, end - runStart);
+    };
+    for (size_t i = 0; i < srcLen;) {
         unsigned char u = (unsigned char)src[i];
-        size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + n > src.size()) n = src.size() - i;
+        size_t n = 1;
+        if (u < 0x80) {
+            n = 1;
+        } else if ((u & 0xE0) == 0xC0 && i + 1 < srcLen && ((unsigned char)src[i + 1] & 0xC0) == 0x80) {
+            n = 2;
+        } else if ((u & 0xF0) == 0xE0 && i + 2 < srcLen &&
+                   ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)src[i + 2] & 0xC0) == 0x80) {
+            n = 3;
+        } else if ((u & 0xF8) == 0xF0 && i + 3 < srcLen &&
+                   ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)src[i + 2] & 0xC0) == 0x80 &&
+                   ((unsigned char)src[i + 3] & 0xC0) == 0x80) {
+            n = 4;
+        }
         if (u >= 32 && u != 127) {
-            if (cp >= maxCodepoints) break;
-            dst.append(src, i, n);
+            if (cp >= maxCodepoints) {
+                flushRun(i);
+                return;
+            }
             ++cp;
+        } else {
+            flushRun(i);
+            runStart = i + n;
         }
         i += n;
     }
+    flushRun(srcLen);
 }
 
 }  // namespace TTF_ScriptText

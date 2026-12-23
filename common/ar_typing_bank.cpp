@@ -66,7 +66,7 @@ int countCharsUtf8(const std::string& s) {
 std::string makePreview(const std::string& text) {
     if (text.size() <= 140) return text;
     size_t cut = 136;
-    while (cut < text.size() && ((unsigned char)text[cut] & 0xC0) == 0x80) --cut;
+    while (cut > 0 && cut < text.size() && ((unsigned char)text[cut] & 0xC0) == 0x80) --cut;
     return text.substr(0, cut) + "...";
 }
 

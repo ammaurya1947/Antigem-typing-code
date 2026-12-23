@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -14,12 +15,33 @@ namespace {
 
 ActiveState g_st;
 std::string g_roomEtag;
+uint64_t g_sessionGen = 0;
 bool g_pollInFlight = false;
 float g_pollT = 0.f;
 float g_hbT = 0.f;
 int64_t g_lastProgMs = 0;
 size_t g_lastProgHash = 0;
+int64_t g_lastClockSyncMs = 0;
+int64_t g_lastHostOfflinePatchMs = 0;
+std::string g_lastHostOfflinePatchRoom;
+int64_t g_lastExpiredPatchMs = 0;
+std::string g_lastExpiredPatchRoom;
 std::function<void(const OnlineTest::RoomInfo&, const OnlineTest::CandidateEntry&)> g_launchCb;
+
+int64_t steadyNowMs() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void maybeSyncServerClock() {
+    const int64_t nowSteady = steadyNowMs();
+    if (!FirebaseClient::serverOffsetSynced() || g_lastClockSyncMs == 0 ||
+        nowSteady - g_lastClockSyncMs >= 600000LL) {
+        g_lastClockSyncMs = nowSteady;
+        FirebaseClient::syncServerTimeOffsetAsync({});
+    }
+}
 
 std::string genId(const std::string& prefix) {
     static std::mt19937_64 rng((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() ^ 0xA119A71ULL);
@@ -95,35 +117,52 @@ void resolveUniqueCandidateName(const std::string& roomJson,
     outRenamed = false;
 }
 
-void evaluateTimeouts(OnlineTest::RoomInfo& rm, std::vector<OnlineTest::CandidateEntry>& cands) {
+bool evaluateTimeouts(OnlineTest::RoomInfo& rm, std::vector<OnlineTest::CandidateEntry>& cands) {
     int64_t nowMs = FirebaseClient::serverNowMs();
-    if (nowMs <= 1000000000000LL) return;
+    if (nowMs <= 1000000000000LL) return false;
+    bool changed = false;
+    const int64_t nowSteady = steadyNowMs();
 
-    // Two-step Host disconnect detection -> 5-minute pre-start expiry
-    if (rm.status != OnlineTest::RoomStatus::Completed && !rm.effectiveCompleted) {
+    // Two-step Host disconnect detection -> 5-minute pre-start expiry (Room mode only; Live Tests run unattended for 24h)
+    if (rm.settings.roomMode != "live" && rm.status != OnlineTest::RoomStatus::Completed && !rm.effectiveCompleted) {
         if (rm.hostConnected && rm.hostLastSeenMs > 0 && nowMs - rm.hostLastSeenMs > 12000LL && !g_st.isHost) {
             rm.hostConnected = false;
             if (rm.hostOfflineSinceMs <= 0) rm.hostOfflineSinceMs = rm.hostLastSeenMs + 12000LL;
-            FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rm.roomId,
-                                           "{\"hostConnected\":false,\"hostOfflineSince\":" +
-                                               std::to_string((long long)rm.hostOfflineSinceMs) + "}",
-                                           {});
+            changed = true;
+            if (g_lastHostOfflinePatchRoom != rm.roomId || g_lastHostOfflinePatchMs == 0 ||
+                nowSteady - g_lastHostOfflinePatchMs >= 20000LL) {
+                g_lastHostOfflinePatchRoom = rm.roomId;
+                g_lastHostOfflinePatchMs = nowSteady;
+                FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rm.roomId,
+                                               "{\"hostConnected\":false,\"hostOfflineSince\":" +
+                                                   std::to_string((long long)rm.hostOfflineSinceMs) + "}",
+                                               {});
+            }
         }
         if (!rm.hostConnected && rm.status == OnlineTest::RoomStatus::Waiting &&
             rm.hostOfflineSinceMs > 0 && nowMs - rm.hostOfflineSinceMs >= 300000LL) {
             rm.status = OnlineTest::RoomStatus::Expired;
-            FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rm.roomId, "{\"status\":\"expired\"}", {});
+            changed = true;
+            if (g_lastExpiredPatchRoom != rm.roomId || g_lastExpiredPatchMs == 0 ||
+                nowSteady - g_lastExpiredPatchMs >= 20000LL) {
+                g_lastExpiredPatchRoom = rm.roomId;
+                g_lastExpiredPatchMs = nowSteady;
+                FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rm.roomId, "{\"status\":\"expired\"}", {});
+            }
         }
     }
     for (auto& c : cands) {
         if ((!c.connected || (c.lastSeenMs > 0 && nowMs - c.lastSeenMs > 15000LL)) &&
-            c.status != OnlineTest::CandidateStatus::Completed) {
+            c.status != OnlineTest::CandidateStatus::Completed &&
+            c.status != OnlineTest::CandidateStatus::Disconnected) {
             c.status = OnlineTest::CandidateStatus::Disconnected;
+            changed = true;
         }
     }
+    return changed;
 }
 
-void parseRoomSnapshot(const std::string& roomId, const std::string& json) {
+void parseRoomSnapshot(const std::string& roomId, const std::string& json, bool checkSelfRemoval = true) {
     OnlineTest::RoomInfo rm = OnlineTest::parseRoomJson(roomId, json);
     int64_t nowMs = FirebaseClient::serverNowMs();
 
@@ -165,11 +204,19 @@ void parseRoomSnapshot(const std::string& roomId, const std::string& json) {
         }
     }
 
-    if (g_st.inRoom && !g_st.myParticipantId.empty() && !g_st.examFinished &&
+    if (checkSelfRemoval && g_st.inRoom && !g_st.myParticipantId.empty() && !g_st.examFinished &&
         rm.status == OnlineTest::RoomStatus::Waiting) {
         if (!byPid.count(g_st.myParticipantId)) {
-            g_st.statusBanner = "You were removed from the room by the Host.";
+            ++g_sessionGen;
             g_st.inRoom = false;
+            g_st.room = OnlineTest::RoomInfo{};
+            g_st.candidates.clear();
+            g_st.myParticipantId.clear();
+            g_st.myAttemptId.clear();
+            g_roomEtag.clear();
+            g_pollInFlight = false;
+            g_st.statusBanner = "You were removed from the room by the Host.";
+            ++g_st.revision;
             return;
         }
     }
@@ -203,7 +250,9 @@ void parseRoomSnapshot(const std::string& roomId, const std::string& json) {
     ++g_st.revision;
 
     if (g_st.room.status == OnlineTest::RoomStatus::Cancelled) {
-        g_st.statusBanner = "Room was cancelled by Host.";
+        g_st.statusBanner = (g_st.room.settings.roomMode == "live")
+                                ? "Live Test was ended by Creator."
+                                : "Room was cancelled by Host.";
     } else if (g_st.room.status == OnlineTest::RoomStatus::Expired) {
         g_st.statusBanner = "Room expired due to Host inactivity timeout.";
     } else if (!g_st.nameAdjustedMsg.empty() && g_st.room.status == OnlineTest::RoomStatus::Waiting) {
@@ -237,14 +286,14 @@ void parseRoomSnapshot(const std::string& roomId, const std::string& json) {
 void pollRoomNow() {
     if (!g_st.inRoom || g_st.room.roomId.empty() || g_pollInFlight) return;
     g_pollInFlight = true;
+    const uint64_t gen = g_sessionGen;
     std::string rid = g_st.room.roomId;
-    FirebaseClient::rtdbGetWithEtagAsync("AnywhereTests/rooms/" + rid, g_roomEtag, [rid](const FirebaseClient::Response& r) {
+    FirebaseClient::rtdbGetWithEtagAsync("AnywhereTests/rooms/" + rid, g_roomEtag, [rid, gen](const FirebaseClient::Response& r) {
+        if (gen != g_sessionGen) return;
         g_pollInFlight = false;
         if (!g_st.inRoom || g_st.room.roomId != rid || !r.ok) return;
         if (r.notModified) {
-            const auto before = g_st.room.status;
-            evaluateTimeouts(g_st.room, g_st.candidates);
-            if (before != g_st.room.status) ++g_st.revision;
+            if (evaluateTimeouts(g_st.room, g_st.candidates)) ++g_st.revision;
             if (g_st.room.status == OnlineTest::RoomStatus::Expired) {
                 g_st.statusBanner = "Room expired due to Host inactivity timeout.";
             }
@@ -254,9 +303,10 @@ void pollRoomNow() {
         if (r.body.empty() || r.body == "null") {
             g_st.statusBanner = "Room no longer exists.";
             g_st.room.status = OnlineTest::RoomStatus::Expired;
+            ++g_st.revision;
             return;
         }
-        parseRoomSnapshot(rid, r.body);
+        parseRoomSnapshot(rid, r.body, true);
     });
 }
 
@@ -265,7 +315,9 @@ void sendHeartbeat() {
     if (g_st.room.status == OnlineTest::RoomStatus::Completed || g_st.room.effectiveCompleted) return;
     std::string base = "AnywhereTests/rooms/" + g_st.room.roomId;
     if (g_st.isHost) {
-        FirebaseClient::rtdbPatchAsync(base, "{\"hostConnected\":true,\"hostOfflineSince\":0,\"hostLastSeen\":{\".sv\":\"timestamp\"}}", {});
+        if (g_st.room.settings.roomMode != "live") {
+            FirebaseClient::rtdbPatchAsync(base, "{\"hostConnected\":true,\"hostOfflineSince\":0,\"hostLastSeen\":{\".sv\":\"timestamp\"}}", {});
+        }
         if (!g_st.myParticipantId.empty() && !g_st.examFinished) {
             FirebaseClient::rtdbPatchAsync(base + "/participants/" + g_st.myParticipantId,
                                            "{\"connected\":true,\"lastSeen\":{\".sv\":\"timestamp\"}}", {});
@@ -279,6 +331,7 @@ void sendHeartbeat() {
 }  // namespace
 
 void reset() {
+    ++g_sessionGen;
     g_st = ActiveState{};
     g_roomEtag.clear();
     g_pollInFlight = false;
@@ -286,6 +339,10 @@ void reset() {
     g_hbT = 0.f;
     g_lastProgMs = 0;
     g_lastProgHash = 0;
+    g_lastHostOfflinePatchMs = 0;
+    g_lastHostOfflinePatchRoom.clear();
+    g_lastExpiredPatchMs = 0;
+    g_lastExpiredPatchRoom.clear();
 }
 
 void setExamLaunchCallback(std::function<void(const OnlineTest::RoomInfo&, const OnlineTest::CandidateEntry&)> fn) {
@@ -379,9 +436,10 @@ void fetchLiveRooms(std::function<void(bool ok, const std::vector<OnlineTest::Ro
         });
     };
     if (!FirebaseClient::serverOffsetSynced()) {
+        g_lastClockSyncMs = steadyNowMs();
         FirebaseClient::syncServerTimeOffsetAsync([runFetch = std::move(runFetch)](bool, int64_t) mutable { runFetch(); });
     } else {
-        FirebaseClient::syncServerTimeOffsetAsync({});
+        maybeSyncServerClock();
         runFetch();
     }
 }
@@ -389,8 +447,10 @@ void fetchLiveRooms(std::function<void(bool ok, const std::vector<OnlineTest::Ro
 void createRoom(const OnlineTest::HostCreateDraft& draft,
                 const std::string& hostName,
                 std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
-    FirebaseClient::syncServerTimeOffsetAsync({});
+    maybeSyncServerClock();
+    const uint64_t reqGen = g_sessionGen;
     FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+        if (reqGen != g_sessionGen) return;
         std::string myUid = !uid.empty() ? uid : FirebaseClient::authUid();
         std::string rid = genId("ar_");
         OnlineTest::RoomInfo rm;
@@ -410,13 +470,28 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
 
         std::string rJson = OnlineTest::roomToJson(rm);
         FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + rid, rJson, [=](const FirebaseClient::Response& rr) {
+            if (reqGen != g_sessionGen) return;
             if (!rr.ok) {
                 if (cb) cb(false, {}, rr.error.empty() ? "Failed to create test" : rr.error);
                 return;
             }
             if (liveTest) {
-                // Creator stays out of the test; the live room is listed for others to join by name.
-                if (cb) cb(true, rm, "");
+                // Creator stays out of participants and opens the Live Test Analysis Dashboard directly.
+                ++g_sessionGen;
+                g_st = ActiveState{};
+                g_st.inRoom = true;
+                g_st.isHost = true;
+                g_st.examFinished = true;
+                g_st.flowStarted = true;
+                g_st.myName = rm.hostName;
+                g_st.room = rm;
+                g_st.room.isCreator = true;
+                g_roomEtag.clear();
+                g_pollInFlight = false;
+                g_pollT = 0.f;
+                g_hbT = 0.f;
+                sendHeartbeat();
+                if (cb) cb(true, g_st.room, "");
                 return;
             }
 
@@ -432,10 +507,12 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
             host.ready = false;
             FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + rid + "/participants/" + pid,
                                          OnlineTest::candidateToJson(host), [=](const FirebaseClient::Response& pr) {
+                if (reqGen != g_sessionGen) return;
                 if (!pr.ok) {
                     if (cb) cb(false, {}, pr.error.empty() ? "Failed to add host participant" : pr.error);
                     return;
                 }
+                ++g_sessionGen;
                 g_st = ActiveState{};
                 g_st.inRoom = true;
                 g_st.isHost = true;
@@ -459,9 +536,12 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
 void joinRoomById(const std::string& roomId,
                   const std::string& candidateName,
                   std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
-    FirebaseClient::syncServerTimeOffsetAsync({});
+    maybeSyncServerClock();
+    const uint64_t reqGen = g_sessionGen;
     FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+        if (reqGen != g_sessionGen) return;
         FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
+            if (reqGen != g_sessionGen) return;
             if (!r.ok || r.body.empty() || r.body == "null") {
                 if (cb) cb(false, {}, r.error.empty() ? "Live test not found or expired" : r.error);
                 return;
@@ -478,10 +558,14 @@ void joinRoomById(const std::string& roomId,
             }
             std::string myUid = !uid.empty() ? uid : FirebaseClient::authUid();
             const bool isLive = (rm.settings.roomMode == "live");
-            // Live Tests have no host console: the creator joins their own published test as a candidate.
+            if (isLive && !rm.ownerId.empty() && rm.ownerId == myUid) {
+                if (cb) cb(false, {}, "Creators cannot join their own Live Test. Open Analysis instead.");
+                return;
+            }
             bool ownerReconnect = (!isLive && !rm.ownerId.empty() && rm.ownerId == myUid);
 
             if (ownerReconnect) {
+                ++g_sessionGen;
                 g_st = ActiveState{};
                 g_st.inRoom = true;
                 g_st.isHost = true;
@@ -491,7 +575,7 @@ void joinRoomById(const std::string& roomId,
                 g_pollInFlight = false;
                 g_pollT = 0.f;
                 g_hbT = 0.f;
-                parseRoomSnapshot(roomId, r.body);
+                parseRoomSnapshot(roomId, r.body, false);
                 for (const auto& c : g_st.candidates) {
                     if (!myUid.empty() && c.authUid == myUid) {
                         g_st.myParticipantId = c.participantId;
@@ -592,14 +676,17 @@ void joinRoomById(const std::string& roomId,
             FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + roomId + "/participants/" + pid,
                                          OnlineTest::candidateToJson(ce),
                                          [=](const FirebaseClient::Response& pr) {
+                if (reqGen != g_sessionGen) return;
                 if (!pr.ok) {
                     if (cb) cb(false, {}, pr.error.empty() ? "Failed to join live test" : pr.error);
                     return;
                 }
+                ++g_sessionGen;
                 g_st = ActiveState{};
                 g_st.inRoom = true;
                 g_st.isHost = false;
                 g_st.examFinished = false;
+                g_st.myParticipantId = pid;
                 g_st.myAttemptId = aid;
                 g_st.myName = candName;
                 g_st.nameAdjusted = renamed;
@@ -610,8 +697,7 @@ void joinRoomById(const std::string& roomId,
                 g_pollInFlight = false;
                 g_pollT = 0.f;
                 g_hbT = 0.f;
-                parseRoomSnapshot(roomId, r.body);
-                g_st.myParticipantId = pid;
+                parseRoomSnapshot(roomId, r.body, false);
                 bool hasMe = false;
                 for (const auto& c : g_st.candidates) {
                     if (c.participantId == pid) { hasMe = true; break; }
@@ -629,9 +715,12 @@ void joinRoomById(const std::string& roomId,
 
 void openRoomForReview(const std::string& roomId,
                        std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
-    FirebaseClient::syncServerTimeOffsetAsync({});
+    maybeSyncServerClock();
+    const uint64_t reqGen = g_sessionGen;
     FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+        if (reqGen != g_sessionGen) return;
         FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
+            if (reqGen != g_sessionGen) return;
             if (!r.ok || r.body.empty() || r.body == "null") {
                 if (cb) cb(false, {}, r.error.empty() ? "Room not found or expired" : r.error);
                 return;
@@ -652,6 +741,7 @@ void openRoomForReview(const std::string& roomId,
                 if (cb) cb(false, {}, "Only participants who joined this room can review it");
                 return;
             }
+            ++g_sessionGen;
             g_st = ActiveState{};
             g_st.inRoom = true;
             g_st.isHost = (!rm.ownerId.empty() && rm.ownerId == myUid);
@@ -662,7 +752,7 @@ void openRoomForReview(const std::string& roomId,
             g_pollInFlight = false;
             g_pollT = 0.f;
             g_hbT = 0.f;
-            parseRoomSnapshot(roomId, r.body);
+            parseRoomSnapshot(roomId, r.body, false);
             for (const auto& c : g_st.candidates) {
                 if (!myUid.empty() && c.authUid == myUid) {
                     if (g_st.myParticipantId.empty() || c.status == OnlineTest::CandidateStatus::Completed || c.hasReview) {
@@ -677,10 +767,60 @@ void openRoomForReview(const std::string& roomId,
     });
 }
 
+void openLiveAnalysis(const std::string& roomId,
+                      std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
+    maybeSyncServerClock();
+    const uint64_t reqGen = g_sessionGen;
+    FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+        if (reqGen != g_sessionGen) return;
+        FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
+            if (reqGen != g_sessionGen) return;
+            if (!r.ok || r.body.empty() || r.body == "null") {
+                if (cb) cb(false, {}, r.error.empty() ? "Live test not found or expired" : r.error);
+                return;
+            }
+            OnlineTest::RoomInfo rm = OnlineTest::parseRoomJson(roomId, r.body);
+            int64_t nowMs = FirebaseClient::serverNowMs();
+            if (rm.createdAtMs > 0 && nowMs > 1000000000000LL && nowMs - rm.createdAtMs > 24LL * 3600LL * 1000LL) {
+                if (cb) cb(false, {}, "Live test has expired (older than 24 hours)");
+                return;
+            }
+            if (rm.status == OnlineTest::RoomStatus::Cancelled || rm.status == OnlineTest::RoomStatus::Expired) {
+                if (cb) cb(false, {}, std::string("Live test is ") + OnlineTest::roomStatusLabel(rm.status));
+                return;
+            }
+            std::string myUid = !uid.empty() ? uid : FirebaseClient::authUid();
+            if (rm.settings.roomMode != "live" || rm.ownerId.empty() || rm.ownerId != myUid) {
+                if (cb) cb(false, {}, "Analysis dashboard is only available to the Live Test creator");
+                return;
+            }
+            rm.isCreator = true;
+            ++g_sessionGen;
+            g_st = ActiveState{};
+            g_st.inRoom = true;
+            g_st.isHost = true;
+            g_st.examFinished = true;
+            g_st.flowStarted = true;
+            g_st.myName = rm.hostName;
+            g_st.room = rm;
+            g_roomEtag = r.etag;
+            g_pollInFlight = false;
+            g_pollT = 0.f;
+            g_hbT = 0.f;
+            parseRoomSnapshot(roomId, r.body, false);
+            sendHeartbeat();
+            if (cb) cb(true, g_st.room, "");
+        });
+    });
+}
+
 void leaveRoom() {
     if (!g_st.inRoom || g_st.room.roomId.empty()) { reset(); return; }
     std::string base = "AnywhereTests/rooms/" + g_st.room.roomId;
-    if (g_st.room.status != OnlineTest::RoomStatus::Completed && !g_st.room.effectiveCompleted) {
+    if (g_st.room.status != OnlineTest::RoomStatus::Completed &&
+        g_st.room.status != OnlineTest::RoomStatus::Cancelled &&
+        g_st.room.status != OnlineTest::RoomStatus::Expired &&
+        !g_st.room.effectiveCompleted) {
         if (g_st.isHost) {
             if (g_st.room.status == OnlineTest::RoomStatus::Waiting) {
                 FirebaseClient::rtdbPatchAsync(base, "{\"hostConnected\":false,\"hostOfflineSince\":{\".sv\":\"timestamp\"}}", {});
@@ -707,37 +847,49 @@ void toggleReady() {
     std::string p = "{\"ready\":" + std::string(next ? "true" : "false") +
                     ",\"status\":" + qStr(next ? "Ready" : "Waiting") +
                     ",\"lastSeen\":{\".sv\":\"timestamp\"}}";
+    const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/participants/" + g_st.myParticipantId,
-                                   p, [](const FirebaseClient::Response&) { pollRoomNow(); });
+                                   p, [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
 }
 
 void startExam() {
     if (!g_st.inRoom || !g_st.isHost || g_st.room.status != OnlineTest::RoomStatus::Waiting) return;
     std::string rid = g_st.room.roomId;
+    const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rid,
                                    "{\"status\":\"running\",\"startedAt\":{\".sv\":\"timestamp\"},\"hostLastSeen\":{\".sv\":\"timestamp\"}}",
-                                   [](const FirebaseClient::Response&) { pollRoomNow(); });
+                                   [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
 }
 
 void removeCandidate(const std::string& pid) {
     if (!g_st.inRoom || !g_st.isHost || pid.empty() || g_st.room.status != OnlineTest::RoomStatus::Waiting) return;
+    const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbDeleteAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/participants/" + pid,
-                                    [](const FirebaseClient::Response&) { pollRoomNow(); });
+                                    [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
 }
 
-void cancelRoom() {
-    if (!g_st.inRoom || !g_st.isHost) return;
-    FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + g_st.room.roomId, "{\"status\":\"cancelled\"}", {});
+void cancelRoom(std::function<void()> onDone) {
+    if (!g_st.inRoom || !g_st.isHost) {
+        if (onDone) onDone();
+        return;
+    }
+    FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + g_st.room.roomId, "{\"status\":\"cancelled\"}",
+                                   [onDone = std::move(onDone)](const FirebaseClient::Response&) {
+        if (onDone) onDone();
+    });
     g_st.room.status = OnlineTest::RoomStatus::Cancelled;
-    g_st.statusBanner = "Room cancelled by Host.";
+    g_st.statusBanner = (g_st.room.settings.roomMode == "live")
+                            ? "Live Test ended by Creator."
+                            : "Room cancelled by Host.";
 }
 
 void updatePreTestSettings(const OnlineTest::TestSettings& ts) {
     if (!g_st.inRoom || !g_st.isHost || g_st.room.status != OnlineTest::RoomStatus::Waiting) return;
     g_st.room.settings = ts;
+    const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/testSettings",
                                  OnlineTest::settingsToJson(ts),
-                                 [](const FirebaseClient::Response&) { pollRoomNow(); });
+                                 [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
 }
 
 void notifyExamLaunched() {
@@ -751,19 +903,20 @@ void notifyExamLaunched() {
 
 void sendLiveProgress(int netWpm, int accPct, float progressPct, int keysErr, const std::string& liveTyped) {
     if (!g_st.inRoom || g_st.myParticipantId.empty() || g_st.examFinished) return;
-    const int64_t nowT = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    const size_t hsh = std::hash<std::string>{}(liveTyped) ^ ((size_t)netWpm * 31u + (size_t)accPct * 131u + (size_t)keysErr * 7u);
-    if (hsh == g_lastProgHash) return;                       // nothing changed
-    if (nowT - g_lastProgMs < 700) return;                   // at most ~1.4 writes/second
+    const int64_t nowT = steadyNowMs();
+    if (g_lastProgMs != 0 && nowT - g_lastProgMs < 700) return;  // throttle FIRST before hashing/copying
+    size_t len = liveTyped.size();
+    if (len > 6000) {
+        len = 6000;
+        while (len > 0 && ((unsigned char)liveTyped[len] & 0xC0) == 0x80) --len;
+    }
+    const std::string_view slice(liveTyped.data(), len);
+    const size_t hsh = std::hash<std::string_view>{}(slice) ^
+                       ((size_t)netWpm * 31u + (size_t)accPct * 131u + (size_t)keysErr * 7u);
+    if (hsh == g_lastProgHash) return;  // nothing changed
     g_lastProgMs = nowT;
     g_lastProgHash = hsh;
-    std::string typed = liveTyped;
-    if (typed.size() > 6000) {
-        size_t cut = 6000;
-        while (cut > 0 && ((unsigned char)typed[cut] & 0xC0) == 0x80) --cut;
-        typed.resize(cut);
-    }
+    std::string typed(slice);
     std::string patch = "{\"status\":\"Typing\",\"liveWpm\":" + std::to_string(netWpm) +
                         ",\"liveAcc\":" + std::to_string(accPct) +
                         ",\"liveProgressPct\":" + std::to_string((int)std::lround(std::clamp(progressPct, 0.f, 1.f) * 100.f)) +
@@ -771,6 +924,24 @@ void sendLiveProgress(int netWpm, int accPct, float progressPct, int keysErr, co
                         ",\"liveTyped\":" + "\"" + FirebaseClient::jsonEscape(typed) + "\"" +
                         ",\"lastSeen\":{\".sv\":\"timestamp\"}}";
     FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/participants/" + g_st.myParticipantId, patch, {});
+}
+
+void putResultWithRetry(const std::string& rid, const std::string& key, const std::string& rJson,
+                        const std::string& pid, const std::string& partPatch, uint64_t gen, int retriesLeft) {
+    FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + rid + "/results/" + key, rJson,
+                                 [rid, key, rJson, pid, partPatch, gen, retriesLeft](const FirebaseClient::Response& rr) {
+        if (!rr.ok) {
+            if (retriesLeft > 0) {
+                putResultWithRetry(rid, key, rJson, pid, partPatch, gen, retriesLeft - 1);
+            }
+            return;
+        }
+        // Chain participants/ PATCH only after results/ PUT succeeds so Completed never lacks a review blob.
+        FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rid + "/participants/" + pid, partPatch,
+                                       [gen](const FirebaseClient::Response&) {
+            if (gen == g_sessionGen) pollRoomNow();
+        });
+    });
 }
 
 void submitFinalResult(const TypingBackend::SessionResult& sr, const std::string& finishReason) {
@@ -781,6 +952,8 @@ void submitFinalResult(const TypingBackend::SessionResult& sr, const std::string
     g_st.launchPending = false;
     if (last) g_st.examFinished = true;
     g_lastProgHash = 0;
+    g_lastProgMs = 0;
+    const uint64_t gen = g_sessionGen;
     std::string rid = g_st.room.roomId, pid = g_st.myParticipantId, aid = g_st.myAttemptId;
     OnlineTest::CandidateEntry ce;
     ce.participantId = pid;
@@ -791,14 +964,12 @@ void submitFinalResult(const TypingBackend::SessionResult& sr, const std::string
 
     const std::string key = (idx == 0) ? aid : aid + "_s" + std::to_string(idx + 1);
     std::string rJson = OnlineTest::resultRecordToJson(ce, sr, idx);
-    FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + rid + "/results/" + key, rJson,
-                                 [](const FirebaseClient::Response&) { pollRoomNow(); });
-    FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rid + "/participants/" + pid,
-                                   std::string("{\"status\":\"") + (last ? "Completed" : "Break") +
-                                   "\",\"liveWpm\":" + std::to_string((int)std::lround(sr.netWpm)) +
-                                   ",\"liveAcc\":" + std::to_string((int)std::lround(sr.accuracy)) +
-                                   ",\"liveProgressPct\":100,\"liveErrors\":" + std::to_string(sr.keysError) +
-                                   ",\"liveTyped\":\"\",\"lastSeen\":{\".sv\":\"timestamp\"}}", {});
+    std::string partPatch = std::string("{\"status\":\"") + (last ? "Completed" : "Break") +
+                            "\",\"liveWpm\":" + std::to_string((int)std::lround(sr.netWpm)) +
+                            ",\"liveAcc\":" + std::to_string((int)std::lround(sr.accuracy)) +
+                            ",\"liveProgressPct\":100,\"liveErrors\":" + std::to_string(sr.keysError) +
+                            ",\"liveTyped\":\"\",\"lastSeen\":{\".sv\":\"timestamp\"}}";
+    putResultWithRetry(rid, key, rJson, pid, partPatch, gen, 1);
 }
 
 void markExamQuit() {

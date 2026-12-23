@@ -119,9 +119,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
                                       : TTS::Custom::stepAndDraw(ren, dt, sFw, sFh);
     if (TTS::sSwitchPending) {
         switchMode();
-        if (!sOpen) return false;
-        alive = (sMode == Mode::Raw) ? TTS::Raw::stepAndDraw(ren, 0.001f, sFw, sFh)
-                                     : TTS::Custom::stepAndDraw(ren, 0.001f, sFw, sFh);
+        return sOpen;
     }
     if (!alive) sOpen = false;
     return alive;

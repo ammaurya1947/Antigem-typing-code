@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -72,8 +73,14 @@ static std::mt19937& rng() {
     return g;
 }
 
-static float frand(float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng()); }
-static int irand(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng()); }
+static float frand(float lo, float hi) {
+    static std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    return lo + (hi - lo) * dist(rng());
+}
+static int irand(int lo, int hi) {
+    static std::uniform_int_distribution<int> dist;
+    return dist(rng(), std::uniform_int_distribution<int>::param_type(lo, hi));
+}
 
 // printf into a small rotating buffer pool (no heap allocations per frame)
 static const char* fmt(const char* f, ...) {
@@ -107,6 +114,7 @@ static View V;
 static int PS(float u) { return static_cast<int>(std::lround(u * V.S)); }
 static int UX(float x) { return PS(x); }
 static int UY(float y) { return PS(y) + static_cast<int>(V.yOff + g_uiOffY); }
+static float UYF(float y) { return y * V.S + V.yOff + g_uiOffY; }
 static int WX(float x) { return PS(x) + static_cast<int>(V.shakeX); }
 static int WY(float y) { return PS(y) + static_cast<int>(V.yOff + V.shakeY); }
 static float FX(float x) { return x * V.S + V.shakeX; }   // smooth (float) world -> pixel
@@ -145,20 +153,56 @@ static void fill(const SDL_Rect& r, Color c) {
 }
 
 // Anti-aliased corner and perimeter-ring textures (one per radius / bw), tinted with color-mod.
-static std::unordered_map<int, SDL_Texture*> g_round;
-static std::unordered_map<uint64_t, SDL_Texture*> g_ring;
+static const size_t ROUND_CACHE_MAX = 64;
+static const size_t RING_CACHE_MAX  = 64;
+
+template <typename Key>
+struct TexLruCache {
+    std::list<std::pair<Key, SDL_Texture*>> order;
+    std::unordered_map<Key, typename std::list<std::pair<Key, SDL_Texture*>>::iterator> map;
+    size_t maxEntries = 64;
+
+    SDL_Texture* get(Key k) {
+        auto it = map.find(k);
+        if (it == map.end()) return nullptr;
+        order.splice(order.begin(), order, it->second);
+        return it->second->second;
+    }
+    void put(Key k, SDL_Texture* tex) {
+        auto it = map.find(k);
+        if (it != map.end()) {
+            if (it->second->second && it->second->second != tex) SDL_DestroyTexture(it->second->second);
+            it->second->second = tex;
+            order.splice(order.begin(), order, it->second);
+            return;
+        }
+        while (order.size() >= maxEntries) {
+            auto last = order.back();
+            if (last.second) SDL_DestroyTexture(last.second);
+            map.erase(last.first);
+            order.pop_back();
+        }
+        order.emplace_front(k, tex);
+        map[k] = order.begin();
+    }
+    void clear() {
+        for (auto& kv : order) if (kv.second) SDL_DestroyTexture(kv.second);
+        order.clear();
+        map.clear();
+    }
+};
+
+static TexLruCache<int> g_round{{}, {}, ROUND_CACHE_MAX};
+static TexLruCache<uint64_t> g_ring{{}, {}, RING_CACHE_MAX};
 
 static void clearRoundCache() {
-    for (auto& kv : g_round) if (kv.second) SDL_DestroyTexture(kv.second);
     g_round.clear();
-    for (auto& kv : g_ring) if (kv.second) SDL_DestroyTexture(kv.second);
     g_ring.clear();
 }
 
 static SDL_Texture* roundTexture(int r) {
     if (r < 1) return nullptr;
-    auto it = g_round.find(r);
-    if (it != g_round.end()) return it->second;
+    if (SDL_Texture* cached = g_round.get(r)) return cached;
 
     int s = r * 2;
     SDL_Surface* surf = SDL_CreateSurface(s, s, SDL_PIXELFORMAT_RGBA32);
@@ -178,16 +222,17 @@ static SDL_Texture* roundTexture(int r) {
 
     SDL_Texture* tex = SDL_CreateTextureFromSurface(g_rd, surf);
     SDL_DestroySurface(surf);
-    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    g_round[r] = tex;
+    if (tex) {
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        g_round.put(r, tex);
+    }
     return tex;
 }
 
 static SDL_Texture* ringTexture(int r, int bw) {
     if (r < 1 || bw < 1) return nullptr;
     uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(r)) << 16) | static_cast<uint32_t>(bw);
-    auto it = g_ring.find(key);
-    if (it != g_ring.end()) return it->second;
+    if (SDL_Texture* cached = g_ring.get(key)) return cached;
 
     int s = r * 2;
     SDL_Surface* surf = SDL_CreateSurface(s, s, SDL_PIXELFORMAT_RGBA32);
@@ -210,8 +255,10 @@ static SDL_Texture* ringTexture(int r, int bw) {
 
     SDL_Texture* tex = SDL_CreateTextureFromSurface(g_rd, surf);
     SDL_DestroySurface(surf);
-    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    g_ring[key] = tex;
+    if (tex) {
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        g_ring.put(key, tex);
+    }
     return tex;
 }
 
@@ -373,7 +420,7 @@ static void drawShape(int id, float cx, float cy, float rU, Color c, bool world 
     if (!t || c.a == 0 || rU <= 0.0f) return;
 
     float px = world ? FX(cx) : cx * V.S;
-    float py = world ? FY(cy) : cy * V.S + g_uiOffY;
+    float py = world ? FY(cy) : UYF(cy);
     float r = rU * V.S;
 
     SDL_SetTextureColorMod(t, c.r, c.g, c.b);
@@ -388,7 +435,7 @@ static void drawShapeXY(int id, float cx, float cy, float rxU, float ryU, Color 
     if (!t || c.a == 0 || rxU <= 0.0f || ryU <= 0.0f) return;
 
     float px = world ? FX(cx) : cx * V.S;
-    float py = world ? FY(cy) : cy * V.S + g_uiOffY;
+    float py = world ? FY(cy) : UYF(cy);
 
     SDL_SetTextureColorMod(t, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t, ua(c.a));
@@ -426,6 +473,18 @@ static void fanPoly(float cx, float cy, const float* pts, int n, Color c) {
     }
 
     SDL_RenderGeometry(g_rd, nullptr, v, n + 1, idx, k);
+}
+
+static void appendQuad(std::vector<SDL_Vertex>& v, std::vector<int>& idx,
+                       float x, float y, float w, float h, const SDL_FColor& col) {
+    if (w <= 0.0f || h <= 0.0f || col.a <= 0.0f) return;
+    int base = static_cast<int>(v.size());
+    v.push_back(SDL_Vertex{{x, y}, col, {0.0f, 0.0f}});
+    v.push_back(SDL_Vertex{{x + w, y}, col, {0.0f, 0.0f}});
+    v.push_back(SDL_Vertex{{x + w, y + h}, col, {0.0f, 0.0f}});
+    v.push_back(SDL_Vertex{{x, y + h}, col, {0.0f, 0.0f}});
+    idx.push_back(base + 0); idx.push_back(base + 1); idx.push_back(base + 2);
+    idx.push_back(base + 0); idx.push_back(base + 2); idx.push_back(base + 3);
 }
 
 // Thick line with round caps. All in pixels.
@@ -507,20 +566,26 @@ class TextEngine {
 public:
     float builtScale = -1.0f;
 
-    void build(float scale) {
+    void build(float scale, bool includeBig = true) {
         clear();
         builtScale = scale;
 
         for (int i = 0; i < F_COUNT; ++i) {
-            int size = std::max(8, static_cast<int>(std::lround(FONT_DEFS[i].base * scale)));
-            TTF_Font* font = loadFont(size);
-            if (!font) continue;
-
-            TTF_SetFontStyle(font, FONT_DEFS[i].style);
-            buildAtlas(fa_[i], font);
-            TTF_CloseFont(font);
+            if (i == F_BIG && !includeBig) continue;
+            buildSlot(i, scale);
         }
     }
+
+    void ensureBig(float scale) {
+        if (fa_[F_BIG].tex) return;
+        if (std::fabs(scale - builtScale) > 0.002f) {
+            build(scale, true);
+            return;
+        }
+        buildSlot(F_BIG, scale);
+    }
+
+    bool hasFont(FontSlot f) const { return fa_[f].tex != nullptr; }
 
     void clear() {
         for (FontAtlas& a : fa_) {
@@ -570,12 +635,42 @@ public:
         return a.adv[idx];
     }
 
+    // Draw one character scaled, returns its scaled advance.
+    int drawCharScaled(FontSlot f, char ch, int x, int y, float scale, Color c) const {
+        const FontAtlas& a = fa_[f];
+        unsigned char u = static_cast<unsigned char>(ch);
+        if (!a.tex || u < 32 || u > 126) return 0;
+
+        int idx = u - 32;
+
+        if (a.gw[idx] > 0 && c.a > 0) {
+            SDL_FRect src{static_cast<float>((idx % a.cols) * a.cellW), static_cast<float>((idx / a.cols) * a.cellH),
+                          static_cast<float>(a.gw[idx]), static_cast<float>(a.cellH)};
+            SDL_FRect dst{static_cast<float>(x), static_cast<float>(y), a.gw[idx] * scale, a.cellH * scale};
+            SDL_SetTextureColorMod(a.tex, c.r, c.g, c.b);
+            SDL_SetTextureAlphaMod(a.tex, ua(c.a));
+            SDL_RenderTexture(g_rd, a.tex, &src, &dst);
+        }
+
+        return static_cast<int>(std::lround(a.adv[idx] * scale));
+    }
+
     void draw(FontSlot f, const char* s, int x, int y, Color c, int spacing = 0) const {
         for (const char* p = s; *p; ++p) x += drawChar(f, *p, x, y, c) + spacing;
     }
 
 private:
     FontAtlas fa_[F_COUNT];
+
+    void buildSlot(int i, float scale) {
+        int size = std::max(8, static_cast<int>(std::lround(FONT_DEFS[i].base * scale)));
+        TTF_Font* font = loadFont(size);
+        if (!font) return;
+
+        TTF_SetFontStyle(font, FONT_DEFS[i].style);
+        buildAtlas(fa_[i], font);
+        TTF_CloseFont(font);
+    }
 
     void buildAtlas(FontAtlas& a, TTF_Font* font) {
         a.height = TTF_GetFontHeight(font);
@@ -928,6 +1023,7 @@ static void saveWrite(const char* text) {
 struct Btn {
     int id;
     SDL_Rect r;
+    SDL_Rect vis;
 };
 
 static float g_hov[32] = {};     // 0..1 hover amount per button id (eased by the runner)
@@ -937,12 +1033,33 @@ static float g_press[32] = {};
 static int g_pressed = -1;
 static int g_ptrX = -1, g_ptrY = -1;   // last pointer position in pixels (-1 = none) for hover effects
 
-static void addBtn(int id, SDL_Rect r) { g_btns.push_back(Btn{id, r}); }
+static SDL_Rect minTouchRect(const SDL_Rect& r, int minW = 44, int minH = 44) {
+    int ex = std::max(0, (minW - r.w + 1) / 2);
+    int ey = std::max(0, (minH - r.h + 1) / 2);
+    return SDL_Rect{r.x - ex, r.y - ey, r.w + ex * 2, r.h + ey * 2};
+}
+
+static void addBtn(int id, SDL_Rect r, SDL_Rect vis = SDL_Rect{0, 0, 0, 0}) {
+    if (vis.w <= 0 || vis.h <= 0) vis = r;
+    g_btns.push_back(Btn{id, r, vis});
+}
 
 static int hitBtn(int x, int y) {
+    // Prefer direct visual hits first so expanded touch targets never steal taps from neighbors.
     for (int i = static_cast<int>(g_btns.size()) - 1; i >= 0; --i)
-        if (inside(x, y, g_btns[i].r)) return g_btns[i].id;
-    return -1;
+        if (inside(x, y, g_btns[i].vis)) return g_btns[i].id;
+    int bestId = -1;
+    int bestDist = 0x7FFFFFFF;
+    for (int i = static_cast<int>(g_btns.size()) - 1; i >= 0; --i) {
+        const SDL_Rect& r = g_btns[i].r;
+        if (!inside(x, y, r)) continue;
+        int cx = g_btns[i].vis.x + g_btns[i].vis.w / 2;
+        int cy = g_btns[i].vis.y + g_btns[i].vis.h / 2;
+        int dx = x - cx, dy = y - cy;
+        int d2 = dx * dx + dy * dy;
+        if (d2 < bestDist) { bestDist = d2; bestId = g_btns[i].id; }
+    }
+    return bestId;
 }
 
 static void drawButton(int id, float x, float y, float w, float h, const char* label,
@@ -964,7 +1081,8 @@ static void drawButton(int id, float x, float y, float w, float h, const char* l
     fillRound(SDL_Rect{r.x + PS(3), r.y + PS(3), r.w - PS(6), r.h / 2 - PS(2)}, PS(11), withAlpha(WHITE, 0.07f + 0.06f * pr + 0.03f * hv));
     drawText(font, label, x + w * 0.5f, y + h * 0.5f - 1.5f * hv, textC, 1);
 
-    addBtn(id, URect(x, y, w, h));
+    SDL_Rect vis = URect(x, y, w, h);
+    addBtn(id, minTouchRect(vis, 44, 44), vis);
 }
 
 // Compact on/off row with an animated switch.
@@ -985,7 +1103,8 @@ static void drawToggle(int id, float x, float y, float w, const char* label, boo
     drawGlow(kx, y + h * 0.5f, 18.0f, withAlpha(accent, 0.35f * a), false);
     drawDisc(kx, y + h * 0.5f, 9.5f, WHITE, false);
 
-    addBtn(id, URect(x, y, w, h));
+    SDL_Rect vis = URect(x, y, w, h);
+    addBtn(id, minTouchRect(vis, 44, 44), vis);
 }
 
 static bool g_quit = false;
@@ -1139,18 +1258,33 @@ static void drawBackdrop(Color nebA, Color nebB) {
     }
 
     int count = g_fxLow ? 55 : 110;
+    SDL_Vertex verts[110 * 4];
+    int indices[110 * 6];
+    int vi = 0, ii = 0;
     for (int i = 0; i < count; ++i) {
         const BgStar& s = g_bgStars[i];
-        int size = std::max(1, static_cast<int>((1.0f + s.z) * V.S * 1.2f));
+        float sz = std::max(1.0f, std::floor((1.0f + s.z) * V.S * 1.2f));
         float tw = 0.6f + 0.4f * std::sin(g_bgTime * (1.5f + s.z) + s.tw);
-        Uint8 a = static_cast<Uint8>(std::lround((110.0f + 60.0f * s.z) * tw));
-        fill(SDL_Rect{static_cast<int>(s.x * V.W), static_cast<int>(s.y * V.H), size, size}, rgb(210, 226, 255, a));
+        float af = ((110.0f + 60.0f * s.z) * tw * g_uiAlpha) / 255.0f;
+        SDL_FColor col{210.0f / 255.0f, 226.0f / 255.0f, 1.0f, af};
+        float x0 = std::floor(s.x * V.W);
+        float y0 = std::floor(s.y * V.H);
+        float x1 = x0 + sz, y1 = y0 + sz;
+        verts[vi + 0] = SDL_Vertex{{x0, y0}, col, {0.0f, 0.0f}};
+        verts[vi + 1] = SDL_Vertex{{x1, y0}, col, {0.0f, 0.0f}};
+        verts[vi + 2] = SDL_Vertex{{x1, y1}, col, {0.0f, 0.0f}};
+        verts[vi + 3] = SDL_Vertex{{x0, y1}, col, {0.0f, 0.0f}};
+        indices[ii + 0] = vi + 0; indices[ii + 1] = vi + 1; indices[ii + 2] = vi + 2;
+        indices[ii + 3] = vi + 0; indices[ii + 4] = vi + 2; indices[ii + 5] = vi + 3;
+        vi += 4;
+        ii += 6;
     }
+    if (ii > 0) SDL_RenderGeometry(g_rd, nullptr, verts, vi, indices, ii);
 
     if (g_shoot.on) {
         float a = clamp01(g_shoot.life / 0.7f);
         float tx = g_shoot.x - g_shoot.vx * 0.09f, ty = g_shoot.y - g_shoot.vy * 0.09f;
-        lineP(tx * V.S, ty * V.S, g_shoot.x * V.S, g_shoot.y * V.S, 2.2f * V.S, rgb(220, 235, 255, static_cast<Uint8>(150 * a)));
+        lineP(tx * V.S, UYF(ty), g_shoot.x * V.S, UYF(g_shoot.y), 2.2f * V.S, rgb(220, 235, 255, static_cast<Uint8>(150 * a)));
         drawGlow(g_shoot.x, g_shoot.y, 10.0f, rgb(220, 235, 255, static_cast<Uint8>(200 * a)), false);
     }
 }
@@ -1436,11 +1570,11 @@ static void drawHeart(float x, float y, float size, bool full) {
     drawDisc(x + r * 0.95f, y - r * 0.55f, r, c, false);
 
     float p[6] = {
-        (x - r * 1.88f) * V.S, (y - r * 0.30f) * V.S,
-        (x + r * 1.88f) * V.S, (y - r * 0.30f) * V.S,
-        x * V.S,               (y + r * 2.15f) * V.S
+        (x - r * 1.88f) * V.S, UYF(y - r * 0.30f),
+        (x + r * 1.88f) * V.S, UYF(y - r * 0.30f),
+        x * V.S,               UYF(y + r * 2.15f)
     };
-    fanPoly(x * V.S, (y + r * 0.35f) * V.S, p, 3, c);
+    fanPoly(x * V.S, UYF(y + r * 0.35f), p, 3, c);
 
     if (full) drawDisc(x - r * 1.2f, y - r * 0.95f, r * 0.28f, rgb(255, 255, 255, 170), false);
 }
@@ -1450,18 +1584,26 @@ static void drawDim(float alpha) {
 }
 
 static void drawGradText(FontSlot f, const char* s, float cx, float cy, Color a, Color b) {
-    int total = g_text.width(f, s);
+    float sc = 1.0f;
+    FontSlot rf = f;
+    if (f == F_BIG && !g_text.hasFont(F_BIG)) {
+        rf = F_TITLE;
+        sc = static_cast<float>(FONT_DEFS[F_BIG].base) / static_cast<float>(FONT_DEFS[F_TITLE].base);
+    }
+    int total = static_cast<int>(std::lround(g_text.width(rf, s) * sc));
     int x = UX(cx) - total / 2;
-    int y = UY(cy) - g_text.height(f) / 2;
-    int n = static_cast<int>(std::strlen(s));
+    int y = UY(cy) - static_cast<int>(std::lround(g_text.height(rf) * sc)) / 2;
 
     int run = 0;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; s[i]; ++i) {
         float t = total > 0 ? static_cast<float>(run) / total : 0.0f;
         float wave = 0.5f + 0.5f * std::sin(g_bgTime * 2.4f - t * 5.5f);   // a soft highlight sweeps along the title
         wave = wave * wave * wave * wave;
-        x += g_text.drawChar(f, s[i], x, y, mix(mix(a, b, t), WHITE, 0.42f * wave));
-        run += g_text.widthN(f, s + i, 1);
+        int adv = (sc == 1.0f)
+            ? g_text.drawChar(rf, s[i], x, y, mix(mix(a, b, t), WHITE, 0.42f * wave))
+            : g_text.drawCharScaled(rf, s[i], x, y, sc, mix(mix(a, b, t), WHITE, 0.42f * wave));
+        x += adv;
+        run += adv;
     }
 }
 
@@ -1577,7 +1719,8 @@ static const float TOPBTN_Y = 9.0f;
 static void drawCloseButton() {
     float x = PAD, y = TOPBTN_Y, w = TOPBTN_W, h = TOPBTN_H;
     SDL_Rect r = URect(x, y, w, h);
-    addBtn(B_CLOSE, SDL_Rect{r.x - PS(8), r.y - PS(8), r.w + PS(16), r.h + PS(16)});
+    int pxPad = PS(8);
+    addBtn(B_CLOSE, minTouchRect(SDL_Rect{r.x - pxPad, r.y - pxPad, r.w + pxPad * 2, r.h + pxPad * 2}, 44, 44), r);
 
     float pr = g_press[B_CLOSE], hv = g_hov[B_CLOSE];
     float S = V.S;
@@ -1597,7 +1740,7 @@ static void drawCloseButton() {
     for (int k = 0; k < 2; ++k) {
         float a = base + k * 1.5707963f;
         float dx = std::cos(a) * s, dy = std::sin(a) * s;
-        lineP((cx - dx) * S, (cy - dy) * S, (cx + dx) * S, (cy + dy) * S, 2.7f * S, c);
+        lineP((cx - dx) * S, UYF(cy - dy), (cx + dx) * S, UYF(cy + dy), 2.7f * S, c);
         drawDisc(cx - dx, cy - dy, 1.35f, c, false);
         drawDisc(cx + dx, cy + dy, 1.35f, c, false);
     }
@@ -1607,7 +1750,8 @@ static void drawCloseButton() {
 static void drawMuteButton() {
     float x = V.ww - PAD - TOPBTN_W, y = TOPBTN_Y, w = TOPBTN_W, h = TOPBTN_H;
     SDL_Rect r = URect(x, y, w, h);
-    addBtn(B_SOUND, SDL_Rect{r.x - PS(8), r.y - PS(8), r.w + PS(16), r.h + PS(16)});
+    int pxPad = PS(8);
+    addBtn(B_SOUND, minTouchRect(SDL_Rect{r.x - pxPad, r.y - pxPad, r.w + pxPad * 2, r.h + pxPad * 2}, 44, 44), r);
 
     float pr = g_press[B_SOUND], hv = g_hov[B_SOUND];
     float S = V.S;
@@ -1619,13 +1763,13 @@ static void drawMuteButton() {
     fillRound(SDL_Rect{r.x + PS(2.5f), r.y + PS(2.5f), r.w - PS(5.0f), r.h / 2 - PS(2.0f)}, PS(9), rgb(255, 255, 255, 10));
 
     float cx = x + w * 0.5f - 4.0f, cy = y + h * 0.5f;
-    Color ic = g_soundOn ? mix(rgb(170, 192, 222), WHITE, hv) : rgb(112, 126, 150);
+    Color ic = g_soundOn ? mix(rgb(170, 192, 222), WHITE, hv) : rgb(138, 154, 182);
     const float u = 0.8f;
 
-    fill(SDL_Rect{static_cast<int>((cx - 9.0f * u) * S), static_cast<int>((cy - 4.5f * u) * S) + static_cast<int>(g_uiOffY), PS(5.0f * u), PS(9.0f * u)}, ic);
-    float cone[8] = {(cx - 5.0f * u) * S, (cy - 4.5f * u) * S, (cx + 2.5f * u) * S, (cy - 10.0f * u) * S,
-                     (cx + 2.5f * u) * S, (cy + 10.0f * u) * S, (cx - 5.0f * u) * S, (cy + 4.5f * u) * S};
-    fanPoly((cx - 1.0f) * S, cy * S, cone, 4, ic);
+    fill(SDL_Rect{static_cast<int>((cx - 9.0f * u) * S), static_cast<int>(UYF(cy - 4.5f * u)), PS(5.0f * u), PS(9.0f * u)}, ic);
+    float cone[8] = {(cx - 5.0f * u) * S, UYF(cy - 4.5f * u), (cx + 2.5f * u) * S, UYF(cy - 10.0f * u),
+                     (cx + 2.5f * u) * S, UYF(cy + 10.0f * u), (cx - 5.0f * u) * S, UYF(cy + 4.5f * u)};
+    fanPoly((cx - 1.0f) * S, UYF(cy), cone, 4, ic);
 
     if (g_soundOn) {
         for (int wv = 0; wv < 2; ++wv) {
@@ -1634,14 +1778,14 @@ static void drawMuteButton() {
             for (int k = 0; k <= 5; ++k) {
                 float a = -0.75f + k * 0.3f;
                 float qx = cx + 3.0f * u + std::cos(a) * rad, qy = cy + std::sin(a) * rad;
-                if (k > 0) lineP(px * S, py * S, qx * S, qy * S, 1.9f * S, ic);
+                if (k > 0) lineP(px * S, UYF(py), qx * S, UYF(qy), 1.9f * S, ic);
                 px = qx;
                 py = qy;
             }
         }
     } else {
-        lineP((cx + 5.5f) * S, (cy - 6.0f) * S, (cx + 14.0f) * S, (cy + 6.0f) * S, 2.2f * S, rgb(255, 96, 96));
-        lineP((cx + 5.5f) * S, (cy + 6.0f) * S, (cx + 14.0f) * S, (cy - 6.0f) * S, 2.2f * S, rgb(255, 96, 96));
+        lineP((cx + 5.5f) * S, UYF(cy - 6.0f), (cx + 14.0f) * S, UYF(cy + 6.0f), 2.2f * S, rgb(255, 96, 96));
+        lineP((cx + 5.5f) * S, UYF(cy + 6.0f), (cx + 14.0f) * S, UYF(cy - 6.0f), 2.2f * S, rgb(255, 96, 96));
     }
 }
 
@@ -1660,10 +1804,13 @@ static void hudText(FontSlot f, const char* s, float cx, float cy, Color c, floa
 // LEVEL / SCORE / BEST / COMBO / LIVES in one slim row between the close and speaker buttons.
 static void drawStatsHud(int level, int scoreShown, int best, int combo, int lives, int maxLives,
                          float scorePulse = 0.0f, float comboPop = 0.0f) {
-    float left = PAD + TOPBTN_W + 22.0f;
-    float right = V.ww - PAD - TOPBTN_W - 22.0f;
+    float rawLeft = PAD + TOPBTN_W + 22.0f;
+    float rawRight = V.ww - PAD - TOPBTN_W - 22.0f;
+    float span = std::min(rawRight - rawLeft, 1120.0f);
+    float left = (rawLeft + rawRight - span) * 0.5f;
+    float right = left + span;
     float step = (right - left) / 5.0f;
-    Color lbl = rgb(74, 96, 128);
+    Color lbl = rgb(134, 156, 188);
 
     auto cell = [&](int i, const char* label, const char* value, Color vc, bool pop) {
         float cx = left + step * (i + 0.5f);
@@ -1697,14 +1844,16 @@ static void drawStatsHud(int level, int scoreShown, int best, int combo, int liv
 //  SHARED MENU PANEL + PAUSE PANEL
 // =====================================================================
 
-// Wraps text inside maxW (units). Returns the number of lines drawn.
-static int drawWrapped(FontSlot f, const char* text, float x, float y, float maxW, float lineH, Color c) {
-    std::string line, word;
+// Wraps text inside maxW (units). Returns the number of lines drawn (or measured when render == false).
+static int drawWrapped(FontSlot f, const char* text, float x, float y, float maxW, float lineH, Color c, bool render = true) {
+    static std::string line, word, trial;
+    line.clear();
+    word.clear();
     int lines = 0;
 
     auto flush = [&]() {
         if (line.empty()) return;
-        drawText(f, line.c_str(), x, y + lines * lineH, c, 0);
+        if (render) drawText(f, line.c_str(), x, y + lines * lineH, c, 0);
         lines++;
         line.clear();
     };
@@ -1712,7 +1861,13 @@ static int drawWrapped(FontSlot f, const char* text, float x, float y, float max
     for (const char* p = text;; ++p) {
         if (*p == ' ' || *p == 0) {
             if (!word.empty()) {
-                std::string trial = line.empty() ? word : line + " " + word;
+                if (line.empty()) {
+                    trial = word;
+                } else {
+                    trial = line;
+                    trial += ' ';
+                    trial += word;
+                }
                 if (!line.empty() && g_text.width(f, trial.c_str()) / V.S > maxW) {
                     flush();
                     line = word;
@@ -1734,8 +1889,10 @@ static int drawWrapped(FontSlot f, const char* text, float x, float y, float max
 // Right-hand panel of every main menu: starting level, increase mode, start, lifetime stats.
 static void drawMenuPanel(Color accent, Color startFill, const char* startLabel,
                           const char* const labels[6], const char* const values[6]) {
-    float rx = V.ww * 0.52f;
-    float rw = V.ww - rx - PAD;
+    float areaX = V.ww * 0.52f;
+    float areaW = V.ww - areaX - PAD;
+    float rw = std::min(areaW, 560.0f);
+    float rx = areaX + (areaW - rw) * 0.5f;
     float cx = rx + rw * 0.5f;
     const float T = 118.0f;      // top of the panel (the panel is centred on the screen)
 
@@ -1765,7 +1922,7 @@ static void drawMenuPanel(Color accent, Color startFill, const char* startLabel,
         float cyt = T + 318.0f + (i / 3) * 62.0f;
         fillRound(URect(cxl, cyt, cellW, 54.0f), PS(11), rgb(255, 255, 255, 12));
         drawText(F_BODY, values[i], cxl + cellW * 0.5f, cyt + 19.0f, WHITE, 1);
-        drawText(F_LABEL, labels[i], cxl + cellW * 0.5f, cyt + 40.0f, rgb(110, 135, 170), 1, false, 1.0f);
+        drawText(F_LABEL, labels[i], cxl + cellW * 0.5f, cyt + 40.0f, rgb(140, 162, 194), 1, false, 1.0f);
     }
 
     uiEnd();
@@ -1955,15 +2112,18 @@ static void addCrater(float x) {
     g_craterNext = (g_craterNext + 1) % 6;
 }
 
+static float g_sceneryW = 0.0f;
+
 static void initScenery() {
+    g_sceneryW = std::max(1.0f, V.ww);
     for (Cloud& c : g_cloud) {
-        c.x = frand(0.0f, 1400.0f);
+        c.x = frand(0.0f, g_sceneryW);
         c.y = frand(110.0f, 330.0f);
         c.s = frand(0.8f, 1.6f);
         c.sp = frand(4.0f, 14.0f);
     }
     for (Firefly& f : g_fly) {
-        f.x = frand(0.0f, 1400.0f);
+        f.x = frand(0.0f, g_sceneryW);
         f.y = frand(560.0f, 670.0f);
         f.ph = frand(0.0f, 6.28f);
         f.sp = frand(0.6f, 1.4f);
@@ -1971,11 +2131,20 @@ static void initScenery() {
 }
 
 static void updateScenery(float dt, bool storm) {
+    if (V.ww > 1.0f && g_sceneryW > 1.0f && std::fabs(V.ww - g_sceneryW) > 1.0f) {
+        float s = V.ww / g_sceneryW;
+        for (Cloud& c : g_cloud) c.x *= s;
+        for (Firefly& f : g_fly) f.x *= s;
+        g_sceneryW = V.ww;
+    }
     for (Cloud& c : g_cloud) {
         c.x += c.sp * dt;
         if (c.x > V.ww + 200.0f) c.x = -200.0f;
     }
-    for (Firefly& f : g_fly) f.ph += f.sp * dt;
+    for (Firefly& f : g_fly) {
+        f.ph += f.sp * dt;
+        if (f.x < -20.0f || f.x > V.ww + 20.0f) f.x = frand(0.0f, V.ww);
+    }
 
     if (g_boltT > 0.0f) g_boltT -= dt;
     for (Crater& c : g_crater) if (c.t > 0.0f) c.t -= dt;
@@ -2884,22 +3053,29 @@ void gameUpdate(float dt) {
 // ---------------------------------------------------------------------
 
 static void drawRidge(float seed, float baseY, float amp, Color c) {
+    if (c.a == 0) return;
     const int N = 40;
     float step = V.ww / (N - 1);
-    float px = 0, py = 0;
+    float bot = std::max(UYF(WORLD_H + 4.0f), static_cast<float>(V.H));
+    const SDL_FColor fc{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a * g_uiAlpha / 255.0f};
+    SDL_Vertex v[N * 2];
+    int idx[(N - 1) * 6];
 
     for (int i = 0; i < N; ++i) {
         float x = i * step;
         float n = std::sin(x * 0.011f + seed) * 0.6f + std::sin(x * 0.029f + seed * 2.3f) * 0.4f;
         float y = baseY - amp * (0.5f + 0.5f * n);
-
-        if (i > 0) {
-            float q[8] = {px * V.S, py * V.S, x * V.S, y * V.S, x * V.S, (WORLD_H + 4.0f) * V.S, px * V.S, (WORLD_H + 4.0f) * V.S};
-            fanPoly((px + x) * 0.5f * V.S, (py + y + 2.0f * WORLD_H) * 0.25f * V.S, q, 4, c);
-        }
-        px = x;
-        py = y;
+        float px = x * V.S;
+        v[i * 2 + 0] = SDL_Vertex{{px, UYF(y)}, fc, {0.0f, 0.0f}};
+        v[i * 2 + 1] = SDL_Vertex{{px, bot}, fc, {0.0f, 0.0f}};
     }
+    int k = 0;
+    for (int i = 0; i < N - 1; ++i) {
+        int a = i * 2;
+        idx[k++] = a; idx[k++] = a + 2; idx[k++] = a + 3;
+        idx[k++] = a; idx[k++] = a + 3; idx[k++] = a + 1;
+    }
+    SDL_RenderGeometry(g_rd, nullptr, v, N * 2, idx, k);
 }
 
 static void drawScenery() {
@@ -2954,10 +3130,18 @@ static void drawDangerZone(float heat) {
         fill(SDL_Rect{0, sy, V.W, sh}, withAlpha(rgb(239, 68, 68), a));
     }
 
-    // dashed danger line
+    // dashed danger line (batched into one draw call)
     float a = 0.30f + 0.5f * heat * pulse;
+    static std::vector<SDL_Vertex> dv;
+    static std::vector<int> di;
+    dv.clear(); di.clear();
+    const SDL_FColor dcol{1.0f, 90.0f / 255.0f, 80.0f / 255.0f, clamp01(a) * g_uiAlpha};
+    float dy = static_cast<float>(UY(DANGER_Y));
+    float dw = static_cast<float>(PS(20));
+    float dh = static_cast<float>(std::max(1, PS(2)));
     for (float x = 8.0f; x < V.ww; x += 36.0f)
-        fill(SDL_Rect{UX(x), UY(DANGER_Y), PS(20), std::max(1, PS(2))}, withAlpha(rgb(255, 90, 80), a));
+        appendQuad(dv, di, static_cast<float>(UX(x)), dy, dw, dh, dcol);
+    if (!di.empty()) SDL_RenderGeometry(g_rd, nullptr, dv.data(), static_cast<int>(dv.size()), di.data(), static_cast<int>(di.size()));
 }
 
 // ---------------------------------------------------------------------
@@ -3080,8 +3264,15 @@ static void drawLandingMarker(const Rock& r, float heat) {
     float pulse = 0.5f + 0.5f * std::sin(G.clock * 7.0f);
     float a = 0.10f + 0.55f * heat;
 
+    static std::vector<SDL_Vertex> lv;
+    static std::vector<int> li;
+    lv.clear(); li.clear();
+    const SDL_FColor lcol{1.0f, 90.0f / 255.0f, 80.0f / 255.0f, clamp01(a * 0.5f) * g_uiAlpha};
+    float lx = static_cast<float>(static_cast<int>(FX(r.x)) - 1);
+    float lh = static_cast<float>(PS(10));
     for (float y = r.y + BOX_H + 6.0f; y < GROUND_Y - 6.0f; y += 24.0f)
-        fill(SDL_Rect{static_cast<int>(FX(r.x)) - 1, static_cast<int>(FY(y)), 2, PS(10)}, withAlpha(rgb(255, 90, 80), a * 0.5f));
+        appendQuad(lv, li, lx, static_cast<float>(static_cast<int>(FY(y))), 2.0f, lh, lcol);
+    if (!li.empty()) SDL_RenderGeometry(g_rd, nullptr, lv.data(), static_cast<int>(lv.size()), li.data(), static_cast<int>(li.size()));
 
     // the meteor's shadow grows as it comes down
     float sh = 14.0f + 40.0f * heat;
@@ -3177,16 +3368,19 @@ static void drawEmote(float x, float y, int emote, float k) {
 static void drawHud() {
     drawStatsHud(G.level, static_cast<int>(std::lround(G.scoreShown)), G.best, G.combo, G.lives, 3, G.scorePulse, G.comboPop);
 
-    // "Nx COMBO" badge under the bar
+    // "Nx COMBO" badge under the bar (stays centered while scaling/popping)
     if (G.combo >= 3) {
         const char* t = fmt("%dx COMBO", G.combo);
         float w = g_text.width(F_BODY, t) / V.S + 30.0f;
-        float px = V.ww * 0.5f - w * 0.5f;
+        float cx = V.ww * 0.5f;
+        float cy = HUD_H + 23.0f;
         float s = 1.0f + 0.06f * G.comboPop;
-        drawGlow(px + w * 0.5f, HUD_H + 22.0f, w * 0.9f, rgb(255, 190, 40, static_cast<Uint8>(30 + 60 * G.comboPop)), false);
-        SDL_Rect r = URect(px, HUD_H + 6.0f, w * s, 34.0f);
-        panel(r, PS(17), rgb(12, 16, 30, 242), rgb(251, 191, 36, 130), std::max(1, PS(1.5f)));
-        drawText(F_BODY, t, px + w * 0.5f, HUD_H + 23.0f, rgb(251, 191, 36), 1);
+        float sw = w * s;
+        float sh = 34.0f * s;
+        drawGlow(cx, cy, w * 0.9f * s, rgb(255, 190, 40, static_cast<Uint8>(30 + 60 * G.comboPop)), false);
+        SDL_Rect r = URect(cx - sw * 0.5f, cy - sh * 0.5f, sw, sh);
+        panel(r, PS(sh * 0.5f), rgb(12, 16, 30, 242), rgb(251, 191, 36, 130), std::max(1, PS(1.5f)));
+        drawText(F_BODY, t, cx, cy, rgb(251, 191, 36), 1);
     }
 
     drawFeverBadge(G.clock, PAD + 66.0f, HUD_H + 24.0f);
@@ -3422,13 +3616,13 @@ static void drawMenuLeft() {
     drawGlow(lcx, 180.0f, 300.0f, rgb(255, 70, 40, 46), false);
     drawGradText(F_TITLE, "TYPE OR", lcx, 108.0f, rgb(255, 255, 255), rgb(170, 184, 205));
     drawGradText(F_BIG, "DIE", lcx, 196.0f, rgb(255, 96, 70), rgb(200, 30, 36));
-    drawText(F_SMALL, "SURVIVAL TYPING ARCADE", lcx, 270.0f, GREY, 1, false, 5.0f);
+    drawText(F_SMALL, "SURVIVAL TYPING ARCADE", lcx, 262.0f, GREY, 1, false, 5.0f);
 
-    // looping meteor + the crowd below it
+    // looping meteor + the crowd below it (keep "typing" plate clearly above jumping crowd)
     float fall = std::fmod(t * 60.0f, 120.0f);
     Rock demo;
     demo.x = lcx;
-    demo.y = 372.0f + fall;
+    demo.y = 362.0f + fall * 0.68f;
     demo.rot = t * 1.1f;
     for (float& s : demo.shape) s = 0.9f;
     std::snprintf(demo.word, sizeof(demo.word), "%s", "typing");
@@ -3438,8 +3632,8 @@ static void drawMenuLeft() {
     drawMeteor(demo, clamp01((fall - 50.0f) / 70.0f));
     drawPlate(demo, 0.0f);
 
-    for (int i = 0; i < 3; ++i) drawPerson(lcx + (i - 1) * 96.0f, 640.0f, i, g_demoCrowd[i], t * 60.0f);
-    fill(URect(lcx - 210.0f, 640.0f, 420.0f, 2.0f), rgb(150, 70, 80, 120));
+    for (int i = 0; i < 3; ++i) drawPerson(lcx + (i - 1) * 96.0f, 660.0f, i, g_demoCrowd[i], t * 60.0f);
+    fill(URect(lcx - 210.0f, 660.0f, 420.0f, 2.0f), rgb(150, 70, 80, 120));
 
     uiEnd();
 
@@ -3491,7 +3685,7 @@ void gameDraw() {
     for (int i = 0; i < 3; ++i) drawPerson(crowdX(i), FEET_Y, i, G.crowd[i], G.tick);
     drawFireflies();
 
-    drawFx();   // flames and sparks under the meteor
+    if (G.screen != SC_OVER) drawFx();   // flames and sparks under the meteor
 
     if (G.rock.active) {
         drawMeteor(G.rock, heat);
@@ -3530,7 +3724,13 @@ void gameDraw() {
     }
 }
 
-void gameRebuild() { bakeBackground(THEME_BG); }
+static bool g_hubReady = false;
+static bool g_assetsBaked = false;
+static bool g_bgValid = false;
+static int g_hubW = 0, g_hubH = 0;
+static float g_hubSn = 1.0f;
+
+void gameRebuild() { bakeBackground(THEME_BG); g_bgValid = (g_bg != nullptr); }
 
 void gameInit() {
     saveOpen("TypingMaestro", "TypeOrDie", "type_or_die.txt");
@@ -3551,13 +3751,14 @@ void gameShutdown() { writeSave(); }
 
 
 // ---- hub banner: this game's own menu preview (left half of its menu) ----
-// Everything heavy (text atlas, sprites, background) is baked ONCE here at the game's real
-// screen scale and then reused by run(), so starting the game from the hub is instant.
-static bool g_hubReady = false;
-static bool g_assetsBaked = false;
-static int g_hubW = 0, g_hubH = 0;
-static float g_hubSn = 1.0f;
-void hubInvalidate() { g_hubReady = false; g_assetsBaked = false; }
+// Everything heavy (text atlas except 120px F_BIG, sprites, background) is baked ONCE here at
+// the game's real screen scale and reused by run(), so starting and returning are instant.
+void hubInvalidate() {
+    g_hubReady = false;
+    g_assetsBaked = false;
+    g_bgValid = false;
+    g_text.builtScale = -1.0f;
+}
 void hubPrepare(SDL_Renderer* rdr, int nW, int nH) {
     g_rd = rdr;
     g_ptrX = g_ptrY = -1;
@@ -3566,11 +3767,11 @@ void hubPrepare(SDL_Renderer* rdr, int nW, int nH) {
     V.W = nW; V.H = nH; V.S = Sn; V.ww = nW / Sn; V.yOff = 0.0f; V.shakeX = V.shakeY = 0.0f;
     g_hubSn = Sn;
     if (rebuild) {
-        if (!g_hubReady) { gameInit(); G.screen = SC_MENU; }
+        if (!g_hubReady) { gameInit(); G.screen = SC_MENU; G.lastScreen = SC_MENU; g_uiT = 1.0f; }
         clearRoundCache();
-        g_text.build(Sn);
+        g_text.build(Sn, false);
         if (!g_assetsBaked) { bakeShapes(); g_assetsBaked = true; }
-        gameRebuild();
+        if (!g_bg || !g_bgValid) gameRebuild();
         g_hubW = nW; g_hubH = nH; g_hubReady = true;
     }
 }
@@ -3578,14 +3779,15 @@ void hubRender(int iw, int ih, float Sp, int steps) {
     float k = Sp / g_hubSn;
     SDL_SetRenderScale(g_rd, k, k);
     V.W = std::max(1, (int)(iw / k)); V.H = std::max(1, (int)(ih / k)); V.S = g_hubSn;
+    V.yOff = 0.0f; V.shakeX = V.shakeY = 0.0f;
     V.ww = (V.W / V.S) / 0.52f;
     for (int i = 0; i < steps; ++i) {
         g_dt = 0.1f;
         gameUpdate(0.1f);
-        g_btns.clear();
-        drawBackdrop(rgb(150, 50, 90, 46), rgb(70, 60, 190, 40));
-        drawMenuLeft();
     }
+    g_btns.clear();
+    drawBackdrop(rgb(150, 50, 90, 46), rgb(70, 60, 190, 40));
+    drawMenuLeft();
     SDL_SetRenderScale(g_rd, 1.0f, 1.0f);
     V.W = g_hubW; V.H = g_hubH; V.ww = V.W / V.S;
 }
@@ -3595,7 +3797,6 @@ static float e_dtSmooth = 1.0f / 60.0f;
 static int e_lastHid = -1;
 void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
     g_rd = rd;
-    g_hubReady = false;
     g_quit = false;
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
     auto sm = ScreenNorm::compute(pw, ph);
@@ -3603,8 +3804,13 @@ void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
     V.S = sm.scale; V.ww = sm.worldW; V.yOff = sm.yOffset;
     initAudio();
     if (!g_assetsBaked) { bakeShapes(); g_assetsBaked = true; }
-    if (std::fabs(V.S - g_text.builtScale) > 0.002f) { clearRoundCache(); g_text.build(V.S); }
-    if (!g_bg) gameRebuild();
+    if (std::fabs(V.S - g_text.builtScale) > 0.002f) {
+        clearRoundCache();
+        g_text.build(V.S, true);
+    } else {
+        g_text.ensureBig(V.S);
+    }
+    if (!g_bg || !g_bgValid) gameRebuild();
     G.screen = SC_MENU;
     gameInit();
     e_assetsDirty = false;
@@ -3615,11 +3821,19 @@ void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
 }
 void leaveEmbed() {
     gameShutdown();
+    G.screen = SC_MENU;
+    G.lastScreen = SC_MENU;
+    g_uiT = 1.0f;
+    g_feverK = 0.0f;
+    G.rock.active = false;
+    clearFx();
+    clearFloaters();
+    resetScreenFx();
     if (g_audio) { SDL_DestroyAudioStream(g_audio); g_audio = nullptr; }
     g_rd = nullptr;
 }
 void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
-    int ay = ly - static_cast<int>(V.yOff);
+    int ay = ly;
     switch (e.type) {
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_HIDDEN:
@@ -3673,14 +3887,15 @@ bool stepAndDrawEmbed(float rawDt, int pw, int ph) {
     V.S = sm.scale; V.ww = sm.worldW; V.yOff = sm.yOffset;
     if (std::fabs(V.S - g_text.builtScale) > 0.002f) {
         clearRoundCache();
-        g_text.build(V.S);
+        g_text.build(V.S, true);
         gameRebuild();
     }
     if (e_assetsDirty) {
         e_assetsDirty = false;
         clearRoundCache();
-        g_text.build(V.S);
+        g_text.build(V.S, true);
         bakeShapes();
+        g_assetsBaked = true;
         gameRebuild();
     }
     g_dt = dt;

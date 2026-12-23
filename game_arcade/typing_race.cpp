@@ -54,6 +54,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1272,10 +1273,25 @@ public:
 class Gfx {
 public:
     SDL_Renderer* rd = nullptr; SDL_Texture *font = nullptr, *disc = nullptr, *softAdd = nullptr, *softBlend = nullptr; int S = 1; bool hasTTF = false;
-    std::vector<SDL_Vertex> vb; std::vector<int> ib; std::unordered_map<uint64_t, SDL_Texture*> masks; double clock = 0; SDL_Texture* bTex = nullptr;  // bTex = texture of the pending batch (nullptr = flat colour)
+    std::vector<SDL_Vertex> vb; std::vector<int> ib;
+    struct MaskEnt { SDL_Texture* tex = nullptr; std::list<uint64_t>::iterator lru; };
+    std::unordered_map<uint64_t, MaskEnt> masks; std::list<uint64_t> maskLru;
+    double clock = 0; SDL_Texture* bTex = nullptr;  // bTex = texture of the pending batch (nullptr = flat colour)
 #ifdef TM_HAVE_TTF
-    std::unordered_map<int, TTF_Font*> fonts; std::string fontPath; void* fontData = nullptr; size_t fontSize = 0;
-    struct TEnt { SDL_Texture* t = nullptr; float w = 0, h = 0; double last = 0; }; std::unordered_map<uint64_t, TEnt> tcache;
+    struct FontEnt { TTF_Font* f = nullptr; std::list<int>::iterator lru; };
+    std::unordered_map<int, FontEnt> fonts; std::list<int> fontLru; std::string fontPath; void* fontData = nullptr; size_t fontSize = 0;
+    struct TKey {
+        int px = 0; std::string text;
+        bool operator==(const TKey& o) const noexcept { return px == o.px && text == o.text; }
+    };
+    struct TKeyHash {
+        size_t operator()(const TKey& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.text);
+            return h ^ (static_cast<size_t>(k.px) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        }
+    };
+    struct TEnt { SDL_Texture* t = nullptr; float w = 0, h = 0; double last = 0; std::list<const TKey*>::iterator lru; };
+    std::unordered_map<TKey, TEnt, TKeyHash> tcache; std::list<const TKey*> tcacheLru; TKey tmpTKey_;
 #endif
     std::string fontName = "bitmap";
 
@@ -1308,22 +1324,45 @@ public:
     }
     void setScale(int s) { if (s == S) return; S = s; purge(); }
     void purge() {
-        for (auto& kv : masks) SDL_DestroyTexture(kv.second); masks.clear();
+        flush(); bTex = nullptr;
+        for (auto& kv : masks) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex); masks.clear(); maskLru.clear();
 #ifdef TM_HAVE_TTF
-        for (auto& kv : tcache) if (kv.second.t) SDL_DestroyTexture(kv.second.t); tcache.clear();
+        for (auto& kv : tcache) if (kv.second.t) SDL_DestroyTexture(kv.second.t); tcache.clear(); tcacheLru.clear();
 #endif
     }
     void endFrame(double now) {
         flush(); clock = now;
-        if (masks.size() > 1500) { for (auto& kv : masks) SDL_DestroyTexture(kv.second); masks.clear(); }
+        static constexpr size_t kMaxMasks = 1500, kTargetMasks = 1200;
+        if (masks.size() > kMaxMasks) {
+            while (masks.size() > kTargetMasks && !maskLru.empty()) {
+                uint64_t oldKey = maskLru.back(); maskLru.pop_back();
+                auto it = masks.find(oldKey);
+                if (it != masks.end()) { if (it->second.tex) SDL_DestroyTexture(it->second.tex); masks.erase(it); }
+            }
+        }
 #ifdef TM_HAVE_TTF
-        if (tcache.size() > 900) for (auto it = tcache.begin(); it != tcache.end();) { if (it->second.last < now - 4) { if (it->second.t) SDL_DestroyTexture(it->second.t); it = tcache.erase(it); } else ++it; }
+        static constexpr size_t kMaxTCache = 900, kTargetTCache = 700;
+        if (tcache.size() > kMaxTCache) {
+            while (tcache.size() > kTargetTCache && !tcacheLru.empty()) {
+                const TKey* oldK = tcacheLru.back(); tcacheLru.pop_back();
+                auto it = tcache.find(*oldK);
+                if (it != tcache.end()) { if (it->second.t) SDL_DestroyTexture(it->second.t); tcache.erase(it); }
+            }
+        }
+        static constexpr size_t kMaxFonts = 48, kTargetFonts = 32;
+        if (fonts.size() > kMaxFonts) {
+            while (fonts.size() > kTargetFonts && !fontLru.empty()) {
+                int oldPx = fontLru.back(); fontLru.pop_back();
+                auto it = fonts.find(oldPx);
+                if (it != fonts.end()) { if (it->second.f) TTF_CloseFont(it->second.f); fonts.erase(it); }
+            }
+        }
 #endif
     }
     void shutdown() {
         purge();
 #ifdef TM_HAVE_TTF
-        for (auto& kv : fonts) TTF_CloseFont(kv.second); fonts.clear(); if (fontData) SDL_free(fontData); fontData = nullptr; hasTTF = false;
+        for (auto& kv : fonts) if (kv.second.f) TTF_CloseFont(kv.second.f); fonts.clear(); fontLru.clear(); if (fontData) SDL_free(fontData); fontData = nullptr; hasTTF = false;
 #endif
         for (SDL_Texture* t : {font, disc, softAdd, softBlend}) if (t) SDL_DestroyTexture(t);
         font = disc = softAdd = softBlend = nullptr;
@@ -1335,7 +1374,7 @@ public:
         quad(x, y, x + w, y, x + w, y + h, x, y + h, c);
     }
     void line(float x1, float y1, float x2, float y2, Col c) { flush(); setCol(c); SDL_RenderLine(rd, x1, y1, x2, y2); }
-    void flush() { if (!vb.empty()) SDL_RenderGeometry(rd, bTex, vb.data(), (int)vb.size(), ib.data(), (int)ib.size()); vb.clear(); ib.clear(); }
+    void flush() { if (!vb.empty()) SDL_RenderGeometry(rd, bTex, vb.data(), (int)vb.size(), ib.data(), (int)ib.size()); vb.clear(); ib.clear(); bTex = nullptr; }
     void use(SDL_Texture* t) { if (t != bTex) { flush(); bTex = t; } }  // same-texture neighbours share ONE draw call (colour comes from vertex colours, never from texture mods)
     void vtx(float x, float y, Col c, float u = 0, float v = 0) { SDL_Vertex vt; vt.position = SDL_FPoint{x, y}; vt.color = fcol(c); vt.tex_coord = SDL_FPoint{u, v}; vb.push_back(vt); }
     void setViewport(const SDL_Rect* r) { flush(); SDL_SetRenderViewport(rd, r); }
@@ -1377,15 +1416,20 @@ public:
     // and no CPU hitches when a new panel size appears. Gradients are done with vertex colours (exact, free).
     SDL_Texture* mask(int kind, int wn, int hn, int r, int m) {
         uint64_t key = ((uint64_t)kind << 56) ^ ((uint64_t)r << 44) ^ ((uint64_t)m << 38) ^ ((uint64_t)wn << 20) ^ (uint64_t)hn;
-        auto it = masks.find(key); if (it != masks.end()) return it->second;
+        auto it = masks.find(key);
+        if (it != masks.end()) { maskLru.splice(maskLru.begin(), maskLru, it->second.lru); return it->second.tex; }
         int W = (wn + 2 * m) * S, H = (hn + 2 * m) * S; Canvas c(W, H); float rr = r * S, hx = wn * S * 0.5f, hy = hn * S * 0.5f, cx = W * 0.5f, cy = H * 0.5f, lw = 1.5f * S;
+        float mm = std::max(1.f, (float)(m * S));
         c.paint(0, 0, (float)W, (float)H, [&](float x, float y, PxF& o) {
             float sd = -sdRRect(x, y, cx, cy, hx, hy, rr); float a = 0;
-            if (kind == 0) a = covOf(sd); else if (kind == 2) a = std::max(0.f, covOf(sd) - covOf(sd - lw));
-            else { a = clampv(0.5f + sd / (m * S * 1.2f), 0.f, 1.f); a = a * a * (3 - 2 * a); }  // 4 = soft shadow
+            if (kind == 0) a = covOf(sd);
+            else if (kind == 2) a = std::max(0.f, covOf(sd) - covOf(sd - lw));
+            else { float t = clampv(1.f + sd / mm, 0.f, 1.f); a = t * t * covOf(-sd); }  // 4 = perimeter-only soft shadow (masked interior)
             o = PxF{1, 1, 1, a}; return a > 0.001f;
         });
-        SDL_Texture* t = c.toTexture(rd); masks[key] = t; return t;
+        SDL_Texture* t = c.toTexture(rd);
+        if (t) { maskLru.push_front(key); masks[key] = MaskEnt{t, maskLru.begin()}; }
+        return t;
     }
     // alpha multiplier goes g0 (top edge) -> g1 at y + h*gEnd, then stays g1 (or blends top -> bot when hasBot)
     void drawMask(int kind, float x, float y, float w, float h, float r, Col c, int m = 0, float g0 = 1.f, float g1 = 1.f, float gEnd = 1.f, bool hasBot = false, Col cBot = Col{}) {
@@ -1404,33 +1448,45 @@ public:
             float f = 1.f; if (grad) { float u = gEnd > 0.f ? clampv((yy - y) / (h * gEnd), 0.f, 1.f) : 1.f; f = g0 + (g1 - g0) * u; }
             return withA(c, (int)(c.a * f + 0.5f));
         };
-        for (int j = 0; j + 1 < ny; j++) { Col ct = colAt(ys[j]), cb = colAt(ys[j + 1]); for (int i = 0; i + 1 < nx; i++) texUV(t, xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j], us[i], vs[j], us[i + 1], vs[j + 1], ct, cb); }
+        for (int j = 0; j + 1 < ny; j++) { Col ct = colAt(ys[j]), cb = colAt(ys[j + 1]); for (int i = 0; i + 1 < nx; i++) { if (kind == 4 && nx == 4 && ny == 4 && i == 1 && j == 1) continue; texUV(t, xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j], us[i], vs[j], us[i + 1], vs[j + 1], ct, cb); } }
     }
     void rrect(float x, float y, float w, float h, float r, Col c) { drawMask(0, x, y, w, h, r, c); }
     void rrectG(float x, float y, float w, float h, float r, Col top, Col bot) { drawMask(0, x, y, w, h, r, top, 0, 1.f, 1.f, 1.f, true, bot); }
     void rrectLine(float x, float y, float w, float h, float r, Col c) { drawMask(2, x, y, w, h, r, c); }
     void gloss(float x, float y, float w, float h, float r, int a = 255) { drawMask(0, x, y, w, h, r, rgba(255, 255, 255, a), 0, 0.6f, 0.f, 0.55f); }
-    void shadow(float x, float y, float w, float h, float r, float blur, int a = 120) { drawMask(4, x, y, w, h, r, rgba(0, 0, 0, a), (int)blur); }
+    void shadow(float x, float y, float w, float h, float r, float blur, int a = 120, float topMul = 1.f, float botMul = 1.f) {
+        int m = (int)std::lround(blur); if (m < 1 || a <= 0) return;
+        drawMask(4, x, y, w, h, r, rgba(0, 0, 0, a), m, topMul, botMul, 1.f);
+    }
 
     // ---------------- text ----------------
 #ifdef TM_HAVE_TTF
     TTF_Font* fontFor(int px) {
-        auto it = fonts.find(px); if (it != fonts.end()) return it->second;
-        TTF_Font* f = fontData ? TTF_OpenFontIO(SDL_IOFromConstMem(fontData, fontSize), true, (float)px) : TTF_OpenFont(fontPath.c_str(), (float)px); if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL); fonts[px] = f; return f;
+        auto it = fonts.find(px);
+        if (it != fonts.end()) { fontLru.splice(fontLru.begin(), fontLru, it->second.lru); return it->second.f; }
+        TTF_Font* f = fontData ? TTF_OpenFontIO(SDL_IOFromConstMem(fontData, fontSize), true, (float)px) : TTF_OpenFont(fontPath.c_str(), (float)px);
+        if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+        fontLru.push_front(px);
+        fonts[px] = FontEnt{f, fontLru.begin()};
+        return f;
     }
     TEnt* ent(const char* s, int n, int px) {
-        uint64_t h = 1469598103934665603ULL ^ ((uint64_t)px << 40); for (int i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 1099511628211ULL; }
-        auto it = tcache.find(h); if (it != tcache.end()) { it->second.last = clock; return &it->second; }
+        tmpTKey_.px = px; tmpTKey_.text.assign(s, (size_t)n);
+        auto it = tcache.find(tmpTKey_);
+        if (it != tcache.end()) { it->second.last = clock; tcacheLru.splice(tcacheLru.begin(), tcacheLru, it->second.lru); return &it->second; }
         TEnt e; e.last = clock; TTF_Font* f = fontFor(px);
         if (f) { SDL_Surface* sf = TTF_RenderText_Blended(f, s, (size_t)n, SDL_Color{255, 255, 255, 255}); if (sf) { e.t = SDL_CreateTextureFromSurface(rd, sf); e.w = (float)sf->w; e.h = (float)sf->h; SDL_DestroySurface(sf); if (e.t) SDL_SetTextureScaleMode(e.t, SDL_SCALEMODE_LINEAR); } }
-        return &(tcache[h] = e);
+        TKey key{px, std::string(s, (size_t)n)};
+        auto res = tcache.emplace(std::move(key), e);
+        if (res.second) { tcacheLru.push_front(&res.first->first); res.first->second.lru = tcacheLru.begin(); }
+        return &res.first->second;
     }
 #endif
     int pxFor(float sc) const { return std::max(7, (int)std::lround(sc * 10.2f * S)); }
     float measure(const char* s, float sc) {
         int n = (int)strlen(s); if (!n) return 0;
 #ifdef TM_HAVE_TTF
-        if (hasTTF) { TEnt* e = ent(s, n, pxFor(sc)); return e->w / S; }
+        if (hasTTF) { TTF_Font* f = fontFor(pxFor(sc)); int w = 0, hh = 0; if (f && TTF_GetStringSize(f, s, (size_t)n, &w, &hh)) return (float)w / S; }
 #endif
         return n * 6 * sc;
     }
@@ -1468,15 +1524,40 @@ class AudioEngine {
 public:
     std::atomic<float> engine{0.f}, musicVol{0.5f}, sfxVol{0.8f}; std::atomic<bool> musicOn{true}, sfxOn{true}, nitroOn{false}; std::atomic<int> musicMode{0};  // 0 menu, 1 race
     bool init() {
+        shutdown();
+        qHead_.store(0, std::memory_order_relaxed); qTail_.store(0, std::memory_order_relaxed);
+        for (auto& v : sfx_) v = V();
+        for (auto& v : mus_) v = V();
+        if (!revInit_) initReverb();
         SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");  // ~11 ms buffer: key-click lands on the key press, not 50 ms later
         SDL_AudioSpec spec; SDL_zero(spec); spec.format = SDL_AUDIO_F32; spec.channels = 2; spec.freq = 44100;
         stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &AudioEngine::cb, this);
         if (!stream_) return false;
+        active_.store(true, std::memory_order_release);
         SDL_ResumeAudioStreamDevice(stream_); return true;
     }
-    void shutdown() { if (stream_) { SDL_DestroyAudioStream(stream_); stream_ = nullptr; } }
+    void shutdown() {
+        active_.store(false, std::memory_order_release);
+        if (stream_) { SDL_DestroyAudioStream(stream_); stream_ = nullptr; }
+        qHead_.store(0, std::memory_order_relaxed); qTail_.store(0, std::memory_order_relaxed);
+    }
     void play(int s) {
-        if (!stream_ || !sfxOn) return; std::lock_guard<std::mutex> l(m_);
+        if (!active_.load(std::memory_order_acquire) || !sfxOn.load(std::memory_order_relaxed)) return;
+        size_t h = qHead_.load(std::memory_order_relaxed);
+        size_t t = qTail_.load(std::memory_order_acquire);
+        if (h - t >= kQCap) return;  // ring full: drop silently without blocking
+        qBuf_[h & (kQCap - 1)] = s;
+        qHead_.store(h + 1, std::memory_order_release);
+    }
+private:
+    static constexpr size_t kQCap = 64;
+    struct V { bool on = false, drum = false; int wave = 0, shape = 0; float f = 0, mul = 1, vol = 0, t = 0, dur = 1, atk = 0.003f, phase = 0, a0 = 1, a1 = 1, lps = 0, delay = 0, pan = 0, pan1 = 0, send = 0.2f; };
+    SDL_AudioStream* stream_ = nullptr; std::atomic<bool> active_{false};
+    alignas(64) std::atomic<size_t> qHead_{0};
+    alignas(64) std::atomic<size_t> qTail_{0};
+    int qBuf_[kQCap] = {};
+    V sfx_[48], mus_[40], dummy_; uint32_t rng_ = 22222; double msamp_ = 0; int lastStep_ = -1, lastMode_ = 0;
+    void triggerSfx(int s) {
         float r = rnd(), r2 = rnd();
         switch (s) {
         case SFX_CLICK:  // soft glassy "pop"
@@ -1514,9 +1595,16 @@ public:
             break;
         }
     }
-private:
-    struct V { bool on = false, drum = false; int wave = 0, shape = 0; float f = 0, mul = 1, vol = 0, t = 0, dur = 1, atk = 0.003f, phase = 0, a0 = 1, a1 = 1, lps = 0, delay = 0, pan = 0, pan1 = 0, send = 0.2f; };
-    SDL_AudioStream* stream_ = nullptr; std::mutex m_; V sfx_[48], mus_[40], dummy_; uint32_t rng_ = 22222; double msamp_ = 0; int lastStep_ = -1, lastMode_ = 0;
+    void drainSfx(bool so) {
+        size_t t = qTail_.load(std::memory_order_relaxed);
+        size_t h = qHead_.load(std::memory_order_acquire);
+        while (t != h) {
+            int s = qBuf_[t & (kQCap - 1)];
+            ++t;
+            if (so) triggerSfx(s);
+        }
+        qTail_.store(t, std::memory_order_release);
+    }
     float ep_[4] = {0, 0, 0, 0}, elp_ = 0, elp2_ = 0, enoise_ = 0, turboPh_ = 0, duck_ = 1, engS_ = 0, engG_ = 0, rpm_ = 0.2f, nitS_ = 0, limEnv_ = 0, limG_ = 1;
     // ---- reverb: 8 damped combs + 4 allpasses per channel, ~10 ms pre-delay, L/R tunings offset for width
     struct Comb { std::vector<float> b; int i = 0; float lp = 0; void init(int n) { b.assign(n, 0.f); i = 0; lp = 0; } float proc(float in, float fb, float damp) { float o = b[i]; lp = o * (1.f - damp) + lp * damp; b[i] = in + lp * fb; if (++i >= (int)b.size()) i = 0; return o; } };
@@ -1588,10 +1676,12 @@ private:
         AudioEngine* a = (AudioEngine*)ud; float buf[2048]; int need = additional / (int)(2 * sizeof(float));
         while (need > 0) { int n = std::min(need, 1024); a->fill(buf, n); SDL_PutAudioStreamData(s, buf, n * 2 * (int)sizeof(float)); need -= n; }
     }
-    void fill(float* out, int n) {  // n stereo frames, interleaved L R
-        const float sv = sfxVol, mv = musicVol, engIn = engine; const bool mo = musicOn, so = sfxOn, nit = nitroOn;
-        std::lock_guard<std::mutex> l(m_); if (!revInit_) initReverb();
-        const int mode = musicMode; const bool race = mode == 1; if (mode != lastMode_) { lastMode_ = mode; msamp_ = 0; lastStep_ = -1; }  // new tempo -> restart the phrase on the downbeat
+    void fill(float* out, int n) {  // n stereo frames, interleaved L R (lock-free audio thread)
+        const float sv = sfxVol.load(std::memory_order_relaxed), mv = musicVol.load(std::memory_order_relaxed), engIn = engine.load(std::memory_order_relaxed);
+        const bool mo = musicOn.load(std::memory_order_relaxed), so = sfxOn.load(std::memory_order_relaxed), nit = nitroOn.load(std::memory_order_relaxed);
+        drainSfx(so);
+        if (!revInit_) initReverb();
+        const int mode = musicMode.load(std::memory_order_relaxed); const bool race = mode == 1; if (mode != lastMode_) { lastMode_ = mode; msamp_ = 0; lastStep_ = -1; }  // new tempo -> restart the phrase on the downbeat
         const double stepLen = 44100.0 * 60.0 / (race ? 126.0 : 100.0) / 4.0; const float svol = so ? sv : 0.f, mgain = mv * 0.9f;
         for (int i = 0; i < n; i++) {
             float sL = 0, sR = 0, sS = 0, mL = 0, mR = 0, mS = 0, dL = 0, dR = 0, dS = 0;
@@ -1928,7 +2018,7 @@ public:
     }
     void draw(Gfx& g, float camX) {
         for (auto& q : p) {
-            if (q.life <= 0) continue; float t = 1 - q.life / q.max, sx = q.x - camX; if (sx < -60 || sx > 1900) continue;
+            if (q.life <= 0) continue; float t = 1 - q.life / q.max, sx = q.x - camX; if (sx < -60 || sx > 2500) continue;
             if (q.type == 0 || q.type == 3) { float r = q.size * (1 + t * 2.2f); g.glowE(sx, q.y, r, r * 0.8f, withA(q.c, (int)(q.c.a * (1 - t) * 0.55f)), false); }
             else if (q.type == 1) { float r = q.size * (1 - t * 0.5f); g.glowE(sx, q.y, r * 2.2f, r * 1.4f, withA(q.c, (int)(q.c.a * (1 - t))), true); }
             else { float c = std::cos(q.rot) * q.size, s = std::sin(q.rot) * q.size * 0.5f; g.quad(sx - c, q.y - s, sx + s, q.y - c * 0.5f, sx + c, q.y + s, sx - s, q.y + c * 0.5f, withA(q.c, (int)(q.c.a * (1 - t * t)))); }
@@ -1939,11 +2029,19 @@ public:
 // ---------------- beach track ----------------
 static constexpr float RV_H = 470, ROAD_Y0 = 132, LANE_H = 56, START_X = 240, WORLD_LEN = 6400, FINISH_X = START_X + WORLD_LEN;
 static float laneY(int i) { return ROAD_Y0 + LANE_H * (i + 0.5f); }
-static void tileTex(Gfx& g, SDL_Texture* t, float x0, float y0, float x1, float y1, float, float, float offX, float offY, Col c) {  // seamless horizontal strip (no tile grid)
+static void tileTex(Gfx& g, SDL_Texture* t, float x0, float y0, float x1, float y1, float, float, float offX, float offY, Col c) {  // seamless horizontal strip (batched via vertex colours)
     bool isSand = t == gArt.sand; if (isSand) g.rect(x0, y0, x1 - x0, y1 - y0, rgba((int)(c.r * 0.90f), (int)(c.g * 0.80f), (int)(c.b * 0.58f)));
-    if (!t) return; const int TW = 1024, TH = isSand ? 256 : 128; float hgt = y1 - y0, range = std::max(0.f, TH - hgt); int srcY = range > 0 ? (int)std::fmod(std::fabs(offY), range) : 0;
-    g.flush(); SDL_SetTextureColorMod(t, c.r, c.g, c.b); SDL_SetTextureAlphaMod(t, c.a); int ox = ((int)std::floor(offX)) % TW; if (ox < 0) ox += TW; int remain = (int)std::ceil(x1 - x0), sx = ox; float dx = x0;
-    while (remain > 0) { int w = std::min(remain, TW - sx); SDL_FRect src{(float)sx, (float)srcY, (float)w, hgt}, dst{dx, y0, (float)w, hgt}; SDL_RenderTexture(g.rd, t, &src, &dst); dx += w; remain -= w; sx = 0; }
+    if (!t || x1 <= x0 || y1 <= y0) return;
+    const float TW = 1024.f, TH = isSand ? 256.f : 128.f;
+    float hgt = y1 - y0, range = std::max(0.f, TH - hgt);
+    float srcY = range > 0.f ? std::fmod(std::fabs(offY), range) : 0.f;
+    float sx = std::fmod(offX, TW); if (sx < 0.f) sx += TW;
+    float remain = x1 - x0, dx = x0, v0 = srcY / TH, v1 = std::min(1.f, (srcY + hgt) / TH);
+    while (remain > 0.f) {
+        float w = std::min(remain, TW - sx);
+        g.texUV(t, dx, y0, w, hgt, sx / TW, v0, (sx + w) / TW, v1, c);
+        dx += w; remain -= w; sx = 0.f;
+    }
 }
 static void drawPalm(Gfx& g, float x, float y, float sc, uint32_t seed, float t) {
     g.glowE(x + 12 * sc, y + 14 * sc, 36 * sc, 16 * sc, rgba(0, 0, 0, 110), false);
@@ -1982,9 +2080,12 @@ static void drawTrack(Gfx& g, float camX, float t, float W) {
     for (int i = 0; i < 4; i++) { g.rect(0, ROAD_Y0 + i * LANE_H, W, LANE_H, (i % 2) ? rgba(34, 20, 8, 56) : rgba(0, 0, 0, 0)); g.rect(0, laneY(i) - 12, W, 4, rgba(60, 40, 18, 40)); g.rect(0, laneY(i) + 8, W, 4, rgba(60, 40, 18, 40)); }
     for (int i = 1; i < 4; i++) { g.rect(0, ROAD_Y0 + i * LANE_H - 2.5f, W, 5, rgba(20, 12, 4, 70)); for (float x = -std::fmod(camX, 72.f) - 72; x < W; x += 72) g.rect(x, ROAD_Y0 + i * LANE_H - 2.f, 44, 4, rgba(255, 255, 255, 235)); }
     g.vgrad(0, ROAD_Y0, W, 14, rgba(0, 0, 0, 70), rgba(0, 0, 0, 0)); g.vgrad(0, ROAD_Y0 + LANE_H * 4 - 14, W, 14, rgba(0, 0, 0, 0), rgba(0, 0, 0, 60));
+    const Col curbRT = mixc(rgba(214, 44, 50), C_WHITE, 0.2f), curbRB = mixc(rgba(214, 44, 50), rgba(0, 0, 0), 0.3f);
+    const Col curbWT = mixc(rgba(236, 236, 236), C_WHITE, 0.2f), curbWB = mixc(rgba(236, 236, 236), rgba(0, 0, 0), 0.3f);
     for (float x = -std::fmod(camX, 48.f) - 48; x < W; x += 24) {
-        bool red = ((int)std::floor((x + camX) / 24) & 1) != 0; Col c = red ? rgba(214, 44, 50) : rgba(236, 236, 236);
-        g.vgrad(x, ROAD_Y0 - 9, 24, 9, mixc(c, C_WHITE, 0.2f), mixc(c, rgba(0, 0, 0), 0.3f)); g.vgrad(x, ROAD_Y0 + LANE_H * 4, 24, 9, mixc(c, C_WHITE, 0.2f), mixc(c, rgba(0, 0, 0), 0.3f));
+        bool red = ((int)std::floor((x + camX) / 24) & 1) != 0;
+        const Col ct = red ? curbRT : curbWT, cb = red ? curbRB : curbWB;
+        g.vgrad(x, ROAD_Y0 - 9, 24, 9, ct, cb); g.vgrad(x, ROAD_Y0 + LANE_H * 4, 24, 9, ct, cb);
     }
     g.rect(0, ROAD_Y0 + LANE_H * 4 + 9, W, 3, rgba(0, 0, 0, 60));
     tileTex(g, gArt.sand, 0, ROAD_Y0 + LANE_H * 4 + 12, W, RV_H, 256, 256, camX, 60, rgba(226, 204, 160)); g.vgrad(0, RV_H - 40, W, 40, rgba(80, 50, 20, 0), rgba(80, 50, 20, 70));
@@ -2056,6 +2157,7 @@ public:
     bool nameEditedFlag = false;
     bool initEmbed(SDL_Window* w, SDL_Renderer* rd, int fw, int fh, const std::string& playerName = "") {
         win = w;
+        if (rd) savedLogicalValid = SDL_GetRenderLogicalPresentation(rd, &savedLogicalW, &savedLogicalH, &savedLogicalMode);
         cfg.load();
         if (!playerName.empty()) {
             std::string clean;
@@ -2076,7 +2178,7 @@ public:
         updateLayout(fw, fh);
         audioOk = audio.init();
         net.start();
-        if (win) SDL_StartTextInput(win);
+        textInputOn = false;
         audio.musicVol = 0.5f;
         audio.sfxVol = 0.85f;
         if (!shotDir) net.connectTo(gServerHost, 443, cfg.name);
@@ -2112,7 +2214,6 @@ public:
     void shutdownEmbed() {
         if (inRoom) net.send(C_LEAVE);
         net.disconnect();
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
         net.stop();
         cfg.save();
         if (curDef) SDL_SetCursor(curDef);
@@ -2120,12 +2221,13 @@ public:
         gArt.shutdown();
         audio.shutdown();
         if (g.rd) {
-            SDL_SetRenderLogicalPresentation(g.rd, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
             SDL_SetRenderViewport(g.rd, nullptr);
             SDL_SetRenderClipRect(g.rd, nullptr);
             SDL_SetRenderScale(g.rd, 1.f, 1.f);
+            if (savedLogicalValid) SDL_SetRenderLogicalPresentation(g.rd, savedLogicalW, savedLogicalH, savedLogicalMode);
+            else SDL_SetRenderLogicalPresentation(g.rd, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
         }
-        if (win) SDL_StopTextInput(win);
+        if (win && textInputOn) { SDL_StopTextInput(win); textInputOn = false; }
         g.shutdown();
     }
     void beginFrameInput() {
@@ -2142,22 +2244,22 @@ public:
             else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) { char* c = SDL_GetClipboardText(); if (c) { typed += c; SDL_free(c); } }
             break;
         case SDL_EVENT_MOUSE_MOTION:
-            if (e.motion.which != SDL_TOUCH_MOUSEID) { mx = lx - gOX; my = ly; }
+            if (e.motion.which != SDL_TOUCH_MOUSEID) { mx = lx - gOX; my = ly; trackGarageDrag(); }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (e.button.which != SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT) { mx = lx - gOX; my = ly; down = true; clicked = true; }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (e.button.which != SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT) { mx = lx - gOX; my = ly; down = false; released = true; dragging = false; }
+            if (e.button.which != SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT) { mx = lx - gOX; my = ly; trackGarageDrag(); down = false; released = true; dragging = false; }
             break;
         case SDL_EVENT_FINGER_MOTION:
-            mx = lx - gOX; my = ly;
+            mx = lx - gOX; my = ly; trackGarageDrag();
             break;
         case SDL_EVENT_FINGER_DOWN:
             mx = lx - gOX; my = ly; down = true; clicked = true;
             break;
         case SDL_EVENT_FINGER_UP:
-            mx = lx - gOX; my = ly; down = false; released = true; dragging = false;
+            mx = lx - gOX; my = ly; trackGarageDrag(); down = false; released = true; dragging = false;
             break;
         case SDL_EVENT_MOUSE_WHEEL: wheelY += e.wheel.y; break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: case SDL_EVENT_WINDOW_RESIZED: updateLayout(fw, fh); break;
@@ -2187,13 +2289,28 @@ private:
     // race / transitions
     RaceView view; RaceCore core; Bot bots[4]; int pracOpp = 2; Particles fx; float camX = 0, camVel = 0, shownEngine = 0, raceT = 0, zoomT = 0, resAlpha = 0; int zoomDir = 0; uint32_t rngState = 77;
     // home panels
-    float garageScroll = 0, dragStartY = 0, dragStartScroll = 0; bool dragging = false; int garageCat = 0; const char* shotDir = nullptr; int shotStage = 0, shotWait = 0;
+    float garageScroll = 0, dragStartY = 0, dragStartScroll = 0, garageLastX = 0, garageLastY = 0, garageDragDist = 0; bool dragging = false, garagePress = false; int garageCat = 0; const char* shotDir = nullptr; int shotStage = 0, shotWait = 0;
+    bool savedLogicalValid = false; int savedLogicalW = 0, savedLogicalH = 0; SDL_RendererLogicalPresentation savedLogicalMode = SDL_LOGICAL_PRESENTATION_DISABLED;
+    bool textInputOn = false;
 
     // ---------------------------------------------------------------- helpers
+    void trackGarageDrag() {
+        if (!garagePress) return;
+        float mdx = mx - garageLastX, mdy = my - garageLastY;
+        garageDragDist += std::sqrt(mdx * mdx + mdy * mdy);
+        garageLastX = mx; garageLastY = my;
+    }
+    void syncTextInput() {
+        if (!win) return;
+        bool raceTyping = screen == SC_RACE && view.mySlot < 4 && !view.haveEnd && !confirmLeave && !(view.r[view.mySlot].snap.flags & SF_FINISHED);
+        bool want = (screen == SC_HOME && (editName || hm == HM_JOIN)) || raceTyping;
+        if (want && !textInputOn) { SDL_StartTextInput(win); textInputOn = true; }
+        else if (!want && textInputOn) { SDL_StopTextInput(win); textInputOn = false; }
+    }
     void toast(const std::string& s) { toastText = s; toastT = 3.2f; }
     void goTo(Screen s) { if (s == screen && !fadingOut) return; nextScreen = s; fadingOut = true; }
     bool inRect(float x, float y, float w, float h) const { return mx >= x && mx <= x + w && my >= y && my <= y + h; }
-    void setContent() { SDL_Rect r{(int)gOX, 0, 1280, 720}; g.setViewport( &r); }
+    void setContent() { SDL_Rect r{(int)std::lround(gOX), 0, 1280, 720}; g.setViewport( &r); }
     int lastFw = 0, lastFh = 0;
     void updateLayout(int fw = 0, int fh = 0) {
         int pw = fw > 0 ? fw : 1280, ph = fh > 0 ? fh : 720;
@@ -2203,11 +2320,14 @@ private:
         }
         lastFw = pw; lastFh = ph;
         if (ph < 1) ph = 1;
+        float prevGW = gW; int prevS = g.S;
         float asp = (float)pw / ph;
-        gW = clampv(720.f * asp, 1280.f, 1780.f); gOX = (gW - 1280.f) * 0.5f;
-        if (getenv("TM_SHOT_WIDE")) { gW = 1600; gOX = 160; }
-        SDL_SetRenderLogicalPresentation(g.rd, (int)gW, 720, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        int lw = (int)std::lround(clampv(720.f * asp, 1280.f, 2400.f));
+        gW = (float)lw; gOX = (gW - 1280.f) * 0.5f;
+        if (getenv("TM_SHOT_WIDE")) { lw = 1600; gW = 1600.f; gOX = 160.f; }
+        SDL_SetRenderLogicalPresentation(g.rd, lw, 720, SDL_LOGICAL_PRESENTATION_LETTERBOX);
         g.setScale(ph > 1500 ? 3 : ph > 800 ? 2 : 1);
+        if ((gW != prevGW || g.S != prevS) && view.live && !view.text.empty()) wrapText();
     }
     void background() {
         g.setViewport( nullptr); g.vgrad(0, 0, gW, 720, C_BG1, C_BG0);
@@ -2215,12 +2335,18 @@ private:
         for (int i = 0; i < 18; i++) { float x = std::fmod(i * 197.f + T * (260 + i * 18), gW + 240) - 120, y = 30 + std::fmod(i * 91.f, 660.f); g.hgrad(x, y, 80 + i * 9.f, 2, rgba(120, 200, 255, 0), rgba(160, 220, 255, 60)); }
         g.vgrad(0, 640, gW, 80, rgba(0, 0, 0, 0), rgba(0, 0, 0, 110)); setContent();
     }
-    void panel(float x, float y, float w, float h, float r = 16.f, Col tint = Col{44, 78, 142, 160}) { g.shadow(x, y + 8, w, h, r, 20, 120); g.rrectG(x, y, w, h, r, tint, rgba(8, 18, 46, 196)); g.gloss(x, y, w, h, r, 34); g.rrectLine(x, y, w, h, r, rgba(140, 205, 255, 95)); }
+    void panel(float x, float y, float w, float h, float r = 16.f, Col tint = Col{44, 78, 142, 160}, float alpha = 1.f) {
+        if (alpha <= 0.004f) return;
+        g.shadow(x, y, w, h, r, 20, (int)(120 * alpha), 0.55f, 1.0f);
+        g.rrectG(x, y, w, h, r, tint, rgba(8, 18, 46, (int)(196 * alpha)));
+        g.gloss(x, y, w, h, r, (int)(34 * alpha));
+        g.rrectLine(x, y, w, h, r, rgba(140, 205, 255, (int)(95 * alpha)));
+    }
     bool btn(const char* label, float x, float y, float w, float h, Col acc = C_CYAN, bool en = true, float sc = 2.4f) {
         int id = (++uiId) & 255; bool in = en && !uiBlocked && inRect(x, y, w, h); hov[id] += ((in ? 1.f : 0.f) - hov[id]) * std::min(1.f, dt * 16); float hv = hov[id]; if (in) hot = true;
         prs[id] += ((in && down ? 1.f : 0.f) - prs[id]) * std::min(1.f, dt * 30); float py = prs[id] * 2.f; y += py;  // pressed buttons sink 2px
         Col a = en ? acc : rgba(90, 100, 125), top = mixc(rgba(30, 52, 100, 200), withA(a, 190), hv * 0.55f), bot = mixc(rgba(12, 24, 56, 220), withA(a, 90), hv * 0.5f);
-        g.rrect(x + 2, y + 4 - py, w, h, 12, rgba(0, 0, 0, 70)); g.rrectG(x, y, w, h, 12, top, bot); g.gloss(x, y, w, h, 12, 40); g.rrectLine(x, y, w, h, 12, withA(mixc(a, C_WHITE, hv * 0.4f), en ? 150 + (int)(hv * 100) : 70));
+        g.shadow(x, y - py, w, h, 12, 10, en ? 90 : 45, 0.45f, 1.0f); g.rrectG(x, y, w, h, 12, top, bot); g.gloss(x, y, w, h, 12, 40); g.rrectLine(x, y, w, h, 12, withA(mixc(a, C_WHITE, hv * 0.4f), en ? 150 + (int)(hv * 100) : 70));
         g.text(x + w * 0.5f, y + (h - 8 * sc) * 0.5f, label, sc, en ? C_WHITE : rgba(120, 130, 155), 1, en);
         if (in && clicked) { clicked = false; audio.play(SFX_CLICK); return true; } return false;
     }
@@ -2265,7 +2391,7 @@ private:
     }
     bool optionCard(float x, float y, float w, float h, const char* title, const char* sub, Col acc, int ic, bool active) {
         int id = (++uiId) & 255; bool in = !uiBlocked && inRect(x, y, w, h); hov[id] += ((in ? 1.f : 0.f) - hov[id]) * std::min(1.f, dt * 12); float hv = hov[id]; if (in) hot = true; prs[id] += ((in && down ? 1.f : 0.f) - prs[id]) * std::min(1.f, dt * 30); float lift = hv * 2 - prs[id] * 2.f, yy = y - lift;
-        g.shadow(x, yy + 5, w, h, 14, 12 + hv * 6, 95 + (int)(hv * 40)); g.rrectG(x, yy, w, h, 14, mixc(rgba(44, 78, 142, 170), withA(acc, 210), hv * 0.35f + (active ? 0.4f : 0.f)), rgba(8, 18, 46, 210)); g.gloss(x, yy, w, h, 14, 34);
+        g.shadow(x, yy, w, h, 14, 16, 95 + (int)(hv * 50), 0.55f, 1.0f); g.rrectG(x, yy, w, h, 14, mixc(rgba(44, 78, 142, 170), withA(acc, 210), hv * 0.35f + (active ? 0.4f : 0.f)), rgba(8, 18, 46, 210)); g.gloss(x, yy, w, h, 14, 34);
         g.rrectLine(x, yy, w, h, 14, withA(mixc(rgba(140, 205, 255), acc, 0.5f), 90 + (int)(hv * 120) + (active ? 100 : 0)));
         float cx = x + 38, cy = yy + h * 0.5f; g.glow(cx, cy, 32, withA(acc, 60 + (int)(hv * 60))); g.circle(cx, cy, 24, rgba(6, 14, 34, 235)); g.arc(cx, cy, 24, 2.2f, 0, 6.283f, withA(acc, 220), withA(acc, 220)); icon(ic, cx, cy, 14, hv, acc);
         g.text(x + 74, cy - (sub[0] ? 17.f : 9.f), title, 2.2f, C_WHITE, 0, true); if (sub[0]) g.text(x + 74, cy + 6, sub, 1.3f, C_GREY, 0);
@@ -2275,7 +2401,7 @@ private:
         int id = (++uiId) & 255; bool in = en && !uiBlocked && inRect(x, y, w, h); hov[id] += ((in ? 1.f : 0.f) - hov[id]) * std::min(1.f, dt * 14); float hv = hov[id]; if (in) hot = true;
         prs[id] += ((in && down ? 1.f : 0.f) - prs[id]) * std::min(1.f, dt * 30); y += prs[id] * 2.f;
         if (en) g.glow(x + w / 2, y + h / 2, w * 0.62f, withA(a, 50 + (int)(hv * 60 + 25 * std::sin(T * 3))));
-        g.shadow(x, y + 5, w, h, 16, 14, 120); g.rrectG(x, y, w, h, 16, en ? mixc(a, C_WHITE, 0.25f + hv * 0.12f) : rgba(70, 80, 100), en ? mixc(a, rgba(0, 0, 0), 0.4f) : rgba(40, 46, 60)); g.gloss(x, y, w, h, 16, 90); g.rrectLine(x, y, w, h, 16, en ? withA(mixc(a, C_WHITE, 0.6f), 230) : rgba(110, 120, 140, 140));
+        g.shadow(x, y, w, h, 16, 14, 120, 0.55f, 1.0f); g.rrectG(x, y, w, h, 16, en ? mixc(a, C_WHITE, 0.25f + hv * 0.12f) : rgba(70, 80, 100), en ? mixc(a, rgba(0, 0, 0), 0.4f) : rgba(40, 46, 60)); g.gloss(x, y, w, h, 16, 90); g.rrectLine(x, y, w, h, 16, en ? withA(mixc(a, C_WHITE, 0.6f), 230) : rgba(110, 120, 140, 140));
         g.text(x + w / 2, y + (sub[0] ? 14.f : (h - 22) / 2), label, 2.5f, en ? C_WHITE : rgba(150, 160, 180), 1, true); if (sub[0]) g.text(x + w / 2, y + h - 26, sub, 1.4f, en ? rgba(235, 255, 240) : rgba(120, 130, 150), 1);
         if (in && clicked) { clicked = false; audio.play(SFX_CLICK); return true; } return false;
     }
@@ -2291,9 +2417,9 @@ private:
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_BACKSPACE) kBack = true; else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) kEnter = true; else if (e.key.key == SDLK_ESCAPE && !e.key.repeat) kEsc = true; else if (e.key.key == SDLK_TAB && !e.key.repeat) kTab = true;
                 else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) { char* c = SDL_GetClipboardText(); if (c) { typed += c; SDL_free(c); } } break;
-            case SDL_EVENT_MOUSE_MOTION: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.motion.x - gOX; my = e.motion.y; break;
+            case SDL_EVENT_MOUSE_MOTION: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.motion.x - gOX; my = e.motion.y; trackGarageDrag(); break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.button.x - gOX; my = e.button.y; if (e.button.button == SDL_BUTTON_LEFT) { down = true; clicked = true; } break;
-            case SDL_EVENT_MOUSE_BUTTON_UP: if (e.button.button == SDL_BUTTON_LEFT) { down = false; released = true; dragging = false; } break;
+            case SDL_EVENT_MOUSE_BUTTON_UP: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.button.x - gOX; my = e.button.y; trackGarageDrag(); if (e.button.button == SDL_BUTTON_LEFT) { down = false; released = true; dragging = false; } break;
             case SDL_EVENT_MOUSE_WHEEL: wheelY += e.wheel.y; break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: case SDL_EVENT_WINDOW_RESIZED: updateLayout(); break;
             default: break;
@@ -2310,33 +2436,38 @@ private:
         if (zoomDir > 0) { zoomT += dt / 0.85f; if (zoomT >= 1.f) { zoomT = 0; zoomDir = 0; screen = SC_RACE; } }
         else if (zoomDir < 0) { zoomT -= dt / 0.85f; if (zoomT <= 0.f) { zoomT = 0; zoomDir = 0; } }
         resAlpha = (hm == HM_RESULT && zoomDir == 0) ? std::min(1.f, resAlpha + dt * 3.f) : 0.f;
-        if (screen == SC_RACE) updateRace(); else { shownEngine += (0 - shownEngine) * 0.1f; audio.engine = shownEngine; audio.nitroOn = false; }
+        if (screen == SC_RACE) { editName = false; garagePress = false; dragging = false; updateRace(); } else { shownEngine += (0 - shownEngine) * 0.1f; audio.engine = shownEngine; audio.nitroOn = false; }
         if (hm == HM_MATCH) matchT += dt; else matchT = 0;
         fx.update(dt);
+        syncTextInput();
     }
 
     // ---------------------------------------------------------------- home: logo, cards, top bar
     void drawLogo() {
-        float x = 26, y = 10; g.glow(120, 52, 150, rgba(40, 160, 255, 44)); gradText(x, y + 2, "TYPING", 3.9f, rgba(255, 255, 255), rgba(160, 196, 255)); gradText(x, y + 38, "MAESTRO", 3.4f, C_CYAN, C_BLUE);
-        float bx = x + g.measure("TYPING", 3.9f) + 12, by = y + 4; g.rrectG(bx, by, 72, 28, 8, C_GOLD, rgba(255, 130, 40)); g.gloss(bx, by, 72, 28, 8, 80); g.text(bx + 36, by + 6, "RACE", 2.1f, rgba(34, 20, 4), 1);
-        for (int i = 0; i < 7; i++) { g.rect(bx + i * 10.3f, by + 33, 10.3f, 4.5f, i % 2 ? rgba(20, 20, 24) : rgba(240, 240, 240)); g.rect(bx + i * 10.3f, by + 37.5f, 10.3f, 4.5f, i % 2 ? rgba(240, 240, 240) : rgba(20, 20, 24)); }
+        float x = 26, y = 10; g.glow(120, 52, 150, rgba(40, 160, 255, 44)); gradText(x, y + 4, "TYPING", 3.45f, rgba(255, 255, 255), rgba(160, 196, 255)); gradText(x, y + 38, "MAESTRO", 2.95f, C_CYAN, C_BLUE);
+        float textRight = x + std::max(g.measure("TYPING", 3.45f), g.measure("MAESTRO", 2.95f));
+        float bx = textRight + 12.f, by = y + 4;
+        float bw = std::max(58.f, std::min(72.f, 286.f - bx));
+        g.rrectG(bx, by, bw, 28, 8, C_GOLD, rgba(255, 130, 40)); g.gloss(bx, by, bw, 28, 8, 80); g.text(bx + bw * 0.5f, by + 6, "RACE", 2.0f, rgba(34, 20, 4), 1);
+        float cw = bw / 7.f;
+        for (int i = 0; i < 7; i++) { g.rect(bx + i * cw, by + 33, cw, 4.5f, i % 2 ? rgba(20, 20, 24) : rgba(240, 240, 240)); g.rect(bx + i * cw, by + 37.5f, cw, 4.5f, i % 2 ? rgba(240, 240, 240) : rgba(20, 20, 24)); }
         g.hgrad(x, y + 76, 250, 3, withA(C_CYAN, 220), withA(C_CYAN, 0)); for (int i = 0; i < 3; i++) { float sx = std::fmod(T * 120.f + i * 90.f, 260.f); g.hgrad(x + sx, y + 76, 36, 3, rgba(255, 255, 255, 0), rgba(255, 255, 255, 230)); }
     }
     void drawLeftColumn() {
         drawLogo(); bool busy = hm == HM_CONNECT || hm == HM_MATCH || hm == HM_ROOM || hm == HM_JOIN;
         if (optionCard(24, 102, 256, 80, "Quick Match", "Race real players", C_GOLD, 0, hm == HM_MATCH || (hm == HM_CONNECT && pending == PA_QUICK))) { if (inRoom) leaveRoom(); startOnline(PA_QUICK); }
-        { float x = 24, y = 194, w = 256, h = 112; bool act = hm == HM_ROOM || hm == HM_JOIN || (hm == HM_CONNECT && pending != PA_QUICK); panel(x, y, w, h, 14, act ? Col{60, 120, 200, 200} : Col{44, 78, 142, 170});
+        { float x = 24, y = 194, w = 256, h = 128; bool act = hm == HM_ROOM || hm == HM_JOIN || (hm == HM_CONNECT && pending != PA_QUICK); panel(x, y, w, h, 14, act ? Col{60, 120, 200, 200} : Col{44, 78, 142, 170});
             float cx = x + 38, cy = y + 34; g.glow(cx, cy, 32, withA(C_CYAN, 70)); g.circle(cx, cy, 24, rgba(6, 14, 34, 235)); g.arc(cx, cy, 24, 2.2f, 0, 6.283f, C_CYAN, C_CYAN); icon(1, cx, cy, 14, inRect(x, y, w, 70) ? 1.f : 0.f, C_CYAN);
             g.text(x + 74, y + 17, "Private Room", 2.2f, C_WHITE, 0, true); g.text(x + 74, y + 42, "Play with friends", 1.3f, C_GREY, 0);
-            if (btn("Create", x + 10, y + 70, 112, 32, C_GREEN, true, 1.9f)) { if (inRoom) leaveRoom(); startOnline(PA_CREATE); }
-            if (btn("Join", x + 134, y + 70, 112, 32, C_BLUE, true, 1.9f)) { if (inRoom) leaveRoom(); pending = PA_NONE; hm = HM_JOIN; joinCode.clear(); } }
-        if (optionCard(24, 318, 256, 72, "Garage", "32 vehicles", C_CYAN, 2, hm == HM_GARAGE)) { if (busy && inRoom) toast("Leave the room first"); else hm = hm == HM_GARAGE ? HM_IDLE : HM_GARAGE; }
-        if (optionCard(24, 402, 256, 72, "History", "Your races", C_BLUE, 3, hm == HM_HISTORY)) { if (busy && inRoom) toast("Leave the room first"); else hm = hm == HM_HISTORY ? HM_IDLE : HM_HISTORY; }
-        if (optionCard(24, 486, 256, 54, "Back to Home", "", C_RED, 4, false)) running = false;
+            if (btn("Create", x + 10, y + 72, 112, 46, C_GREEN, true, 1.9f)) { if (inRoom) leaveRoom(); startOnline(PA_CREATE); }
+            if (btn("Join", x + 134, y + 72, 112, 46, C_BLUE, true, 1.9f)) { if (inRoom) leaveRoom(); pending = PA_NONE; hm = HM_JOIN; joinCode.clear(); } }
+        if (optionCard(24, 334, 256, 72, "Garage", "32 vehicles", C_CYAN, 2, hm == HM_GARAGE)) { if (busy && inRoom) toast("Leave the room first"); else hm = hm == HM_GARAGE ? HM_IDLE : HM_GARAGE; }
+        if (optionCard(24, 418, 256, 72, "History", "Your races", C_BLUE, 3, hm == HM_HISTORY)) { if (busy && inRoom) toast("Leave the room first"); else hm = hm == HM_HISTORY ? HM_IDLE : HM_HISTORY; }
+        if (optionCard(24, 502, 256, 54, "Back to Home", "", C_RED, 4, false)) running = false;
     }
     void drawTopBar() {
-        float x = 296, y = 14, h = 40; panel(x, y, 210, h, 14); Col bc = kBody[cfg.color]; float acx = x + 24, acy = y + h / 2; g.glow(acx, acy, 22, withA(bc, 90)); g.circle(acx, acy, 14, bc); char in[2] = {(char)toupper((unsigned char)(cfg.name.empty() ? 'R' : cfg.name[0])), 0}; g.text(acx, acy - 8, in, 1.9f, C_WHITE, 1, true);
-        if (editName) { textField(x + 44, y + 5, 158, h - 10, cfg.name, 20, 0, "Your name", 1.8f, true); if (focusId < 0) { editName = false; if (cfg.name.empty()) cfg.name = "Racer"; cfg.save(); nameEditedFlag = true; if (net.state() == NS_CONNECTED) { Writer w; w.str(cfg.name); net.send(C_NAME, w); } } }
+        float x = 296, y = 12, h = 48; panel(x, y, 210, h, 14); Col bc = kBody[cfg.color]; float acx = x + 24, acy = y + h / 2; g.glow(acx, acy, 22, withA(bc, 90)); g.circle(acx, acy, 14, bc); char in[2] = {(char)toupper((unsigned char)(cfg.name.empty() ? 'R' : cfg.name[0])), 0}; g.text(acx, acy - 8, in, 1.9f, C_WHITE, 1, true);
+        if (editName) { textField(x + 44, y + 2, 158, h - 4, cfg.name, 20, 0, "Your name", 1.8f, true); if (focusId < 0) { editName = false; if (cfg.name.empty()) cfg.name = "Racer"; cfg.save(); nameEditedFlag = true; if (net.state() == NS_CONNECTED) { Writer w; w.str(cfg.name); net.send(C_NAME, w); } } }
         else { float nsc = cfg.name.size() > 16 ? 1.35f : cfg.name.size() > 12 ? 1.6f : 2.0f; g.text(x + 46, y + (h - 8.f * nsc) / 2.f, cfg.name.c_str(), nsc, C_WHITE, 0, true); if (!uiBlocked && inRect(x, y, 210, h) && clicked) { clicked = false; editName = true; focusId = -1; audio.play(SFX_CLICK); } }
         float ox = 520, ow = 190; panel(ox, y, ow, h, 14); bool up = net.state() == NS_CONNECTED && welcomed; float pul = 0.6f + 0.4f * std::sin(T * 4); float cy = y + h / 2;
         if (up) { g.glow(ox + 24, cy, 12, withA(C_GREEN, (int)(150 * pul))); g.circle(ox + 24, cy, 5.5f, C_GREEN); char b[40]; snprintf(b, sizeof(b), "%d online", std::max(1, onlineN)); g.text(ox + 42, cy - 8, b, 1.9f, C_WHITE, 0, true); }
@@ -2394,19 +2525,19 @@ private:
 
     // ---------------------------------------------------------------- stage (the big car card)
     void drawStage(bool skipScene) {
-        const float sx = 296, sy = 70, sw = 960, sh = 586; g.shadow(sx, sy + 8, sw, sh, 22, 24, 130); g.rrectG(sx, sy, sw, sh, 22, rgba(20, 38, 76, 238), rgba(6, 12, 30, 248)); g.rrectLine(sx, sy, sw, sh, 22, rgba(140, 205, 255, 100));
+        const float sx = 296, sy = 70, sw = 960, sh = 586; g.shadow(sx, sy, sw, sh, 22, 24, 130, 0.55f, 1.0f); g.rrectG(sx, sy, sw, sh, 22, rgba(20, 38, 76, 238), rgba(6, 12, 30, 248)); g.rrectLine(sx, sy, sw, sh, 22, rgba(140, 205, 255, 100));
         bool sceneMode = hm == HM_MATCH || hm == HM_ROOM || hm == HM_JOIN;
-        if (hm != lastHm) { lastHm = hm; }
+        if (hm != lastHm) { if (lastHm == HM_GARAGE) { garagePress = false; dragging = false; } lastHm = hm; }
         switch (hm) {
         case HM_IDLE: drawHero(sx, sy, sw, sh); break;
         case HM_GARAGE: drawGarage(sx, sy, sw, sh); break;
         case HM_HISTORY: drawHistory(sx, sy, sw, sh); break;
         case HM_CONNECT: { float cx = sx + sw / 2, cy = sy + sh / 2; bool off = net.offline(); if (!off) g.arc(cx, cy - 20, 36, 7, T * 5, T * 5 + 4.2f, withA(C_CYAN, 40), C_CYAN); else g.circle(cx, cy - 20, 10, C_RED);
-            g.text(cx, cy + 34, off ? "No internet connection" : "Connecting...", 3.0f, off ? C_RED : C_WHITE, 1, true); if (btn("Cancel", cx - 80, cy + 90, 160, 42, C_RED, true, 2.0f)) { pending = PA_NONE; hm = HM_IDLE; } break; }
+            g.text(cx, cy + 34, off ? "No internet connection" : "Connecting...", 3.0f, off ? C_RED : C_WHITE, 1, true); if (btn("Cancel", cx - 80, cy + 90, 160, 46, C_RED, true, 2.0f)) { pending = PA_NONE; hm = HM_IDLE; } break; }
         case HM_RESULT: drawResultStage(sx, sy, sw, sh); break;
         default: break;
         }
-        if (sceneMode) { drawRoomTop(sx, sy, sw); if (!skipScene) { drawLaneScene(gOX + sx + 8, sy + 120, sw - 16, sh - 132, 0, false); setContent(); drawTimeMenu(); } }
+        if (sceneMode) { drawRoomTop(sx, sy, sw); if (!skipScene) { drawLaneScene(gOX + sx + 8, sy + 128, sw - 16, sh - 140, 0, false); setContent(); drawTimeMenu(); } }
     }
     void drawHero(float sx, float sy, float sw, float sh) {
         SDL_Rect clip{(int)sx + 2, (int)sy + 2, (int)sw - 4, (int)sh - 4}; g.setClip( &clip); Col bc = kBody[cfg.color]; float cx = sx + sw / 2, cy = sy + sh / 2 + 10;
@@ -2421,62 +2552,68 @@ private:
     }
     float ddx = 0, ddy = 0, ddw = 0; bool timeMenu = false;
     void drawTimeMenu() {
-        if (!timeMenu || hm != HM_ROOM) { timeMenu = false; return; } panel(ddx, ddy + 36, ddw, 4 * 36 + 12, 12, Col{30, 56, 108, 245}); bool picked = false;
-        for (int i = 0; i < 4; i++) { char b[24]; snprintf(b, sizeof(b), "%d seconds", kTimes[i]); if (btn(b, ddx + 6, ddy + 42 + i * 36.f, ddw - 12, 32, kTimes[i] == room.limit ? C_GOLD : C_BLUE, true, 1.7f)) { Writer w; w.u8((uint8_t)i); net.send(C_TIME, w); picked = true; } }
+        if (!timeMenu || hm != HM_ROOM) { timeMenu = false; return; } panel(ddx, ddy + 46, ddw, 4 * 50 + 12, 12, Col{30, 56, 108, 245}); bool picked = false;
+        for (int i = 0; i < 4; i++) { char b[24]; snprintf(b, sizeof(b), "%d seconds", kTimes[i]); if (btn(b, ddx + 6, ddy + 52 + i * 50.f, ddw - 12, 44, kTimes[i] == room.limit ? C_GOLD : C_BLUE, true, 1.8f)) { Writer w; w.u8((uint8_t)i); net.send(C_TIME, w); picked = true; } }
         if (picked) timeMenu = false; else if (clicked && !uiBlocked) { clicked = false; timeMenu = false; }
     }
     void drawRoomTop(float sx, float sy, float sw) {
-        float y = sy + 12, h = 100; float lx = sx + 12, lw = 430, rx = sx + 454, rw = sw - 466; int n = 0, nready = 0; for (auto& s : room.slot) if (inRoom && s.occupied) { n++; if (s.ready) nready++; }
+        float y = sy + 8, h = 112; float lx = sx + 12, lw = 430, rx = sx + 454, rw = sw - 466; int n = 0, nready = 0; for (auto& s : room.slot) if (inRoom && s.occupied) { n++; if (s.ready) nready++; }
         if (hm == HM_MATCH) {
-            panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 22, y + 12, "MATCHMAKING", 1.9f, C_GOLD, 0, true); char b[16]; snprintf(b, sizeof(b), "%d/4", n); g.text(lx + 22, y + 34, b, 5.4f, C_WHITE, 0, true);
-            for (int i = 0; i < 4; i++) { float x = lx + 168 + i * 64.f, cy = y + 56; bool on = inRoom && room.slot[i].occupied; g.circle(x, cy, 24, on ? kBody[(room.slot[i].color & 15) % NCOLORS] : rgba(255, 255, 255, 22)); if (on) { char c[2] = {(char)toupper((unsigned char)room.slot[i].name[0]), 0}; g.text(x, cy - 11, c, 2.6f, C_WHITE, 1, true); } else g.arc(x, cy, 24, 2.5f, T * 3 + i, T * 3 + i + 1.8f, withA(C_CYAN, 40), C_CYAN); }
-            panel(rx, y, rw, h, 16); g.text(rx + 20, y + 14, n >= 4 ? "Match found! Starting..." : "Finding players...", 2.1f, n >= 4 ? C_GREEN : C_WHITE, 0, true); g.text(rx + 20, y + 42, "Starts at 4/4, or after a short wait with 2+.", 1.4f, C_GREY, 0);
-            if (n <= 1 && matchT > 20.f) { if (btn("Play solo vs AI", rx + 20, y + 56, 210, 36, C_GREEN, true, 1.8f)) { leaveRoom(); beginPractice(true); } }
-            if (btn("Cancel", rx + rw - 140, y + 54, 124, 38, C_RED, true, 1.9f)) leaveRoom();
+            panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 22, y + 14, "MATCHMAKING", 1.9f, C_GOLD, 0, true); char b[16]; snprintf(b, sizeof(b), "%d/4", n); g.text(lx + 22, y + 38, b, 5.4f, C_WHITE, 0, true);
+            for (int i = 0; i < 4; i++) { float x = lx + 168 + i * 64.f, cy = y + 60; bool on = inRoom && room.slot[i].occupied; g.circle(x, cy, 24, on ? kBody[(room.slot[i].color & 15) % NCOLORS] : rgba(255, 255, 255, 22)); if (on) { char c[2] = {(char)toupper((unsigned char)room.slot[i].name[0]), 0}; g.text(x, cy - 11, c, 2.6f, C_WHITE, 1, true); } else g.arc(x, cy, 24, 2.5f, T * 3 + i, T * 3 + i + 1.8f, withA(C_CYAN, 40), C_CYAN); }
+            panel(rx, y, rw, h, 16); g.text(rx + 20, y + 12, n >= 4 ? "Match found! Starting..." : "Finding players...", 2.1f, n >= 4 ? C_GREEN : C_WHITE, 0, true); g.text(rx + 20, y + 38, "Starts at 4/4, or after a short wait with 2+.", 1.4f, C_GREY, 0);
+            if (n <= 1 && matchT > 20.f) { if (btn("Play solo vs AI", rx + 20, y + 60, 210, 44, C_GREEN, true, 1.8f)) { leaveRoom(); beginPractice(true); } }
+            if (btn("Cancel", rx + rw - 140, y + 60, 124, 44, C_RED, true, 1.9f)) leaveRoom();
         } else if (hm == HM_ROOM) {
-            bool host = room.host == room.mySlot, lobbyOpen = room.state == 0; panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 22, y + 12, "ROOM PIN", 1.9f, C_GOLD, 0, true); std::string pin = room.code; float x0 = lx + 22;
-            for (size_t i = 0; i < pin.size(); i++) { g.rrectG(x0 + i * 66.f, y + 36, 58, 54, 12, rgba(30, 50, 100), rgba(8, 16, 40)); g.rrectLine(x0 + i * 66.f, y + 36, 58, 54, 12, withA(C_CYAN, 200)); char c[2] = {pin[i], 0}; g.text(x0 + i * 66.f + 29, y + 46, c, 4.2f, C_WHITE, 1, true); }
-            panel(rx, y, rw, h, 16); ddx = rx + 232; ddy = y + 12; ddw = rw - 246; char tb[40]; snprintf(tb, sizeof(tb), "Race time: %d s", room.limit);
+            bool host = room.host == room.mySlot, lobbyOpen = room.state == 0; panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 22, y + 14, "ROOM PIN", 1.9f, C_GOLD, 0, true); std::string pin = room.code; float x0 = lx + 22;
+            for (size_t i = 0; i < pin.size(); i++) { g.rrectG(x0 + i * 66.f, y + 42, 58, 56, 12, rgba(30, 50, 100), rgba(8, 16, 40)); g.rrectLine(x0 + i * 66.f, y + 42, 58, 56, 12, withA(C_CYAN, 200)); char c[2] = {pin[i], 0}; g.text(x0 + i * 66.f + 29, y + 53, c, 4.2f, C_WHITE, 1, true); }
+            panel(rx, y, rw, h, 16); ddx = rx + 232; ddy = y + 10; ddw = rw - 246; char tb[40]; snprintf(tb, sizeof(tb), "Race time: %d s", room.limit);
             if (host) {
-                char sb[24]; snprintf(sb, sizeof(sb), "%d ready", nready); if (bigBtn("START RACE", sb, rx + 14, y + 12, 206, 76, C_GREEN, lobbyOpen && nready > 0)) net.send(C_START);
-                if (btn(tb, ddx, ddy, ddw, 36, C_BLUE, lobbyOpen, 1.8f)) timeMenu = !timeMenu; float ax = ddx + ddw - 22, ay = ddy + 15; g.tri(ax, ay, ax + 12, ay, ax + 6, ay + 8, C_WHITE, C_WHITE, C_WHITE);
+                char sb[24]; snprintf(sb, sizeof(sb), "%d ready", nready); if (bigBtn("START RACE", sb, rx + 14, y + 12, 206, 88, C_GREEN, lobbyOpen && nready > 0)) net.send(C_START);
+                if (btn(tb, ddx, ddy, ddw, 44, C_BLUE, lobbyOpen, 1.8f)) timeMenu = !timeMenu; float ax = ddx + ddw - 22, ay = ddy + 19; g.tri(ax, ay, ax + 12, ay, ax + 6, ay + 8, C_WHITE, C_WHITE, C_WHITE);
             } else {
-                bool me = room.slot[room.mySlot & 3].ready; if (bigBtn(me ? "READY!" : "I'M READY", me ? "waiting for host" : "tap when ready", rx + 14, y + 12, 206, 76, me ? C_GREEN : C_GOLD, lobbyOpen)) { Writer w; w.u8(!me); net.send(C_READY, w); }
-                g.rrect(ddx, ddy, ddw, 36, 12, rgba(6, 14, 34, 220)); g.rrectLine(ddx, ddy, ddw, 36, 12, rgba(140, 205, 255, 80)); g.text(ddx + ddw / 2, ddy + 10, tb, 1.8f, C_WHITE, 1);
+                bool me = room.slot[room.mySlot & 3].ready; if (bigBtn(me ? "READY!" : "I'M READY", me ? "waiting for host" : "tap when ready", rx + 14, y + 12, 206, 88, me ? C_GREEN : C_GOLD, lobbyOpen)) { Writer w; w.u8(!me); net.send(C_READY, w); }
+                g.rrect(ddx, ddy, ddw, 44, 12, rgba(6, 14, 34, 220)); g.rrectLine(ddx, ddy, ddw, 44, 12, rgba(140, 205, 255, 80)); g.text(ddx + ddw / 2, ddy + 14, tb, 1.8f, C_WHITE, 1);
             }
-            if (btn("Leave", ddx, y + 54, ddw, 36, C_RED, !timeMenu, 1.9f)) leaveRoom();
+            if (btn("Leave", ddx, y + 60, ddw, 44, C_RED, !timeMenu, 1.9f)) leaveRoom();
         } else if (hm == HM_JOIN) {
-            panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 22, y + 10, "ENTER 4-DIGIT PIN", 1.9f, C_GOLD, 0, true); for (int i = 0; i < 4; i++) { bool has = i < (int)joinCode.size(); g.rrectG(lx + 22 + i * 56.f, y + 36, 48, 54, 12, rgba(30, 50, 100), rgba(8, 16, 40)); g.rrectLine(lx + 22 + i * 56.f, y + 36, 48, 54, 12, has ? C_CYAN : rgba(120, 170, 230, 90)); if (has) { char c[2] = {joinCode[i], 0}; g.text(lx + 22 + i * 56.f + 24, y + 46, c, 4.2f, C_WHITE, 1, true); } }
-            if (btn("JOIN", lx + 252, y + 36, 164, 54, C_GREEN, joinCode.size() == 4, 2.4f) || (kEnter && joinCode.size() == 4)) { pending = PA_JOIN; if (net.state() == NS_CONNECTED && welcomed) runPending(); else startOnline(PA_JOIN); }
-            panel(rx, y, rw, h, 16); for (int d = 0; d < 10; d++) { char b[4]; snprintf(b, sizeof(b), "%d", (d + 1) % 10); float bx = rx + 14 + (d % 5) * 90.f, by = y + 10 + (d / 5) * 42.f; if (btn(b, bx, by, 82, 36, C_BLUE, joinCode.size() < 4, 2.2f)) joinCode += b[0]; }
+            panel(lx, y, lw, h, 16, Col{50, 96, 170, 190}); g.text(lx + 18, y + 18, "4-DIGIT PIN", 1.8f, C_GOLD, 0, true);
+            for (int i = 0; i < 4; i++) { bool has = i < (int)joinCode.size(); g.rrectG(lx + 18 + i * 56.f, y + 54, 48, 50, 12, rgba(30, 50, 100), rgba(8, 16, 40)); g.rrectLine(lx + 18 + i * 56.f, y + 54, 48, 50, 12, has ? C_CYAN : rgba(120, 170, 230, 90)); if (has) { char c[2] = {joinCode[i], 0}; g.text(lx + 18 + i * 56.f + 24, y + 62, c, 3.8f, C_WHITE, 1, true); } }
+            if (btn("JOIN", lx + 252, y + 54, 166, 50, C_GREEN, joinCode.size() == 4, 2.4f) || (kEnter && joinCode.size() == 4)) { pending = PA_JOIN; if (net.state() == NS_CONNECTED && welcomed) runPending(); else startOnline(PA_JOIN); }
+            panel(rx, y, rw, h, 16); for (int d = 0; d < 10; d++) { char b[4]; snprintf(b, sizeof(b), "%d", (d + 1) % 10); float bx = rx + 14 + (d % 5) * 94.f, by = y + 9 + (d / 5) * 50.f; if (btn(b, bx, by, 86, 44, C_BLUE, joinCode.size() < 4, 2.2f)) joinCode += b[0]; }
             if (kBack && !joinCode.empty()) joinCode.pop_back(); for (char c : typed) if (isdigit((unsigned char)c) && joinCode.size() < 4) joinCode += c;  // physical keyboard digits work too
-            if (btn("Back", lx + lw - 90, y + 4, 80, 26, C_GREY, true, 1.4f)) hm = HM_IDLE; if (btn("Del", lx + lw - 178, y + 4, 80, 26, C_GREY, !joinCode.empty(), 1.4f)) joinCode.pop_back();
+            if (btn("Back", lx + lw - 86, y + 6, 74, 44, C_GREY, true, 1.6f)) hm = HM_IDLE; if (btn("Del", lx + lw - 166, y + 6, 74, 44, C_GREY, !joinCode.empty(), 1.6f)) joinCode.pop_back();
         }
     }
     void drawGarage(float sx, float sy, float sw, float sh) {
-        static const char* cats[5] = {"All", "Cars", "Bikes", "Heavy", "Fun"}; g.text(sx + 24, sy + 18, "GARAGE", 3.4f, C_WHITE, 0, true);
-        for (int i = 0; i < 5; i++) if (btn(cats[i], sx + 250 + i * 128.f, sy + 14, 118, 36, garageCat == i ? C_GOLD : C_BLUE, true, 1.7f)) { garageCat = i; garageScroll = 0; }
+        static const char* cats[5] = {"All", "Cars", "Bikes", "Heavy", "Fun"}; g.text(sx + 24, sy + 20, "GARAGE", 3.4f, C_WHITE, 0, true);
+        for (int i = 0; i < 5; i++) if (btn(cats[i], sx + 250 + i * 128.f, sy + 10, 118, 44, garageCat == i ? C_GOLD : C_BLUE, true, 1.8f)) { garageCat = i; garageScroll = 0; }
         // preview + paint + nitro
-        float px = sx + 16, py = sy + 64, pw = 300, ph = 488; panel(px, py, pw, ph, 14, Col{36, 66, 124, 170}); g.rrectG(px + 6, py + 6, pw - 12, 190, 10, rgba(40, 56, 90), rgba(14, 20, 40)); SDL_Rect clip{(int)px + 6, (int)py + 6, (int)pw - 12, 190}; g.setClip( &clip);
+        float px = sx + 16, py = sy + 64, pw = 300, ph = 512; panel(px, py, pw, ph, 14, Col{36, 66, 124, 170}); g.rrectG(px + 6, py + 6, pw - 12, 190, 10, rgba(40, 56, 90), rgba(14, 20, 40)); SDL_Rect clip{(int)px + 6, (int)py + 6, (int)pw - 12, 190}; g.setClip( &clip);
         g.rect(px + 6, py + 100, pw - 12, 4, rgba(255, 255, 255, 30)); for (int i = 0; i < 6; i++) g.rrect(px + std::fmod(std::fmod(i * 70.f - T * 140.f, 420.f) + 420.f, 420.f) - 60, py + 99, 36, 5, 2, rgba(255, 255, 255, 170));
         CarStyle st; st.car = cfg.car; st.color = cfg.color; st.nitroCol = cfg.nitro; st.wheel = T * 5; st.moving = 1; st.t = T; st.flame = 0.85f + 0.15f * std::sin(T * 30); float wmax = 0; for (int q = 0; q < kCars[cfg.car].nAx; q++) wmax = std::max(wmax, kCars[cfg.car].axOut[q] + kCars[cfg.car].axH[q] * 0.6f); float sc = std::min({2.0f, 250.f / kCars[cfg.car].L, 150.f / (kCars[cfg.car].W + 2 * wmax + 8)}); drawCar(g, px + pw / 2, py + 100, sc, st); g.setClip(nullptr);
         g.text(px + pw / 2, py + 204, kCars[cfg.car].name, 2.8f, C_WHITE, 1, true); g.text(px + 16, py + 240, "PAINT", 1.4f, C_GREY, 0);
-        for (int i = 0; i < NCOLORS; i++) { float x = px + 28 + (i % 6) * 48.f, y = py + 268 + (i / 6) * 40.f; bool in = inRect(x - 17, y - 17, 34, 34) && !uiBlocked; g.circle(x, y, 13 + (cfg.color == i ? 3 : 0), kBody[i]); if (cfg.color == i) g.rrectLine(x - 19, y - 19, 38, 38, 19, C_WHITE); if (in && clicked) { clicked = false; cfg.color = i; audio.play(SFX_CLICK); cfg.save(); } }
-        g.text(px + 16, py + 358, "NITRO FX", 1.4f, C_GREY, 0); g.text(px + pw - 16, py + 358, kNitro[cfg.nitro].name, 1.5f, C_CYAN, 2);
-        for (int i = 0; i < NNITRO; i++) { float x = px + 28 + (i % 8) * 34.f, y = py + 392 + (i / 8) * 44.f; bool in = inRect(x - 16, y - 18, 32, 36) && !uiBlocked; Col a = kNitro[i].a, b2 = kNitro[i].b; if (kNitro[i].mode == 1 || kNitro[i].mode == 6) nitroCols(i, T, a, b2); g.glow(x, y, 16, withA(b2, 110)); g.circle(x, y, 8 + (cfg.nitro == i ? 3 : 0), b2); g.circle(x, y, 4, a); if (cfg.nitro == i) g.rrectLine(x - 15, y - 15, 30, 30, 15, C_WHITE); if (in && clicked) { clicked = false; cfg.nitro = i; audio.play(SFX_NITRO); cfg.save(); } }
+        for (int i = 0; i < NCOLORS; i++) { float x = px + 30 + (i % 6) * 48.f, y = py + 276 + (i / 6) * 48.f; bool in = inRect(x - 22, y - 22, 44, 44) && !uiBlocked; g.circle(x, y, 13 + (cfg.color == i ? 3 : 0), kBody[i]); if (cfg.color == i) g.rrectLine(x - 19, y - 19, 38, 38, 19, C_WHITE); if (in && clicked) { clicked = false; cfg.color = i; audio.play(SFX_CLICK); cfg.save(); } }
+        g.text(px + 16, py + 356, "NITRO FX", 1.4f, C_GREY, 0); g.text(px + pw - 16, py + 356, kNitro[cfg.nitro].name, 1.5f, C_CYAN, 2);
+        for (int i = 0; i < NNITRO; i++) { float x = px + 30 + (i % 6) * 48.f, y = py + 396 + (i / 6) * 46.f; bool in = inRect(x - 22, y - 22, 44, 44) && !uiBlocked; Col a = kNitro[i].a, b2 = kNitro[i].b; if (kNitro[i].mode == 1 || kNitro[i].mode == 6) nitroCols(i, T, a, b2); g.glow(x, y, 16, withA(b2, 110)); g.circle(x, y, 8 + (cfg.nitro == i ? 3 : 0), b2); g.circle(x, y, 4, a); if (cfg.nitro == i) g.rrectLine(x - 15, y - 15, 30, 30, 15, C_WHITE); if (in && clicked) { clicked = false; cfg.nitro = i; audio.play(SFX_NITRO); cfg.save(); } }
         // scrolling collection
-        float gx = sx + 332, gy = sy + 64, gw = sw - 348, gh = 488, cwid = 132, chgt = 112; int cols = 4; std::vector<int> items; for (int i = 0; i < NCARS; i++) if (garageCat == 0 || kCars[i].cat == garageCat - 1) items.push_back(i);
+        float gx = sx + 332, gy = sy + 64, gw = sw - 348, gh = 512, cwid = 132, chgt = 112; int cols = 4; std::vector<int> items; for (int i = 0; i < NCARS; i++) if (garageCat == 0 || kCars[i].cat == garageCat - 1) items.push_back(i);
         int rows = ((int)items.size() + cols - 1) / cols; float total = rows * (chgt + 10), maxS = std::max(0.f, total - gh); bool inGrid = inRect(gx, gy, gw, gh) && !uiBlocked;
-        if (inGrid) { garageScroll -= wheelY * 50.f; if (clicked) { dragStartY = my; dragStartScroll = garageScroll; dragging = false; } if (down && std::fabs(my - dragStartY) > 8) dragging = true; if (dragging && down) garageScroll = dragStartScroll - (my - dragStartY); }
+        if (inGrid) { garageScroll -= wheelY * 50.f; if (clicked) { garagePress = true; garageLastX = mx; garageLastY = my; dragStartY = my; dragStartScroll = garageScroll; garageDragDist = 0.f; dragging = false; } }
+        if (garagePress && down) { trackGarageDrag(); if (garageDragDist >= 8.f) dragging = true; if (dragging) garageScroll = dragStartScroll - (my - dragStartY); }
+        bool garageTap = false;
+        if (released && garagePress) { trackGarageDrag(); garageTap = (garageDragDist < 8.f) && inGrid; garagePress = false; dragging = false; }
+        else if (!down && !released) garagePress = false;
         garageScroll = clampv(garageScroll, 0.f, maxS); SDL_Rect gc{(int)gx, (int)gy, (int)gw, (int)gh}; g.setClip( &gc);
         for (size_t k = 0; k < items.size(); k++) {
             int i = items[k]; float x = gx + (k % cols) * (cwid + 6), y = gy + (k / cols) * (chgt + 10) - garageScroll; if (y < gy - chgt || y > gy + gh) continue; bool sel = cfg.car == i, in = inGrid && inRect(x, y, cwid, chgt) && my > gy && my < gy + gh;
             panel(x, y, cwid, chgt, 12, sel ? Col{40, 130, 205, 210} : (in ? Col{60, 100, 170, 180} : Col{40, 72, 135, 140})); if (sel) g.rrectLine(x - 2, y - 2, cwid + 4, chgt + 4, 14, C_CYAN);
             CarStyle cs; cs.car = i; cs.color = sel ? cfg.color : (i * 5 + 1) % NCOLORS; cs.wheel = T * 2; cs.t = T; cs.moving = 0; float s2 = std::min(0.95f, 108.f / kCars[i].L); drawCar(g, x + cwid / 2, y + 48, s2, cs); g.text(x + cwid / 2, y + 86, kCars[i].name, 1.65f, C_WHITE, 1);
             if (kCars[i].neon) g.rrect(x + cwid - 38, y + 6, 32, 13, 5, withA(kNeon[kCars[i].neon - 1], 140));
-            if (in && clicked) { clicked = false; cfg.car = i; gArt.prioritize(i); audio.play(SFX_CLICK); cfg.save(); sendCar(); }
+            if (garageTap && in) { garageTap = false; cfg.car = i; gArt.prioritize(i); audio.play(SFX_CLICK); cfg.save(); sendCar(); }
         }
         g.setClip(nullptr); if (maxS > 0) { float th = gh * gh / total; g.rrect(gx + gw - 6, gy + (gh - th) * (garageScroll / maxS), 4, th, 2, rgba(255, 255, 255, 90)); }
+        (void)sh;
     }
     void drawHistory(float sx, float sy, float sw, float sh) {
         g.text(sx + 24, sy + 18, "HISTORY", 3.4f, C_WHITE, 0, true); float avg = 0; int nw = 0; for (auto& e : cfg.hist) if (e.wpm > 0) { avg += e.wpm; nw++; } avg = nw ? avg / nw : 0; char b[96];
@@ -2495,7 +2632,7 @@ private:
         int order[4], n = 0; for (int i = 0; i < e.n; i++) order[n++] = i; std::sort(order, order + n, [&](int p, int q) { return e.s[p].place < e.s[q].place; });
         const char* hd[5] = {"POS", "DRIVER", "WPM", "ACC", "TIME"}; const float hx[5] = {30, 330, 560, 680, 800}; for (int i = 0; i < 5; i++) g.text(sx + hx[i], sy + 72, hd[i], 1.5f, withA(C_GREY, a)); char b[48];
         for (int k = 0; k < n; k++) { const RacerSnap& s = e.s[order[k]]; const RacerView& r = view.r[s.slot]; float y = sy + 100 + k * 84.f; bool me = s.slot == view.mySlot; float off = (1 - easeOut(resAlpha * 1.4f - k * 0.15f)) * 120.f;
-            panel(sx + 16 + off, y, sw - 32, 76, 14, me ? Col{40, 130, 205, (uint8_t)(200 * resAlpha)} : Col{36, 66, 124, (uint8_t)(150 * resAlpha)}); if (me) g.rrectLine(sx + 16 + off, y, sw - 32, 76, 14, withA(C_CYAN, a));
+            panel(sx + 16 + off, y, sw - 32, 76, 14, me ? Col{40, 130, 205, (uint8_t)(200 * resAlpha)} : Col{36, 66, 124, (uint8_t)(150 * resAlpha)}, resAlpha); if (me) g.rrectLine(sx + 16 + off, y, sw - 32, 76, 14, withA(C_CYAN, a));
             g.rrectG(sx + 28 + off, y + 18, 62, 40, 10, rgba(34, 40, 58, a), rgba(8, 10, 18, a)); g.rrectLine(sx + 28 + off, y + 18, 62, 40, 10, s.place == 1 ? withA(C_GOLD, a) : rgba(150, 165, 195, a)); g.text(sx + 59 + off, y + 26, kPlace[clampv<int>(s.place, 0, 4)], 2.4f, withA(s.place == 1 ? C_GOLD : C_WHITE, a), 1, true);
             CarStyle cs; cs.car = r.car; cs.color = r.color; cs.t = T; cs.nitroCol = r.nitroCol; cs.wheel = 0; drawCar(g, sx + 190 + off, y + 38, std::min(1.0f, 150.f / kCars[r.car].L), cs);
             g.text(sx + hx[1] + off, y + 14, r.name.c_str(), 2.5f, withA(C_WHITE, a), 0, true); if (me) g.text(sx + hx[1] + off, y + 46, "YOU", 1.5f, withA(C_CYAN, a), 0); else if (s.slot == e.best) g.text(sx + hx[1] + off, y + 46, "BEST PERFORMER", 1.3f, withA(C_GOLD, a), 0);
@@ -2515,7 +2652,7 @@ private:
 
     // ---------------------------------------------------------------- race screen (HUD: top bar + docked rank | text | meters)
     void dial(float cx, float cy, float r, float val, float maxv, float redFrom, float major, float needleVal) {
-        const float a0 = 2.356f, sweep = 4.712f; g.shadow(cx - r - 9, cy - r - 5, (r + 9) * 2, (r + 9) * 2, r + 9, 12, 140);
+        const float a0 = 2.356f, sweep = 4.712f; g.shadow(cx - r - 9, cy - r - 9, (r + 9) * 2, (r + 9) * 2, r + 9, 12, 140, 0.55f, 1.0f);
         g.circle(cx, cy, r + 10, rgba(8, 10, 16)); g.circle(cx, cy, r + 8, rgba(150, 162, 186)); g.circle(cx, cy, r + 6, rgba(24, 28, 40)); g.circle(cx, cy, r + 1, rgba(7, 15, 36)); g.glowE(cx - r * 0.25f, cy - r * 0.45f, r * 0.85f, r * 0.45f, rgba(150, 200, 255, 34), true);
         g.arc(cx, cy, r - 4, 5, a0, a0 + sweep, rgba(255, 255, 255, 28), rgba(255, 255, 255, 28)); float f = clampv(val / maxv, 0.f, 1.f); if (f > 0.01f) g.arc(cx, cy, r - 4, 5, a0, a0 + sweep * f, C_CYAN, mixc(C_GREEN, f > 0.8f ? C_RED : C_GOLD, f));
         if (redFrom < maxv) g.arc(cx, cy, r - 11, 3, a0 + sweep * redFrom / maxv, a0 + sweep, rgba(255, 60, 70, 150), rgba(255, 60, 70, 220));
@@ -2538,7 +2675,7 @@ private:
         double remain = view.limitSec - std::max(0.0, clock); bool fin = false;
         if (view.practice && core.firstFinishAt >= 0) { remain = core.firstFinishAt + RaceCore::kGrace - nowSec(); fin = true; } else if (!view.practice && view.forcedEndMs) { remain = ((double)view.forcedEndMs - ((double)nowMs() + offsetMs)) / 1000.0; fin = true; }
         std::string tm = fmtTime(remain); float tx = W - 14 - cw; panel(tx, y, cw, h, 14); if (fin) g.rrectLine(tx, y, cw, h, 14, withA(C_RED, 220)); g.text(tx + 14, y + 6, fin ? "ENDS IN" : "TIME", 1.2f, fin ? C_RED : C_CYAN, 0); g.text(tx + cw - 14, y + 8, tm.c_str(), 3.1f, fin && std::fmod(T, 0.6f) < 0.3f ? C_RED : C_WHITE, 2, true);
-        float px0 = 14 + cw + 14, pw = W - 2 * (14 + cw + 14); g.shadow(px0, y, pw, h, 22, 12, 120); g.rrectG(px0, y, pw, h, 22, rgba(20, 38, 78, 235), rgba(6, 12, 30, 240)); g.rrectLine(px0, y, pw, h, 22, rgba(140, 205, 255, 110));
+        float px0 = 14 + cw + 14, pw = W - 2 * (14 + cw + 14); g.shadow(px0, y, pw, h, 22, 12, 120, 0.55f, 1.0f); g.rrectG(px0, y, pw, h, 22, rgba(20, 38, 78, 235), rgba(6, 12, 30, 240)); g.rrectLine(px0, y, pw, h, 22, rgba(140, 205, 255, 110));
         float bx0 = px0 + 34, bx1 = px0 + pw - 44, by = y + h / 2; g.rrect(bx0, by - 4, bx1 - bx0, 8, 4, rgba(255, 255, 255, 36)); float lead = 0; for (auto& r : view.r) if (r.active) lead = std::max(lead, r.disp); g.rrectG(bx0, by - 4, std::max(8.f, (bx1 - bx0) * lead), 8, 4, C_CYAN, C_BLUE);
         for (int i = 0; i < 5; i++) g.rect(bx0 - 4, by - 13 + i * 5.2f, 6, 5.2f, i % 2 ? rgba(240, 240, 240) : rgba(20, 20, 24)); for (int i = 0; i < 6; i++) for (int k = 0; k < 2; k++) g.rect(bx1 + 8 + k * 7.f, by - 15 + i * 5.f, 7, 5, (i + k) % 2 ? rgba(20, 20, 24) : rgba(240, 240, 240));
         for (int i = 0; i < 4; i++) { const RacerView& r = view.r[i]; if (!r.active) continue; float x = bx0 + r.disp * (bx1 - bx0); bool me = i == view.mySlot; float rr = me ? 13.f : 10.f; g.glow(x, by, rr + 8, withA(kBody[r.color], 130)); g.circle(x, by, rr + 1.5f, rgba(10, 14, 26)); g.circle(x, by, rr, kBody[r.color]); if (me) g.rrectLine(x - rr - 2, by - rr - 2, rr * 2 + 4, rr * 2 + 4, rr + 2, C_WHITE);
@@ -2589,7 +2726,7 @@ private:
         g.setViewport( nullptr); drawLaneScene(0, 0, gW, RV_H, cam, true); setContent(); drawTopHud(clock); drawDock(clock);
         if (clock < 1.0) { float a = 1.f; char c[8] = ""; if (clock < -3) { snprintf(c, sizeof(c), "READY"); a = 0.9f; } else if (clock < 0) { snprintf(c, sizeof(c), "%d", (int)std::ceil(-clock)); } else { snprintf(c, sizeof(c), "GO!"); a = 1.f - (float)clock; }
             float ph = clock < -3 ? 0.f : (float)(-clock - std::floor(-clock)); float sc = (clock < -3 ? 9.f : 17.f) * (1.f + (clock < 0 && clock >= -3 ? (1.f - ph) * 0.35f : (float)clock * 0.4f)); g.glow(640, 220, 190 + (1 - a) * 80, withA(clock >= 0 ? C_GREEN : C_CYAN, (int)(150 * a))); g.text(640, 220 - sc * 4, c, sc, withA(clock >= 0 ? C_GREEN : C_WHITE, (int)(255 * a)), 1, true); }
-        for (auto& p : view.pops) if (p.t > 0) { float u = 1.4f - p.t; g.text(640, 340 - u * 70, p.s.c_str(), 3.6f, withA(p.c, (int)(255 * std::min(1.f, p.t * 2.5f))), 1, true); }
+        for (auto& p : view.pops) if (p.t > 0) { float u = 1.4f - p.t; g.text(p.x, 340 - u * 70, p.s.c_str(), 3.6f, withA(p.c, (int)(255 * std::min(1.f, p.t * 2.5f))), 1, true); }
         if (view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_FINISHED) && !view.haveEnd) { g.rrect(440, 350, 400, 44, 12, rgba(0, 0, 0, 170)); g.text(640, 361, "Finished! Waiting for the others...", 2.0f, C_WHITE, 1); }
     }
 
@@ -2626,7 +2763,7 @@ private:
             for (auto& u : view.unacked) { if (view.idx < view.text.size() && view.text[view.idx] == u.c) { view.idx++; view.lcorrect++; } else view.lwrong++; } score += (float)view.idx - (float)s.progress; }
         float tgt = score / len; r.target = (s.flags & SF_FINISHED) ? 1.f : std::min(tgt, 0.985f);
     }
-    void popup(const std::string& s, Col c) { RaceView::Pop& p = view.pops[view.popN++ % 6]; p.s = s; p.t = 1.4f; p.c = c; p.x = 60 + frand01(rngState) * 600; }
+    void popup(const std::string& s, Col c) { RaceView::Pop& p = view.pops[view.popN++ % 6]; p.s = s; p.t = 1.4f; p.c = c; p.x = 220 + frand01(rngState) * 840; }
     void typeChar(char c) {
         if (view.idx >= view.text.size()) return; view.seq++; view.unacked.push_back({view.seq, c}); if (view.unacked.size() > 512) view.unacked.pop_front();
         if (view.text[view.idx] == c) { view.idx++; view.lcorrect++; view.pulse = 1; audio.play(SFX_TYPE); view.streak++; view.best = std::max(view.best, view.streak);
@@ -2728,11 +2865,12 @@ private:
         g.setViewport( nullptr); g.setCol(C_BG0); SDL_RenderClear(g.rd); uiId = 0; hot = false; bool overlay = confirmLeave && screen == SC_RACE; uiBlocked = fadingOut || fade > 0.25f || zoomDir != 0 || overlay;
         if (screen == SC_HOME) { if (kEsc && !editName) { if (hm == HM_GARAGE || hm == HM_HISTORY || hm == HM_JOIN || hm == HM_CONNECT) { hm = HM_IDLE; pending = PA_NONE; } } drawHome(); } else drawRace();
         setContent();
-        if (overlay) { g.rect(-gOX, 0, gW, 720, rgba(2, 6, 16, 190)); panel(400, 230, 480, 240); g.text(640, 258, "LEAVE THE RACE?", 3.2f, C_WHITE, 1, true); g.text(640, 304, view.practice ? "Your race will be abandoned." : "You will forfeit this race.", 2, C_GREY, 1);
+        if (overlay) { g.setViewport(nullptr); g.rect(0, 0, gW, 720, rgba(2, 6, 16, 190)); setContent(); panel(400, 230, 480, 240); g.text(640, 258, "LEAVE THE RACE?", 3.2f, C_WHITE, 1, true); g.text(640, 304, view.practice ? "Your race will be abandoned." : "You will forfeit this race.", 2, C_GREY, 1);
             uiBlocked = false; if (btn("Resume", 430, 370, 190, 56, C_GREEN, true, 2.4f)) confirmLeave = false; if (btn("Leave", 660, 370, 190, 56, C_RED, true, 2.4f)) { confirmLeave = false; if (view.practice) { view.live = false; hm = HM_IDLE; } else leaveRoom(); goTo(SC_HOME); } }
         if (net.state() == NS_RECONNECTING && (inRoom || screen == SC_RACE)) { g.rrect(390, 80, 500, 44, 12, rgba(120, 30, 30, 235)); g.arc(414, 102, 12, 3, T * 6, T * 6 + 4.f, rgba(255, 255, 255, 40), C_WHITE); g.text(640, 93, "Connection lost - reconnecting...", 2.0f, C_WHITE, 1); }
         if (toastT > 0) { float a = std::min(1.f, toastT * 2.f); float w = std::min(1100.f, g.measure(toastText.c_str(), 2.1f) + 60); g.rrect(640 - w / 2, 670, w, 44, 14, rgba(8, 16, 40, (int)(235 * a))); g.rrectLine(640 - w / 2, 670, w, 44, 14, withA(C_CYAN, (int)(200 * a))); g.text(640, 682, toastText.c_str(), 2.1f, withA(C_WHITE, (int)(255 * a)), 1); }
         g.setViewport( nullptr); if (fade > 0.001f) g.rect(0, 0, gW, 720, withA(C_BG0, (int)(clampv(fade, 0.f, 1.f) * 255))); g.endFrame(T);
+        syncTextInput();
         if (hot != hotPrev && curPtr && curDef) { SDL_SetCursor(hot ? curPtr : curDef); hotPrev = hot; }
     }
 

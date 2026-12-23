@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <unordered_map>
 #include <vector>
 
@@ -36,12 +37,17 @@ enum Wt { REG = 0, MED = 1, SEMI = 2, BOLD = 3 };
 
 struct Hit { SDL_FRect r; std::function<void()> fn; };
 struct Scroll { float y = 0.f, contentH = 0.f; };
-struct TextTex { SDL_Texture* tex = nullptr; float w = 0.f, h = 0.f; uint64_t used = 0; };
+struct TextTex {
+    SDL_Texture* tex = nullptr;
+    float w = 0.f, h = 0.f;
+    std::list<std::string>::iterator lruIt;
+};
 
 struct State {
     bool open = false;
     SDL_Window* win = nullptr;
     SDL_Renderer* ren = nullptr;
+    SDL_Renderer* boundRen = nullptr;
     int pxW = 456, pxH = 680;
     float sc = 1.f;
     float W = 456.f, H = 680.f;
@@ -51,6 +57,8 @@ struct State {
     // Input & scroll
     float mx = -1e5f, my = -1e5f, downX = -1e5f, downY = -1e5f;
     bool down = false, dragging = false, seenFinger = false;
+    bool hasFinger = false;
+    SDL_FingerID activeFinger = 0;
     Scroll scroll;
     float scrollVel = 0.f;
     Uint64 lastMoveNs = 0;
@@ -63,10 +71,13 @@ struct State {
     std::vector<unsigned char> fontBytes[11];
     bool bytesDecoded[11] = {};
     std::unordered_map<int, TTF_Font*> fonts;
+    std::list<int> fontsLru;
     std::unordered_map<int, TTF_Font*> devaFonts;
+    std::list<int> devaFontsLru;
     std::unordered_map<std::string, TextTex> textCache;
-    SDL_Texture* gradTex = nullptr;
-    int gradW = 0, gradH = 0;
+    std::list<std::string> textLru;
+    std::unordered_map<std::string, TextTex> spacedCache;
+    std::list<std::string> spacedLru;
     std::unordered_map<const bool*, float> toggleAnim;
 
     // Config state (Own Text tab + Notebook tab)
@@ -75,6 +86,9 @@ struct State {
     bool targetFocused = false;
 
     std::string customText;
+    bool textDirty = true;
+    bool cachedHasText = false;
+    int cachedWords = 0;
     std::string language = "en";
     int duration = 2;
     bool useBackspace = true;
@@ -92,7 +106,6 @@ struct State {
 
     // Wrap cache for Own Text box
     std::vector<std::string> wrapLines;
-    std::string wrapSrc;
     float wrapWCached = 0.f;
     bool wrapValid = false;
 
@@ -112,6 +125,31 @@ State& S() {
 float snap(float v) {
     float p = std::max(0.5f, S().sc);
     return std::round(v * p) / p;
+}
+
+void markTextDirty() {
+    State& st = S();
+    st.textDirty = true;
+    st.wrapValid = false;
+}
+
+void startTextInputPlain(bool numeric = false) {
+    State& st = S();
+    if (!st.win) return;
+    SDL_PropertiesID p = SDL_CreateProperties();
+    if (!p) { SDL_StartTextInput(st.win); return; }
+    if (numeric) {
+        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_NUMBER);
+    } else {
+        const bool android = SDL_strcmp(SDL_GetPlatform(), "Android") == 0;
+        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
+                              android ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE : SDL_TEXTINPUT_TYPE_TEXT);
+    }
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+    SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+    SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
+    SDL_StartTextInputWithProperties(st.win, p);
+    SDL_DestroyProperties(p);
 }
 
 // ── UTF-8 helpers ────────────────────────────────────────────────────────────
@@ -188,7 +226,21 @@ TTF_Font* font(Wt wt, float size) {
     int px = std::max(8, (int)std::lround(size * st.sc));
     int key = (int)wt * 100000 + px;
     auto it = st.fonts.find(key);
-    if (it != st.fonts.end()) return it->second;
+    if (it != st.fonts.end()) {
+        st.fontsLru.remove(key);
+        st.fontsLru.push_front(key);
+        return it->second;
+    }
+
+    if (st.fonts.size() >= 28 && !st.fontsLru.empty()) {
+        int oldKey = st.fontsLru.back();
+        st.fontsLru.pop_back();
+        auto oit = st.fonts.find(oldKey);
+        if (oit != st.fonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            st.fonts.erase(oit);
+        }
+    }
 
     TTF_Font* f = openMemFont((int)wt, (float)px);
     if (!f) {
@@ -199,6 +251,7 @@ TTF_Font* font(Wt wt, float size) {
     }
     if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
     st.fonts[key] = f;
+    st.fontsLru.push_front(key);
     return f;
 }
 
@@ -208,9 +261,23 @@ TTF_Font* devaFont(Wt wt, float size) {
     bool bold = (wt >= SEMI);
     int key = (bold ? 1 : 0) * 100000 + px;
     auto it = st.devaFonts.find(key);
-    if (it != st.devaFonts.end()) return it->second;
+    if (it != st.devaFonts.end()) {
+        st.devaFontsLru.remove(key);
+        st.devaFontsLru.push_front(key);
+        return it->second;
+    }
+    if (st.devaFonts.size() >= 20 && !st.devaFontsLru.empty()) {
+        int oldKey = st.devaFontsLru.back();
+        st.devaFontsLru.pop_back();
+        auto oit = st.devaFonts.find(oldKey);
+        if (oit != st.devaFonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            st.devaFonts.erase(oit);
+        }
+    }
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
     st.devaFonts[key] = df;
+    st.devaFontsLru.push_front(key);
     return df;
 }
 
@@ -233,6 +300,10 @@ void clearTextCache() {
     State& st = S();
     for (auto& kv : st.textCache) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     st.textCache.clear();
+    st.textLru.clear();
+    for (auto& kv : st.spacedCache) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+    st.spacedCache.clear();
+    st.spacedLru.clear();
 }
 
 void releaseAssets() {
@@ -240,43 +311,63 @@ void releaseAssets() {
     clearTextCache();
     for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
     st.fonts.clear();
+    st.fontsLru.clear();
     for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
     st.devaFonts.clear();
-    if (st.gradTex) { SDL_DestroyTexture(st.gradTex); st.gradTex = nullptr; }
-    st.gradW = st.gradH = 0;
+    st.devaFontsLru.clear();
 }
 
-TextTex* textTex(const std::string& s, Wt wt, float size, const Color& c) {
+static constexpr size_t kMaxTextCache = 512;
+static constexpr size_t kMaxSpacedCache = 64;
+
+TextTex* textTex(const std::string& s, Wt wt, float size) {
     State& st = S();
     if (!st.ren || s.empty()) return nullptr;
-    std::string key = std::to_string((int)wt) + "|" + std::to_string((int)std::lround(size * 10.f * st.sc)) + "|" +
-                      std::to_string(((int)c.r << 16) | ((int)c.g << 8) | (int)c.b) + "|" + s;
+    if (st.boundRen != st.ren) {
+        clearTextCache();
+        st.boundRen = st.ren;
+    }
+    std::string key = std::to_string((int)wt) + "|" + std::to_string((int)std::lround(size * 10.f * st.sc)) + "|" + s;
     auto it = st.textCache.find(key);
     if (it != st.textCache.end()) {
-        it->second.used = st.frame;
+        st.textLru.splice(st.textLru.begin(), st.textLru, it->second.lruIt);
         return it->second.tex ? &it->second : nullptr;
     }
+    if (st.textCache.size() >= kMaxTextCache && !st.textLru.empty()) {
+        const std::string& oldKey = st.textLru.back();
+        auto oit = st.textCache.find(oldKey);
+        if (oit != st.textCache.end()) {
+            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+            st.textCache.erase(oit);
+        }
+        st.textLru.pop_back();
+    }
     TextTex tt;
-    tt.used = st.frame;
     TTF_Font* f = font(wt, size);
     TTF_Font* df = devaFont(wt, size);
     if (f || df) {
-        if (SDL_Surface* surf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{c.r, c.g, c.b, 255})) {
+        if (SDL_Surface* surf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255})) {
             tt.tex = SDL_CreateTextureFromSurface(st.ren, surf);
-            if (tt.tex) SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
+            if (tt.tex) {
+                SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(tt.tex, SDL_SCALEMODE_LINEAR);
+            }
             tt.w = (float)surf->w / st.sc;
             tt.h = (float)surf->h / st.sc;
             SDL_DestroySurface(surf);
         }
     }
-    auto ins = st.textCache.emplace(key, tt);
+    st.textLru.push_front(key);
+    tt.lruIt = st.textLru.begin();
+    auto ins = st.textCache.emplace(std::move(key), tt);
     return ins.first->second.tex ? &ins.first->second : nullptr;
 }
 
 float drawText(const std::string& s, float x, float y, Wt wt, float size, const Color& c, float alpha = 1.f) {
-    TextTex* t = textTex(s, wt, size, c);
+    TextTex* t = textTex(s, wt, size);
     if (!t) return 0.f;
     float p = S().sc;
+    SDL_SetTextureColorMod(t->tex, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t->tex, (Uint8)std::clamp(c.a * alpha, 0.f, 255.f));
     SDL_FRect dst{snap(x) * p, snap(y) * p, t->w * p, t->h * p};
     SDL_RenderTexture(S().ren, t->tex, nullptr, &dst);
@@ -290,26 +381,86 @@ void drawTextCentered(const std::string& s, const SDL_FRect& r, Wt wt, float siz
 
 float drawTextSpaced(const std::string& s, float x, float y, Wt wt, float size, const Color& c,
                      float spacing, float alpha = 1.f) {
-    if (s.empty()) return 0.f;
-    float p = S().sc;
-    float curX = x;
-    std::u32string u = TTS::Utils::utf8ToU32(s);
-    for (char32_t cp : u) {
-        std::string g;
-        uint32_t v = (uint32_t)cp;
-        if (v < 0x80) g.push_back((char)v);
-        else if (v < 0x800) { g.push_back((char)(0xC0 | (v >> 6))); g.push_back((char)(0x80 | (v & 0x3F))); }
-        else if (v < 0x10000) { g.push_back((char)(0xE0 | (v >> 12))); g.push_back((char)(0x80 | ((v >> 6) & 0x3F))); g.push_back((char)(0x80 | (v & 0x3F))); }
-        else { g.push_back((char)(0xF0 | (v >> 18))); g.push_back((char)(0x80 | ((v >> 12) & 0x3F))); g.push_back((char)(0x80 | ((v >> 6) & 0x3F))); g.push_back((char)(0x80 | (v & 0x3F))); }
-        if (g == " ") {
-            curX += textW(" ", wt, size) + spacing;
-            continue;
-        }
-        float adv = drawText(g, curX, y, wt, size, c, alpha);
-        curX += adv + spacing;
-        (void)p;
+    State& st = S();
+    if (!st.ren || s.empty()) return 0.f;
+    if (st.boundRen != st.ren) {
+        clearTextCache();
+        st.boundRen = st.ren;
     }
-    return curX - x;
+    float p = st.sc;
+    std::string key = std::to_string((int)wt) + "|" + std::to_string((int)std::lround(size * 10.f * p)) + "|" +
+                      std::to_string((int)std::lround(spacing * 10.f * p)) + "|" + s;
+    auto it = st.spacedCache.find(key);
+    TextTex* tt = nullptr;
+    if (it != st.spacedCache.end()) {
+        st.spacedLru.splice(st.spacedLru.begin(), st.spacedLru, it->second.lruIt);
+        tt = it->second.tex ? &it->second : nullptr;
+    } else {
+        if (st.spacedCache.size() >= kMaxSpacedCache && !st.spacedLru.empty()) {
+            const std::string& oldKey = st.spacedLru.back();
+            auto oit = st.spacedCache.find(oldKey);
+            if (oit != st.spacedCache.end()) {
+                if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+                st.spacedCache.erase(oit);
+            }
+            st.spacedLru.pop_back();
+        }
+        TTF_Font* f = font(wt, size);
+        TTF_Font* df = devaFont(wt, size);
+        std::u32string u = TTS::Utils::utf8ToU32(s);
+        std::vector<SDL_Surface*> glyphs;
+        std::vector<int> xs;
+        glyphs.reserve(u.size());
+        xs.reserve(u.size());
+        int curPx = 0, maxH = 0;
+        int spaceAdvPx = (int)std::lround((textW(" ", wt, size) + spacing) * p);
+        int gapPx = (int)std::lround(spacing * p);
+        for (char32_t cp : u) {
+            if (cp == U' ') { curPx += spaceAdvPx; continue; }
+            std::string g;
+            uint32_t v = (uint32_t)cp;
+            if (v < 0x80) g.push_back((char)v);
+            else if (v < 0x800) { g.push_back((char)(0xC0 | (v >> 6))); g.push_back((char)(0x80 | (v & 0x3F))); }
+            else if (v < 0x10000) { g.push_back((char)(0xE0 | (v >> 12))); g.push_back((char)(0x80 | ((v >> 6) & 0x3F))); g.push_back((char)(0x80 | (v & 0x3F))); }
+            else { g.push_back((char)(0xF0 | (v >> 18))); g.push_back((char)(0x80 | ((v >> 12) & 0x3F))); g.push_back((char)(0x80 | ((v >> 6) & 0x3F))); g.push_back((char)(0x80 | (v & 0x3F))); }
+            SDL_Surface* gs = TTF_ScriptText::renderStringBlended(f, df, g.c_str(), g.size(), SDL_Color{255, 255, 255, 255});
+            if (gs) {
+                glyphs.push_back(gs);
+                xs.push_back(curPx);
+                curPx += gs->w + gapPx;
+                if (gs->h > maxH) maxH = gs->h;
+            }
+        }
+        TextTex ent;
+        if (curPx > 0 && maxH > 0) {
+            if (SDL_Surface* dst = SDL_CreateSurface(curPx, maxH, SDL_PIXELFORMAT_RGBA32)) {
+                SDL_ClearSurface(dst, 0.f, 0.f, 0.f, 0.f);
+                for (size_t i = 0; i < glyphs.size(); ++i) {
+                    SDL_Rect dr{xs[i], 0, glyphs[i]->w, glyphs[i]->h};
+                    SDL_BlitSurface(glyphs[i], nullptr, dst, &dr);
+                }
+                ent.tex = SDL_CreateTextureFromSurface(st.ren, dst);
+                if (ent.tex) {
+                    SDL_SetTextureBlendMode(ent.tex, SDL_BLENDMODE_BLEND);
+                    SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_LINEAR);
+                }
+                ent.w = (float)dst->w / p;
+                ent.h = (float)dst->h / p;
+                SDL_DestroySurface(dst);
+            }
+        }
+        for (SDL_Surface* gs : glyphs) SDL_DestroySurface(gs);
+        st.spacedLru.push_front(key);
+        ent.lruIt = st.spacedLru.begin();
+        auto ins = st.spacedCache.emplace(std::move(key), ent);
+        tt = ins.first->second.tex ? &ins.first->second : nullptr;
+    }
+    if (!tt) return 0.f;
+    SDL_SetTextureColorMod(tt->tex, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(tt->tex, (Uint8)std::clamp(c.a * alpha, 0.f, 255.f));
+    SDL_FRect dst{snap(x) * p, snap(y) * p, tt->w * p, tt->h * p};
+    SDL_RenderTexture(st.ren, tt->tex, nullptr, &dst);
+    return tt->w;
 }
 
 void wrapPara(const std::string& para, Wt wt, float sz, float maxW, std::vector<std::string>& out) {
@@ -407,12 +558,24 @@ void fillTriangle(float x0, float y0, float x1, float y1, float x2, float y2, co
 }
 
 void strokeCircle(float cx, float cy, float r, float t, const Color& c, float am = 1.f) {
-    const int N = 24;
+    const int N = 28;
+    float p = S().sc;
+    float px = cx * p, py = cy * p, pr = r * p, ht = std::max(0.5f, t * 0.5f * p);
+    float rIn = std::max(0.f, pr - ht), rOut = pr + ht;
+    SDL_FColor fc{c.r / 255.f, c.g / 255.f, c.b / 255.f, std::clamp(c.a * am, 0.f, 255.f) / 255.f};
+    SDL_Vertex v[N * 2];
+    int idx[N * 6];
     for (int i = 0; i < N; ++i) {
-        float a0 = 2.f * kPi * i / N, a1 = 2.f * kPi * (i + 1) / N;
-        thickLine(cx + r * std::cos(a0), cy + r * std::sin(a0), cx + r * std::cos(a1), cy + r * std::sin(a1),
-                  t, c, am, t * 0.25f);
+        float a = 2.f * kPi * (float)i / (float)N;
+        float ca = std::cos(a), sa = std::sin(a);
+        v[i * 2 + 0] = {{px + rIn * ca, py + rIn * sa}, fc, {0, 0}};
+        v[i * 2 + 1] = {{px + rOut * ca, py + rOut * sa}, fc, {0, 0}};
+        int j = (i + 1) % N;
+        int k = i * 6;
+        idx[k + 0] = i * 2 + 0; idx[k + 1] = i * 2 + 1; idx[k + 2] = j * 2 + 1;
+        idx[k + 3] = i * 2 + 0; idx[k + 4] = j * 2 + 1; idx[k + 5] = j * 2 + 0;
     }
+    SDL_RenderGeometry(S().ren, nullptr, v, N * 2, idx, N * 6);
 }
 
 void fillRRect(float x, float y, float w, float h, float r, const Color& c, float am = 1.f) {
@@ -445,32 +608,18 @@ void shadowRRect(float x, float y, float w, float h, float r, float offY, float 
 
 void drawGradient(const Color& top, const Color& bottom) {
     State& st = S();
-    if (!st.gradTex || st.gradW != st.pxW || st.gradH != st.pxH) {
-        if (st.gradTex) SDL_DestroyTexture(st.gradTex);
-        st.gradTex = nullptr;
-        int hp = std::max(2, st.pxH);
-        if (SDL_Surface* sf = SDL_CreateSurface(2, hp, SDL_PIXELFORMAT_RGBA32)) {
-            for (int yy = 0; yy < hp; ++yy) {
-                float t = (float)yy / (float)(hp - 1);
-                Uint8* row = (Uint8*)sf->pixels + yy * sf->pitch;
-                for (int xx = 0; xx < 2; ++xx) {
-                    row[xx * 4 + 0] = (Uint8)std::lround(top.r + (bottom.r - top.r) * t);
-                    row[xx * 4 + 1] = (Uint8)std::lround(top.g + (bottom.g - top.g) * t);
-                    row[xx * 4 + 2] = (Uint8)std::lround(top.b + (bottom.b - top.b) * t);
-                    row[xx * 4 + 3] = 255;
-                }
-            }
-            st.gradTex = SDL_CreateTextureFromSurface(st.ren, sf);
-            SDL_DestroySurface(sf);
-        }
-        st.gradW = st.pxW;
-        st.gradH = st.pxH;
-    }
-    if (st.gradTex) {
-        SDL_SetTextureAlphaMod(st.gradTex, 255);
-        SDL_FRect dst{0, 0, (float)st.pxW, (float)st.pxH};
-        SDL_RenderTexture(st.ren, st.gradTex, nullptr, &dst);
-    }
+    if (!st.ren) return;
+    float Wp = (float)st.pxW, Hp = (float)st.pxH;
+    SDL_FColor c0{top.r / 255.f, top.g / 255.f, top.b / 255.f, top.a / 255.f};
+    SDL_FColor c1{bottom.r / 255.f, bottom.g / 255.f, bottom.b / 255.f, bottom.a / 255.f};
+    SDL_Vertex v[4] = {
+        {{0.f, 0.f}, c0, {0, 0}},
+        {{Wp, 0.f}, c0, {0, 0}},
+        {{Wp, Hp}, c1, {0, 0}},
+        {{0.f, Hp}, c1, {0, 0}},
+    };
+    const int ids[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(st.ren, nullptr, v, 4, ids, 6);
 }
 
 // ── Clean Vector Icons for Section Labels & Buttons ──────────────────────────
@@ -603,7 +752,7 @@ void restoreClip() {
 const float TRACK_W = 43.f, TRACK_H = 21.f, THUMB_SIZE = 17.f, THUMB_OFF = 2.f;
 const float THUMB_ON = TRACK_W - THUMB_SIZE - THUMB_OFF;
 
-void drawIOSToggle(float x, float y, bool& value) {
+void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& value) {
     State& st = S();
     auto it = st.toggleAnim.find(&value);
     if (it == st.toggleAnim.end()) it = st.toggleAnim.emplace(&value, value ? 1.f : 0.f).first;
@@ -622,15 +771,20 @@ void drawIOSToggle(float x, float y, bool& value) {
     fillRRect(tx, ty, THUMB_SIZE, THUMB_SIZE, THUMB_SIZE * 0.5f, WHITE);
 
     bool* vp = &value;
-    addHit(SDL_FRect{x - 8, y - 8, TRACK_W + 16, TRACK_H + 16}, [vp] { *vp = !*vp; });
+    addHit(SDL_FRect{x + TRACK_W - rowW, rowY, rowW, rowH}, [vp] { *vp = !*vp; });
 }
 
 float labelH() { return std::max(fh(SEMI, 10), 19.f) + 9.f; }
-float pillH() { return 18.f + fh(SEMI, 13); }
-float timePillH() { return 16.f + fh(MED, 13); }
+float pillH() { return std::max(40.f, 18.f + fh(SEMI, 13)); }
+float timePillH() { return std::max(38.f, 16.f + fh(MED, 13)); }
 float timeGridH() { return 2 * timePillH() + 6.f; }
-float toggleRowH() { return std::max(fh(REG, 12.5f), 21.f) + 10.f; }
-float toggleBlockH(int n) { return n * toggleRowH() + (n - 1) * 1.f; }
+float measureToggleRowH(const char* label, float w) {
+    float maxW = std::max(40.f, w - TRACK_W - 14.f);
+    auto lines = wrapText(label, REG, 12.5f, maxW);
+    float lineH = fh(REG, 12.5f) + 1.f;
+    float textH = std::max(1, (int)lines.size()) * lineH;
+    return std::max(40.f, std::max(textH, TRACK_H) + 10.f);
+}
 
 void drawCardBg(float x, float y, float w, float h) {
     shadowRRect(x, y, w, h, 16, 2.5f, 8.f, BLACK, 0.14f);
@@ -709,9 +863,17 @@ void timeRowNb(float x, float y, float w, int current, std::function<void(int)> 
 }
 
 float toggleRow(float x, float y, float w, const char* label, bool& value, bool isLast = false) {
-    float rh = toggleRowH(), content = rh - 10.f;
-    drawText(label, x, y + 5.f + (content - fh(REG, 12.5f)) * 0.5f, REG, 12.5f, rgb(0x333333));
-    drawIOSToggle(x + w - TRACK_W, y + 5.f + (content - TRACK_H) * 0.5f, value);
+    float maxW = std::max(40.f, w - TRACK_W - 14.f);
+    auto lines = wrapText(label, REG, 12.5f, maxW);
+    float lineH = fh(REG, 12.5f) + 1.f;
+    float textH = std::max(1, (int)lines.size()) * lineH;
+    float rh = std::max(40.f, std::max(textH, TRACK_H) + 10.f);
+    float ty = y + (rh - textH) * 0.5f;
+    for (const auto& ln : lines) {
+        drawText(ln, x, ty, REG, 12.5f, rgb(0x333333));
+        ty += lineH;
+    }
+    drawIOSToggle(x + w - TRACK_W, y + (rh - TRACK_H) * 0.5f, y, w, rh, value);
     if (!isLast) {
         fillRect(x, y + rh, w, 1, rgb(0xE5E5EA));
         return rh + 1.f;
@@ -732,6 +894,7 @@ void handlePasteOwn() {
             SDL_free(t);
             if (!txt.empty()) {
                 st.customText = txt;
+                markTextDirty();
                 st.paragraphFocused = true;
                 pushToast("Pasted " + std::to_string(wordCount(txt)) + " words");
                 return;
@@ -753,12 +916,14 @@ void insertOwnInput(const std::string& utf8) {
     if (utf8.empty()) return;
     if (st.language == "hi" && utf8.size() == 1 && (unsigned char)utf8[0] >= 32 && (unsigned char)utf8[0] < 127) {
         char c = utf8[0];
-        if (c == ' ') { st.customText += ' '; return; }
+        if (c == ' ') { st.customText += ' '; markTextDirty(); return; }
         if (c == 'z' || c == 'Z') return;
         st.customText += HindiKeymap::mapChar(utf8, true);
+        markTextDirty();
         return;
     }
     st.customText += utf8;
+    markTextDirty();
 }
 
 bool keyToChar(SDL_Keycode k, SDL_Keymod m, char& out) {
@@ -832,10 +997,10 @@ void syncMetrics(int midW, int midH) {
     st.pxW = std::max(64, midW);
     st.pxH = std::max(64, midH);
     float targetSc = std::clamp(std::min((float)st.pxW / 390.f, (float)st.pxH / 640.f), 0.72f, 3.2f);
-    if (std::fabs(targetSc - st.sc) > 0.01f) {
+    if (std::fabs(targetSc - st.sc) > 0.03f) {
         st.sc = targetSc;
-        releaseAssets();
-    } else {
+        clearTextCache();
+    } else if (st.sc <= 0.f) {
         st.sc = targetSc;
     }
     st.W = (float)st.pxW / st.sc;
@@ -852,13 +1017,19 @@ void open(SDL_Window* win, SDL_Renderer* ren, int midW, int midH) {
     st.hits.clear();
     st.hasClip = false;
     st.down = st.dragging = false;
+    st.hasFinger = false;
     st.scroll.y = 0.f;
     st.scrollVel = 0.f;
     st.paragraphFocused = !st.notebook;
     st.targetFocused = false;
+    st.textDirty = true;
+    st.wrapValid = false;
     st.toastTimer = 0.f;
     syncMetrics(midW, midH);
-    if (st.win) SDL_StartTextInput(st.win);
+    if (st.win) {
+        if (!st.notebook && st.paragraphFocused) startTextInputPlain(false);
+        else SDL_StopTextInput(st.win);
+    }
 }
 
 void close() {
@@ -888,7 +1059,7 @@ void setOwnTextForTest(const std::string& text, const std::string& lang, int dur
     st.customText = text;
     st.language = lang;
     st.duration = dur;
-    st.wrapValid = false;
+    markTextDirty();
 }
 
 void selectTabForTest(bool notebook) {
@@ -955,7 +1126,10 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
         break;
     case SDL_EVENT_FINGER_DOWN:
         st.seenFinger = true;
-        if (!inside) { st.paragraphFocused = false; st.targetFocused = false; break; }
+        if (!inside) { st.paragraphFocused = false; st.targetFocused = false; if (st.win) SDL_StopTextInput(st.win); break; }
+        if (st.hasFinger) break;
+        st.hasFinger = true;
+        st.activeFinger = e.tfinger.fingerID;
         st.mx = st.downX = vx;
         st.my = st.downY = vy;
         st.down = true;
@@ -965,6 +1139,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
         break;
     case SDL_EVENT_FINGER_MOTION:
         st.seenFinger = true;
+        if (!st.hasFinger || e.tfinger.fingerID != st.activeFinger) break;
         if (!inside && !st.down) break;
         if (st.down) {
             if (!st.dragging && std::hypot(vx - st.downX, vy - st.downY) > 8.f) st.dragging = true;
@@ -982,9 +1157,14 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
     case SDL_EVENT_FINGER_UP:
     case SDL_EVENT_FINGER_CANCELED:
         st.seenFinger = true;
+        if (!st.hasFinger || e.tfinger.fingerID != st.activeFinger) break;
+        st.hasFinger = false;
         st.mx = vx; st.my = vy;
         {
             bool tap = (e.type == SDL_EVENT_FINGER_UP) && st.down && !st.dragging;
+            if (e.type == SDL_EVENT_FINGER_CANCELED || (st.dragging && SDL_GetTicksNS() - st.lastMoveNs > 80000000ULL)) {
+                st.scrollVel = 0.f;
+            }
             st.down = false;
             st.dragging = false;
             if (tap && inside) {
@@ -992,11 +1172,14 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
                 for (size_t i = st.hits.size(); i-- > 0;) {
                     if (pointIn(st.hits[i].r, st.mx, st.my)) {
                         auto fn = st.hits[i].fn;
+                        st.mx = st.my = -1e5f;
+                        st.scrollVel = 0.f;
                         fn();
                         return;
                     }
                 }
             }
+            st.mx = st.my = -1e5f;
         }
         break;
     case SDL_EVENT_MOUSE_WHEEL:
@@ -1027,17 +1210,19 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
                 } else {
                     TTS::Utils::popLastUtf8(st.customText);
                 }
+                markTextDirty();
             } else if (st.notebook && st.targetFocused) {
                 TTS::Utils::popLastUtf8(st.targetStr);
             }
         } else if (k == SDLK_V && ctrl) {
             if (char* t = SDL_GetClipboardText()) {
-                if (!st.notebook && st.paragraphFocused) st.customText += t;
+                if (!st.notebook && st.paragraphFocused) { st.customText += t; markTextDirty(); }
                 else if (st.notebook && st.targetFocused) appendDigits(t);
                 SDL_free(t);
             }
         } else if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && !st.notebook && st.paragraphFocused) {
             st.customText += '\n';
+            markTextDirty();
         } else if (!e.key.repeat && (!st.win || !SDL_TextInputActive(st.win))) {
             // Fallback only when text input is inactive
             char ch = 0;
@@ -1072,7 +1257,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     syncMetrics(midW, midH);
     st.hits.clear();
     st.hasClip = false;
-    if (st.textCache.size() > 1400) clearTextCache();
 
     SDL_SetRenderDrawBlendMode(st.ren, SDL_BLENDMODE_BLEND);
     drawGradient(rgb(0x219A56), rgb(0x0E4226));
@@ -1086,11 +1270,19 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     float navTop = 10.f;
     float navH = 0.f;
     {
-        const float rowH = HEADER_ROW_H;
-        drawText("Custom Typing Test", (W - textW("Custom Typing Test", SEMI, HEADER_TITLE_SZ)) * 0.5f,
+        const float rowH = std::max(HEADER_ROW_H, 40.f);
+        float availW = std::max(60.f, W - 116.f);
+        std::string hdr = "Custom Typing Test";
+        if (textW(hdr, SEMI, HEADER_TITLE_SZ) > availW) {
+            const std::string dots = "...";
+            while (!hdr.empty() && textW(hdr + dots, SEMI, HEADER_TITLE_SZ) > availW) TTS::Utils::popLastUtf8(hdr);
+            while (!hdr.empty() && hdr.back() == ' ') hdr.pop_back();
+            hdr += dots;
+        }
+        drawText(hdr, 58.f + (availW - textW(hdr, SEMI, HEADER_TITLE_SZ)) * 0.5f,
                  navTop + (rowH - fh(SEMI, HEADER_TITLE_SZ)) * 0.5f, SEMI, HEADER_TITLE_SZ, WHITE);
 
-        SDL_FRect r{8.f, navTop, 48.f, rowH};
+        SDL_FRect r{8.f, navTop, 46.f, rowH};
         float am = pressedRect(r) ? 0.6f : 1.f;
         fillRRect(14.f, navTop + (rowH - 28.f) * 0.5f, 28.f, 28.f, 14.f, WHITE, 0.14f * am);
         strokeRRect(14.f, navTop + (rowH - 28.f) * 0.5f, 28.f, 28.f, 14.f, 1.f, WHITE, 0.25f * am);
@@ -1139,11 +1331,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
 
         drawModeSeg(sx0, "Own Text", ICO_PARAGRAPH, !st.notebook, rgb(0x0284C7), rgb(0x7DD3FC), [] {
             State& s = S();
-            if (s.notebook) { s.notebook = false; s.targetFocused = false; s.paragraphFocused = true; s.scroll.y = 0.f; s.scrollVel = 0.f; }
+            if (s.notebook) { s.notebook = false; s.targetFocused = false; s.paragraphFocused = false; s.scroll.y = 0.f; s.scrollVel = 0.f; if (s.win) SDL_StopTextInput(s.win); }
         });
         drawModeSeg(sx1, "Notebook", ICO_NOTEBOOK, st.notebook, rgb(0xD97706), rgb(0xFDE68A), [] {
             State& s = S();
-            if (!s.notebook) { s.notebook = true; s.paragraphFocused = false; s.targetFocused = false; s.scroll.y = 0.f; s.scrollVel = 0.f; }
+            if (!s.notebook) { s.notebook = true; s.paragraphFocused = false; s.targetFocused = false; s.scroll.y = 0.f; s.scrollVel = 0.f; if (s.win) SDL_StopTextInput(s.win); }
         });
         navH += ch + 8.f;
     }
@@ -1152,8 +1344,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     float footH = 10.f + btnH + 12.f;
     SDL_FRect vp{0.f, navH, W, std::max(80.f, H - navH - footH)};
 
-    bool hasText = hasNonSpace(st.customText);
-    int words = wordCount(st.customText);
+    if (st.textDirty) {
+        st.cachedHasText = hasNonSpace(st.customText);
+        st.cachedWords = wordCount(st.customText);
+        st.textDirty = false;
+    }
+    bool hasText = st.cachedHasText;
+    int words = st.cachedWords;
 
     beginScroll(st.scroll, vp);
     if (st.scroll.y <= 0.f || st.scroll.y >= std::max(0.f, st.scroll.contentH - vp.h)) st.scrollVel = 0.f;
@@ -1168,9 +1365,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             const float tb = 1.5f, tpad = 10.f, lineH = 20.f;
             float wrapW = iw - 2 * (tb + tpad);
-            if (!st.wrapValid || std::fabs(wrapW - st.wrapWCached) > 0.5f || st.customText != st.wrapSrc) {
+            if (!st.wrapValid || std::fabs(wrapW - st.wrapWCached) > 0.5f) {
                 st.wrapLines = wrapText(st.customText, REG, 13.5f, wrapW);
-                st.wrapSrc = st.customText;
                 st.wrapWCached = wrapW;
                 st.wrapValid = true;
             }
@@ -1182,7 +1378,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             const float icoSz = 13.f, icoGap = 6.f;
             float contentW = icoSz + icoGap + textW(actText, BOLD, 12.5f);
             float contentH = std::max(fh(BOLD, 12.5f), icoSz);
-            float abH = 14.f + contentH, abW = contentW + 26.f;
+            float abH = std::max(38.f, 14.f + contentH), abW = contentW + 26.f;
             float rowH = std::max(fh(REG, 12.5f), abH);
             float h = 10.f + lblH + boxH + 8.f + rowH + 10.f;
 
@@ -1196,7 +1392,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             addHit(SDL_FRect{ix, by, iw, boxH}, [] {
                 S().paragraphFocused = true;
                 S().targetFocused = false;
-                if (S().win) SDL_StartTextInput(S().win);
+                startTextInputPlain(false);
             });
 
             float innerX = ix + tb + tpad, innerY = by + tb + tpad;
@@ -1223,7 +1419,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             float ry = by + boxH + 8.f;
             {
                 std::string wStr = "Words: " + std::to_string(words);
-                float badgeW = textW(wStr, SEMI, 12.f) + 20.f;
+                float maxBadgeW = std::max(44.f, iw - abW - 8.f);
+                float badgeW = std::min(maxBadgeW, textW(wStr, SEMI, 12.f) + 20.f);
                 float badgeH = 26.f;
                 float badgeY = ry + (rowH - badgeH) * 0.5f;
                 boxBordered(ix, badgeY, badgeW, badgeH, 13.f, 1.f,
@@ -1249,7 +1446,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
                 drawText(actText, cx0 + icoSz + icoGap, cy0 - fh(BOLD, 12.5f) * 0.5f, BOLD, 12.5f, WHITE, am);
             }
             addHit(b, [hasText] {
-                if (hasText) S().customText.clear();
+                if (hasText) { S().customText.clear(); markTextDirty(); }
                 else handlePasteOwn();
             });
             y += h + cardGap;
@@ -1278,7 +1475,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
 
         // 4. Backspace
         {
-            float h = 10.f + lblH + toggleRowH() + 8.f;
+            float rh0 = measureToggleRowH("Use Backspace", iw);
+            float h = 10.f + lblH + rh0 + 8.f;
             drawCardBg(cx, y, cw, h);
             drawCardLabel(ix, y + 10.f, "BACKSPACE", ICO_BACKSPACE);
             toggleRow(ix, y + 10.f + lblH, iw, "Use Backspace", st.useBackspace, true);
@@ -1287,13 +1485,16 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
 
         // 5. Word Highlight
         {
-            float h = 10.f + lblH + toggleBlockH(3) + 10.f;
+            const char* l0 = "Highlight current word";
+            const char* l1 = "Highlight wrong word (while typing)";
+            const char* l2 = "Highlight correct/wrong word (typed)";
+            float h = 10.f + lblH + measureToggleRowH(l0, iw) + 1.f + measureToggleRowH(l1, iw) + 1.f + measureToggleRowH(l2, iw) + 10.f;
             drawCardBg(cx, y, cw, h);
             drawCardLabel(ix, y + 10.f, "WORD HIGHLIGHT", ICO_SPARKLE);
             float ty = y + 10.f + lblH;
-            ty += toggleRow(ix, ty, iw, "Highlight current word", st.highlightRunning);
-            ty += toggleRow(ix, ty, iw, "Highlight wrong word (while typing)", st.highlightWrong);
-            toggleRow(ix, ty, iw, "Highlight correct/wrong word (typed)", st.colorHighlight, true);
+            ty += toggleRow(ix, ty, iw, l0, st.highlightRunning);
+            ty += toggleRow(ix, ty, iw, l1, st.highlightWrong);
+            toggleRow(ix, ty, iw, l2, st.colorHighlight, true);
             y += h + 10.f;
         }
     } else {
@@ -1320,14 +1521,15 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
 
         // 3. Target Limit
         {
-            const float inH = 38.f;
-            float h = 10.f + lblH + toggleRowH() + (st.targetOn ? 8.f + pillH() + 8.f + inH : 0.f) + 10.f;
+            const float inH = 40.f;
+            float trH = measureToggleRowH("Set a target", iw);
+            float h = 10.f + lblH + trH + (st.targetOn ? 8.f + pillH() + 8.f + inH : 0.f) + 10.f;
             drawCardBg(cx, y, cw, h);
             drawCardLabel(ix, y + 10.f, "TARGET LIMIT", ICO_TARGET);
             float ty = y + 10.f + lblH;
-            toggleRow(ix, ty, iw, "Set a target", st.targetOn, true);
+            ty += toggleRow(ix, ty, iw, "Set a target", st.targetOn, true);
             if (st.targetOn) {
-                ty += toggleRowH() + 8.f;
+                ty += 8.f;
                 flatPillPair(ix, ty, iw, pillH(), "Words", "Keystrokes", st.targetWords,
                              [] { S().targetWords = true; },
                              [] { S().targetWords = false; });
@@ -1347,7 +1549,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
                 addHit(SDL_FRect{ix, ty, iw, inH}, [] {
                     S().targetFocused = true;
                     S().paragraphFocused = false;
-                    if (S().win) SDL_StartTextInput(S().win);
+                    startTextInputPlain(true);
                 });
             }
             y += h + cardGap;
@@ -1355,12 +1557,14 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
 
         // 4. Typing Settings
         {
-            float h = 10.f + lblH + toggleBlockH(2) + 10.f;
+            const char* l0 = "Use Backspace";
+            const char* l1 = "Highlight current word";
+            float h = 10.f + lblH + measureToggleRowH(l0, iw) + 1.f + measureToggleRowH(l1, iw) + 10.f;
             drawCardBg(cx, y, cw, h);
             drawCardLabel(ix, y + 10.f, "TYPING SETTINGS", ICO_GEAR);
             float ty = y + 10.f + lblH;
-            ty += toggleRow(ix, ty, iw, "Use Backspace", st.nbBackspace);
-            toggleRow(ix, ty, iw, "Highlight current word", st.nbHighlight, true);
+            ty += toggleRow(ix, ty, iw, l0, st.nbBackspace);
+            toggleRow(ix, ty, iw, l1, st.nbHighlight, true);
             y += h + 10.f;
         }
     }

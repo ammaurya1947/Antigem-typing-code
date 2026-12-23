@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <unordered_map>
 
 namespace KeymapHeatmap {
 namespace {
@@ -108,11 +109,14 @@ LayoutStore& store() {
 KeyGrid g_persistent[2][2];
 bool g_persLoaded = false;
 
-std::string persistPath() {
-    char* pref = SDL_GetPrefPath("TypingMaestro", "Telemetry");
-    if (!pref) return {};
-    std::string p = std::string(pref) + "keymap_stats.dat";
-    SDL_free(pref);
+const std::string& persistPath() {
+    static const std::string p = []() -> std::string {
+        char* pref = SDL_GetPrefPath("TypingMaestro", "Telemetry");
+        if (!pref) return {};
+        std::string res = std::string(pref) + "keymap_stats.dat";
+        SDL_free(pref);
+        return res;
+    }();
     return p;
 }
 
@@ -229,19 +233,31 @@ const std::vector<LegendItem>& legendItems() {
 
 bool locateBaseAscii(const std::string& baseAscii, bool shiftNeeded, int& outRow, int& outCol) {
     (void)shiftNeeded;
-    std::string needle = lowerStr(baseAscii);
-    if (needle.empty()) return false;
-    for (int r = 0; r < NUM_ROWS; ++r) {
-        const auto& row = rowLayout(0, 0, r);
-        for (size_t c = 0; c < row.size(); ++c) {
-            if (row[c].baseAscii == needle) {
-                outRow = r;
-                outCol = (int)c;
-                return true;
+    if (baseAscii.empty()) return false;
+    static const std::unordered_map<std::string, std::pair<int, int>> tbl = []() {
+        std::unordered_map<std::string, std::pair<int, int>> m;
+        m.reserve(64);
+        for (int r = 0; r < NUM_ROWS; ++r) {
+            const auto& row = rowLayout(0, 0, r);
+            for (size_t c = 0; c < row.size(); ++c) {
+                m.emplace(lowerStr(row[c].baseAscii), std::make_pair(r, (int)c));
             }
         }
+        return m;
+    }();
+    auto lookup = [&](const std::string& key) -> bool {
+        auto it = tbl.find(key);
+        if (it == tbl.end()) return false;
+        outRow = it->second.first;
+        outCol = it->second.second;
+        return true;
+    };
+    bool hasUpper = false;
+    for (unsigned char ch : baseAscii) {
+        if (ch >= 'A' && ch <= 'Z') { hasUpper = true; break; }
     }
-    return false;
+    if (!hasUpper) return lookup(baseAscii);
+    return lookup(lowerStr(baseAscii));
 }
 
 bool locateToken(const std::string& utf8Tok, bool hindi, int& outRow, int& outCol, bool& outShift) {
@@ -286,7 +302,7 @@ void loadPersistent() {
         }
     }
     g_persLoaded = true;
-    std::string p = persistPath();
+    const std::string& p = persistPath();
     if (p.empty()) return;
     size_t sz = 0;
     void* raw = SDL_LoadFile(p.c_str(), &sz);
@@ -312,7 +328,7 @@ void loadPersistent() {
 
 void savePersistent() {
     ensurePersistentInit();
-    std::string p = persistPath();
+    const std::string& p = persistPath();
     if (p.empty()) return;
     std::ostringstream oss;
     oss << "# TM Keymap Telemetry v1\n";
@@ -332,7 +348,10 @@ void savePersistent() {
         }
     }
     std::string out = oss.str();
-    SDL_SaveFile(p.c_str(), out.data(), out.size());
+    std::string tmp = p + ".tmp";
+    if (SDL_SaveFile(tmp.c_str(), out.data(), out.size())) {
+        if (std::rename(tmp.c_str(), p.c_str()) != 0) std::remove(tmp.c_str());
+    }
 }
 
 void resetPersistent() {

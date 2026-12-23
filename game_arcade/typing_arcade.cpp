@@ -11,6 +11,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "typing_arcade.hpp"
 #include "typing_space.hpp"
@@ -190,8 +191,8 @@ static void rrTextured(SDL_Texture* tex, float x, float y, float w, float h, flo
 }
 
 // ---------------- text (small cache, rebuilt when the scale changes) ----------------
-struct TE { std::string key; SDL_Texture* t; int w, h; };
-static std::vector<TE> tcache;
+struct TE { SDL_Texture* t; int w, h; };
+static std::unordered_map<std::string, TE> tcache;
 static TTF_Font* fnt[3] = {nullptr, nullptr, nullptr};   // 0 title, 1 heading, 2 body
 static float fontU = -1.0f;
 static bool fontLand = true;
@@ -215,33 +216,37 @@ static TTF_Font* openFont(float px, bool bold) {
 }
 
 static void clearText() {
-    for (TE& e : tcache) if (e.t) SDL_DestroyTexture(e.t);
+    for (auto& kv : tcache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     tcache.clear();
 }
 
 static void buildFonts() {
     clearText();
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
-    fnt[0] = openFont(std::max(12.0f, (land ? 56.0f : 38.0f) * U), true);
-    fnt[1] = openFont(std::max(11.0f, 30 * U), true);
-    fnt[2] = openFont(std::max(10.0f, 19 * U), false);
+    fnt[0] = openFont(std::max(16.0f, (land ? 56.0f : 38.0f) * U), true);
+    fnt[1] = openFont(std::max(14.0f, 30.0f * U), true);
+    fnt[2] = openFont(std::max(13.0f, 19.0f * U), false);
     fontU = U;
     fontLand = land;
 }
 
 static SDL_Texture* getTex(int f, const std::string& s, int& w, int& h) {
     w = h = 0;
-    if (!fnt[f] || s.empty()) return nullptr;
+    if (f < 0 || f >= 3 || !fnt[f] || s.empty()) return nullptr;
     if (tcache.size() > 200) clearText();
-    std::string key = std::string(1, (char)('0' + f)) + s;
-    for (const TE& e : tcache) if (e.key == key) { w = e.w; h = e.h; return e.t; }
+    std::string key;
+    key.reserve(1 + s.size());
+    key.push_back(static_cast<char>('0' + f));
+    key.append(s);
+    auto it = tcache.find(key);
+    if (it != tcache.end()) { w = it->second.w; h = it->second.h; return it->second.t; }
     SDL_Surface* sf = TTF_RenderText_Blended(fnt[f], s.c_str(), 0, SDL_Color{255, 255, 255, 255});
     if (!sf) return nullptr;
     SDL_Texture* t = SDL_CreateTextureFromSurface(rd, sf);
     w = sf->w; h = sf->h;
     SDL_DestroySurface(sf);
     if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    tcache.push_back(TE{key, t, w, h});
+    tcache.emplace(std::move(key), TE{t, w, h});
     return t;
 }
 
@@ -259,10 +264,33 @@ static float text(int f, const std::string& s, float x, float cy, int anchor, Co
 }
 
 static int textW(int f, const std::string& s) {
-    if (!fnt[f] || s.empty()) return 0;
+    if (f < 0 || f >= 3 || !fnt[f] || s.empty()) return 0;
     int w = 0, h = 0;
     TTF_GetStringSize(fnt[f], s.c_str(), 0, &w, &h);
     return w;
+}
+
+// Draws text constrained to maxW; steps down one font slot before proportional fit to stay crisp.
+static float textFit(int f, const std::string& s, float x, float cy, float maxW, int anchor, Col c) {
+    if (maxW <= 4.0f) return 0.0f;
+    int useF = f;
+    if (useF == 0 && textW(0, s) > maxW && textW(1, s) <= maxW) useF = 1;
+    else if (useF == 1 && textW(1, s) > maxW) useF = 2;
+    int w = 0, h = 0;
+    SDL_Texture* t = getTex(useF, s, w, h);
+    if (!t) return 0.0f;
+    float dw = (float)w, dh = (float)h;
+    if (dw > maxW) {
+        float k = maxW / dw;
+        dw = maxW;
+        dh = std::max(1.0f, dh * k);
+    }
+    float dx = anchor == 1 ? x - dw * 0.5f : (anchor == 2 ? x - dw : x);
+    SDL_SetTextureColorMod(t, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(t, c.a);
+    SDL_FRect d{dx, cy - dh * 0.5f, dw, dh};
+    SDL_RenderTexture(rd, t, nullptr, &d);
+    return dw;
 }
 
 // word-wrap inside maxW; stops before passing limitY. y = center of first line.
@@ -323,42 +351,80 @@ static void renderPreview(int i, int iw, int ih, float S) {
 }
 
 // The banner IS the game's own menu preview (the left half of its menu screen).
-static void drawCard(int i) {
+static void drawCard(int i, bool& preparedThisFrame) {
     float e = (i == g_sel) ? 1.0f : 0.0f;   // selected card just gets a brighter border (no animation)
     R c = cardR[i];
     const GameInfo& gi = GI[i];
-    float rad = 16 * U, bw = (1.5f + 2.5f * e) * U;
+    float rad = std::max(10.0f, 16.0f * U), bw = (1.5f + 2.5f * e) * U;
     rrShadow(c.x, c.y, c.w, c.h, rad, 2 * U, 6 * U, 14 * U, C(0, 0, 0, 95));
     rround(c.x, c.y, c.w, c.h, rad, C(8, 11, 28));
 
-    float in = 10 * U, pillH = 38 * U;
+    float h1 = fnt[1] ? (float)TTF_GetFontHeight(fnt[1]) : 16.0f;
+    float h2 = fnt[2] ? (float)TTF_GetFontHeight(fnt[2]) : 14.0f;
+    float in = std::max(6.0f, 10.0f * U);
+    float pillH = std::max(38.0f, 44.0f * U);
     float ax, ay, aw, ah, tx = 0, tw = 0, pillW, px, py;
+    float titlePad = std::max(4.0f, 6.0f * U);
+    float gapTB = std::max(2.0f, 3.0f * U);
+    float gapBP = std::max(5.0f, 8.0f * U);
+    bool showTag = false;
     if (land) {
-        float strip = pillH + 18 * U;
-        ax = c.x + in; ay = c.y + in; aw = c.w - 2 * in; ah = c.h - 2 * in - strip;
-        pillW = std::min(aw, 230 * U); px = c.x + c.w / 2 - pillW / 2; py = ay + ah + (strip - pillH) / 2;
+        float innerH = std::max(8.0f, c.h - 2.0f * in);
+        float stripWithTag = titlePad + h1 + gapTB + h2 + gapBP + pillH + titlePad * 0.5f;
+        float stripNoTag   = titlePad + h1 + gapBP + pillH + titlePad * 0.5f;
+        showTag = (innerH - stripWithTag) >= std::max(72.0f, innerH * 0.42f);
+        float strip = showTag ? stripWithTag : stripNoTag;
+        ax = c.x + in; ay = c.y + in; aw = std::max(8.0f, c.w - 2.0f * in);
+        ah = std::max(8.0f, innerH - strip);
+        pillW = std::min(aw, std::max(108.0f, 230.0f * U));
+        px = c.x + c.w * 0.5f - pillW * 0.5f;
+        py = ay + ah + strip - pillH - titlePad * 0.5f;
     } else {
-        ay = c.y + in; ah = c.h - 2 * in; ax = c.x + in;
-        aw = std::min((c.w - 2 * in) * 0.52f, ah * 0.95f);
-        tx = ax + aw + 16 * U; tw = c.x + c.w - in - tx - 6 * U;
-        pillW = std::min(tw, 190 * U); px = tx; py = c.y + c.h - in - pillH - 6 * U;
+        ay = c.y + in; ah = std::max(8.0f, c.h - 2.0f * in); ax = c.x + in;
+        aw = std::max(8.0f, std::min((c.w - 2.0f * in) * 0.52f, ah * 0.95f));
+        tx = ax + aw + std::max(10.0f, 16.0f * U);
+        tw = std::max(8.0f, c.x + c.w - in - tx - 6.0f * U);
+        pillW = std::min(tw, std::max(100.0f, 190.0f * U));
+        px = tx;
+        py = c.y + c.h - in - pillH - std::max(3.0f, 6.0f * U);
     }
 
     int iw = std::max(8, (int)aw), ih = std::max(8, (int)ah);
     float S = std::min(ih / 720.0f, iw / 440.0f);   // game world is 720 units tall; keep its content in view
-    if (g_loaded && (!ptex[i] || ptw[i] != iw || pth[i] != ih)) renderPreview(i, iw, ih, S);   // only on first draw / resize
+    bool needsPrep = (!ptex[i] || ptw[i] != iw || pth[i] != ih);
+    if (g_loaded && needsPrep && !preparedThisFrame) {
+        renderPreview(i, iw, ih, S);   // amortize: at most 1 game prepared per frame
+        preparedThisFrame = true;
+    }
+    float artRad = std::max(4.0f, rad - in * 0.6f);
     if (ptex[i]) {
-        rrTextured(ptex[i], std::floor(ax), std::floor(ay), (float)iw, (float)ih, std::max(4.0f, rad - in * 0.6f));
+        rrTextured(ptex[i], std::floor(ax), std::floor(ay), (float)iw, (float)ih, artRad);
+    } else {
+        rround(std::floor(ax), std::floor(ay), (float)iw, (float)ih, artRad, C(12, 16, 40));
+        textFit(2, "Loading...", std::floor(ax) + iw * 0.5f, std::floor(ay) + ih * 0.5f, (float)iw - 12.0f, 1, C(160, 174, 215));
     }
 
-    if (!land) {
-        float y0 = ay + 22 * U;
-        text(1, gi.name, tx, y0, 0, Col{255, 255, 255, 255});
-        text(2, gi.tag, tx, y0 + 30 * U, 0, gi.accent);
-        wrap(2, gi.how, tx, y0 + 58 * U, tw, py - 4 * U, C(176, 186, 226));
+    if (land) {
+        float tyTitle = ay + ah + titlePad + h1 * 0.5f;
+        textFit(1, gi.name, c.x + c.w * 0.5f, tyTitle, aw - 6.0f, 1, Col{255, 255, 255, 255});
+        if (showTag) {
+            float tyTag = tyTitle + h1 * 0.5f + gapTB + h2 * 0.5f;
+            textFit(2, gi.tag, c.x + c.w * 0.5f, tyTag, aw - 6.0f, 1, gi.accent);
+        }
+    } else {
+        float y0 = ay + std::max(h1 * 0.55f, 16.0f * U);
+        textFit(1, gi.name, tx, y0, tw, 0, Col{255, 255, 255, 255});
+        float yTag = y0 + h1 * 0.55f + h2 * 0.6f + 2.0f;
+        if (yTag + h2 * 0.5f < py - 4.0f) {
+            textFit(2, gi.tag, tx, yTag, tw, 0, gi.accent);
+            float yHow = yTag + h2 * 1.15f + 4.0f;
+            if (yHow + h2 * 0.5f <= py - 4.0f)
+                wrap(2, gi.how, tx, yHow, tw, py - 4.0f, C(176, 186, 226));
+        }
     }
-    rround(px, py, pillW, pillH, pillH / 2, e > 0 ? Col{255, 255, 255, 255} : Col{208, 215, 238, 255});
-    text(1, "PLAY", px + pillW / 2, py + pillH / 2, 1, C(27, 34, 96));
+    rround(px, py, pillW, pillH, pillH * 0.5f, e > 0 ? Col{255, 255, 255, 255} : Col{208, 215, 238, 255});
+    int playFont = (h1 + 8.0f <= pillH) ? 1 : 2;
+    textFit(playFont, "PLAY", px + pillW * 0.5f, py + pillH * 0.5f, pillW - 16.0f, 1, C(27, 34, 96));
     rrStroke(c.x, c.y, c.w, c.h, rad, bw, lerpC(C(70, 80, 150), Col{255, 255, 255, 255}, e));
 }
 
@@ -370,7 +436,8 @@ static int hit(float x, float y) {
 
 
 static void shutdown() {
-    for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; }
+    for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; ptw[k] = pth[k] = 0; }
+    g_loaded = false;
     clearText();
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
 }
@@ -387,22 +454,21 @@ static float headerPad = 16.f, headerH = 48.f;
 
 static void layoutSize(int pw, int ph) {
     W = std::max(1, pw); H = std::max(1, ph);
-    land = W >= H * 0.85f;
+    land = W >= H * 1.1f;
     U = land ? std::min(W / 1280.0f, H / 720.0f) : std::min(W / 720.0f, H / 1280.0f);
     U = std::max(0.35f, U);
-    float pad = 22 * U;
+    float pad = std::max(12.0f, 22.0f * U);
     // Keep the back button a comfortable touch target even at small portrait scales.
-    float bw = std::max((land ? 126 : 134) * U, 112.f), bh = std::max((land ? 34 : 38) * U, 44.f);
+    float bw = std::max((land ? 140.0f : 148.0f) * U, 116.f), bh = std::max((land ? 38.0f : 40.0f) * U, 44.f);
     float headH = std::max((land ? 80.f : 72.f) * U, bh + 12.f);
     headerPad = pad; headerH = headH;
-    float ip = 14 * U, g = 14 * U;
+    float ip = std::max(8.0f, 14.0f * U), g = std::max(8.0f, 14.0f * U);
     float maxBW = W - 2 * pad, maxBH = H - pad - (pad + headH);
     float iw = std::max(60.0f, maxBW - 2 * ip), ih = std::max(60.0f, maxBH - 2 * ip);
     if (land) {
         float cw = std::min((iw - 2 * g) / 3.0f, ih * 0.92f);
-        // Use extra height on tall panels (e.g. embedded tablet/desktop panels) instead of
-        // leaving big empty bands above/below the card row.
-        float ch = std::min(ih, std::max(cw * 1.06f, std::min(ih * 0.78f, cw * 1.9f)));
+        // Cap card height aspect ratio so 4:3 / near-square tablets don't get ultra-tall skinny strips.
+        float ch = std::min(ih, std::max(cw * 1.06f, std::min(ih * 0.78f, cw * 1.45f)));
         cw = std::min(cw, ch);
         float totalW = 3 * cw + 2 * g;
         float bx = (W - totalW) * 0.5f;
@@ -479,7 +545,8 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
         break;
     case SDL_EVENT_RENDER_TARGETS_RESET:
     case SDL_EVENT_RENDER_DEVICE_RESET:
-        for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; }
+        for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; ptw[k] = pth[k] = 0; }
+        g_loaded = false;
         clearText(); fontU = -1.0f;
         TypingSpace::hubInvalidate(); BubbleTyper::hubInvalidate(); TypeOrDie::hubInvalidate();
         break;
@@ -492,15 +559,24 @@ void embedDraw(SDL_Renderer* r, int pw, int ph) {
     if (std::fabs(fontU - U) > 0.002f || fontLand != land || !fnt[0]) buildFonts();
     vgrad(0, 0, (float)W, (float)H, C(8, 10, 28), C(22, 12, 52));
     float pad = headerPad, headH = headerH;
-    // On narrow portrait viewports, left-align a compact title so it never collides with < Back Home.
-    if (land) text(0, "TYPING ARCADE", W / 2.0f, pad + headH * 0.5f, 1, C(255, 255, 255));
-    else text(0, "TYPING ARCADE", pad, pad + headH * 0.5f, 0, C(255, 255, 255));
+    // Exclude backR from title bounds so the header title never collides with < Back Home.
+    float titleMaxRight = backR.x - std::max(12.0f, 14.0f * U);
+    float titleAvailW = std::max(40.0f, titleMaxRight - pad);
+    float titleY = pad + headH * 0.5f;
+    int tw0 = textW(0, "TYPING ARCADE");
+    if (land && W * 0.5f + tw0 * 0.5f <= titleMaxRight) {
+        text(0, "TYPING ARCADE", W * 0.5f, titleY, 1, C(255, 255, 255));
+    } else {
+        float useW = std::min((float)tw0, titleAvailW);
+        float tx0 = land ? std::max(pad, (pad + titleMaxRight - useW) * 0.5f) : pad;
+        textFit(0, "TYPING ARCADE", tx0, titleY, titleAvailW, 0, C(255, 255, 255));
+    }
     rround(backR.x, backR.y, backR.w, backR.h, backR.h * 0.5f,
            e_backHov ? C(75, 92, 175, 255) : C(36, 44, 108, 255));
-    text(2, "< Back Home", backR.x + backR.w * 0.5f, backR.y + backR.h * 0.5f, 1, C(235, 242, 255));
-    rround(bannerR.x, bannerR.y, bannerR.w, bannerR.h, 26 * U, C(24, 30, 88));
-    for (int i = 0; i < 3; ++i) drawCard(i);
-    if (!g_loaded) text(2, "Loading...", W / 2.0f, H / 2.0f, 1, C(150, 160, 205));
+    textFit(2, "< Back Home", backR.x + backR.w * 0.5f, backR.y + backR.h * 0.5f, backR.w - 16.0f, 1, C(235, 242, 255));
+    rround(bannerR.x, bannerR.y, bannerR.w, bannerR.h, std::max(14.0f, 26.0f * U), C(24, 30, 88));
+    bool preparedThisFrame = false;
+    for (int i = 0; i < 3; ++i) drawCard(i, preparedThisFrame);
     if (!g_loaded) g_loaded = true;
 }
 }  // namespace Hub

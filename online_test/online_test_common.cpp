@@ -231,7 +231,7 @@ void releaseIcons() {
 void drawIcon(SDL_Renderer* ren, int icon, float cxPx, float cyPx, float sizePx,
               Uint8 r, Uint8 g, Uint8 b, Uint8 a, float strokeUnits, float angleDeg) {
     if (!ren || icon < 0 || icon >= IC_COUNT || sizePx < 4.f || a == 0) return;
-    if (gIconRen != ren) { gIconTex.clear(); gIconRen = ren; }
+    if (gIconRen != ren) { releaseIcons(); gIconRen = ren; }
     const int N = std::max(8, (int)std::lround(sizePx));
     const int sq = (int)std::lround(strokeUnits * 10.f);
     const uint64_t key = ((uint64_t)icon << 40) | ((uint64_t)N << 16) | (uint64_t)sq;
@@ -323,12 +323,27 @@ void gradRoundedPx(SDL_Renderer* ren, float x, float y, float w, float h, float 
                    Uint8 r0, Uint8 g0, Uint8 b0, Uint8 a0,
                    Uint8 r1, Uint8 g1, Uint8 b1, Uint8 a1) {
     if (!ren || w <= 0.f || h <= 0.f) return;
-    if (gIconRen != ren) { gIconTex.clear(); gRamp.clear(); gRampTexels = 0; gIconRen = ren; }
+    if (gIconRen != ren) { releaseIcons(); gIconRen = ren; }
+    if (rad <= 0.5f) {
+        SDL_FColor c0{r0 / 255.f, g0 / 255.f, b0 / 255.f, a0 / 255.f};
+        SDL_FColor c1{r1 / 255.f, g1 / 255.f, b1 / 255.f, a1 / 255.f};
+        SDL_Vertex v[4] = {{{x, y}, c0, {0, 0}}, {{x + w, y}, c0, {0, 0}},
+                           {{x + w, y + h}, c1, {0, 0}}, {{x, y + h}, c1, {0, 0}}};
+        const int idx[6] = {0, 1, 2, 0, 2, 3};
+        SDL_RenderGeometry(ren, nullptr, v, 4, idx, 6);
+        return;
+    }
     TTS::Utils::fillRoundedPx(ren, x, y, w, h, rad, r1, g1, b1, a1);             // bottom colour (base)
     if (r0 == r1 && g0 == g1 && b0 == b1 && a0 == a1) return;                   // flat: nothing more to do
-    const int W = (int)std::lround(w), H = (int)std::lround(h);
-    const int R = (int)std::lround(std::min(rad, std::min(w, h) * 0.5f));
-    if (W < 4 || H < 4 || W > 2048 || H > 2048) return;
+    int W = (int)std::lround(w), H = (int)std::lround(h);
+    int R = (int)std::lround(std::min(rad, std::min(w, h) * 0.5f));
+    if (W < 4 || H < 4) return;
+    if (W > 1024 || H > 1024) {
+        float k = 1024.f / (float)std::max(W, H);
+        W = std::max(4, (int)std::lround((float)W * k));
+        H = std::max(4, (int)std::lround((float)H * k));
+        R = std::max(0, (int)std::lround((float)R * k));
+    }
     SDL_Texture* tex = rampTexture(ren, W, H, R);
     if (!tex) return;
     SDL_SetTextureColorMod(tex, r0, g0, b0);
@@ -584,12 +599,13 @@ RoomInfo parseRoomJson(const std::string& roomId, const std::string& raw) {
 }
 
 void analyzeRoomMembership(const std::string& rawRoomJson, const std::string& myUid, int64_t nowMs, RoomInfo& rm) {
+    rm.isCreator = (!myUid.empty() && !rm.ownerId.empty() && rm.ownerId == myUid);
     rm.iJoined = false;
     rm.iCompleted = false;
     rm.effectiveCompleted = (rm.status == RoomStatus::Completed);
     rm.myParticipantId.clear();
 
-    if (!myUid.empty() && !rm.ownerId.empty() && rm.ownerId == myUid && rm.settings.roomMode != "live") {
+    if (rm.isCreator && rm.settings.roomMode != "live") {
         rm.iJoined = true;
     }
 
@@ -924,11 +940,14 @@ static void evictTextCache(Ctx& c) {
     }
 }
 
-static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz, Color col) {
+static float quantizeScale(float s) {
+    return std::max(0.45f, std::round(s * 20.f) / 20.f);
+}
+
+static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz) {
     if (!c.ren || s.empty()) return nullptr;
     evictTextCache(c);
-    const uint64_t seed = ((uint64_t)(int)wt << 56) ^ ((uint64_t)(uint32_t)std::lround(sz * 10.f * c.sc) << 24) ^
-                          (((uint64_t)col.r << 16) | ((uint64_t)col.g << 8) | col.b);
+    const uint64_t seed = ((uint64_t)(int)wt << 40) ^ (uint64_t)(uint32_t)std::lround(sz * 10.f * c.sc);
     const uint64_t k = hashStr(s, seed);
     auto it = c.textCache.find(k);
     if (it != c.textCache.end()) { it->second.used = c.frame; return it->second.tex ? &it->second : nullptr; }
@@ -937,7 +956,7 @@ static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz, Color col
     TTF_Font* f = font(c, wt, sz);
     TTF_Font* df = devaFont(c, wt, sz);
     if (f || df) {
-        if (SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{col.r, col.g, col.b, 255})) {
+        if (SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255})) {
             tt.tex = SDL_CreateTextureFromSurface(c.ren, sf);
             if (tt.tex) SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
             tt.w = (float)sf->w / c.sc;
@@ -951,8 +970,9 @@ static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz, Color col
 
 static float drawText(Ctx& c, const std::string& s, float x, float y, Wt wt, float sz, Color col, float am = 1.f) {
     if (s.empty()) return 0.f;
-    TextTex* t = textTex(c, s, wt, sz, col);
+    TextTex* t = textTex(c, s, wt, sz);
     if (!t || !t->tex) return 0.f;
+    SDL_SetTextureColorMod(t->tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(t->tex, (Uint8)std::clamp(col.a * am * c.amul, 0.f, 255.f));
     SDL_FRect dst{std::round(x * c.sc), std::round(y * c.sc), t->w * c.sc, t->h * c.sc};
     SDL_RenderTexture(c.ren, t->tex, nullptr, &dst);
@@ -1100,7 +1120,7 @@ static void radialGlow(Ctx& c, float cx, float cy, float rad, Color col) {
 
 static void glassPanel(Ctx& c, float x, float y, float w, float h, float r = 15.f,
                        Color tint = Color{44, 82, 142, 175}, Color rim = Color{140, 219, 255, 95}) {
-    shadow(c, x, y + 3.f, w, h, r, 6.f, 14.f, BLACK, 0.35f);
+    shadow(c, x, y, w, h, r, 6.f, 14.f, BLACK, 0.35f);
     gradRR(c, x, y, w, h, r, Color{35, 48, 80, 232}, Color{18, 26, 44, 234});
     (void)tint;
     strokeRRect(c, x, y, w, h, r, 1.15f, rim);
@@ -1124,9 +1144,11 @@ static void clipRect(Ctx& c, SDL_FRect r) {
 }
 
 static void drawSlider(Ctx& c, SDL_FRect bar, int val, int mn, int mx, Color accent, Color trackBg,
-                       bool active = false, bool hover = false, const char* suffix = "") {
+                       bool active = false, bool hover = false, const char* suffix = "", const char* animKey = nullptr) {
     if (bar.w <= 4.f || bar.h <= 0.f) return;
-    const std::string key = "sl" + std::to_string(mn) + "_" + std::to_string(mx);
+    const std::string key = (animKey && *animKey)
+        ? std::string(animKey)
+        : ("sl" + std::to_string(mn) + "_" + std::to_string(mx) + "_" + (suffix ? suffix : ""));
     float disp = animTo(c, key, (float)val, active ? 34.f : 20.f, (float)val);     // thumb glides to the value
     float hv = animTo(c, key + "h", (active || hover) ? 1.f : 0.f, 14.f);
     float t = (mx > mn) ? std::clamp((disp - (float)mn) / (float)(mx - mn), 0.f, 1.f) : 0.f;
@@ -1189,7 +1211,7 @@ static void drawToggle(Ctx& c, float dt, float x, float y, bool& val) {
     gradRR(c, tx + 8.5f - tr, y + 11.f - tr, tr * 2.f, tr * 2.f, tr, rgb(0xFFFFFF), rgb(0xD5E3F7));
     if (a > 0.5f) icon(c, Gfx::IC_CHECK, tx + 8.5f, y + 11.f, 9.f, rgb(0x2E76E8), (a - 0.5f) * 2.f, 3.f);
     bool* vp = &val;
-    addHit(c, SDL_FRect{x - 8, y - 6, 58, 34}, [vp] { *vp = !*vp; });
+    addHit(c, SDL_FRect{x - 8.f, y - 11.f, 58.f, 44.f}, [vp] { *vp = !*vp; });
 }
 
 static void drawToggleSm(Ctx& c, float dt, float x, float y, bool& val) {
@@ -1210,7 +1232,7 @@ static void drawToggleSm(Ctx& c, float dt, float x, float y, bool& val) {
     gradRR(c, tx + 7.f - tr, y + 9.f - tr, tr * 2.f, tr * 2.f, tr, rgb(0xFFFFFF), rgb(0xD5E3F7));
     if (a > 0.5f) icon(c, Gfx::IC_CHECK, tx + 7.f, y + 9.f, 7.5f, rgb(0x2E76E8), (a - 0.5f) * 2.f, 3.f);
     bool* vp = &val;
-    addHit(c, SDL_FRect{x - 8, y - 6, 50, 30}, [vp] { *vp = !*vp; });
+    addHit(c, SDL_FRect{x - 9.f, y - 13.f, 52.f, 44.f}, [vp] { *vp = !*vp; });
 }
 
 static bool keyToChar(SDL_Keycode k, SDL_Keymod m, char& out) {
@@ -1423,7 +1445,7 @@ static HCState& HC() { static HCState s; return s; }
 static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f; }
 
 static float cfgScale(int pxW, int pxH) {
-    return std::clamp(std::min((float)pxW / 440.f, (float)pxH / 640.f), 0.48f, 1.32f);
+    return ui::quantizeScale(std::clamp(std::min((float)pxW / 440.f, (float)pxH / 640.f), 0.48f, 1.32f));
 }
 static void applyGeometry(HCState& st, int areaW, int areaH) {
     st.ui.pxW = std::max(64, areaW);
@@ -1511,6 +1533,15 @@ static void setLanguage(const std::string& lang) {
     if (!r.custom && !r.text.empty()) { r.text.clear(); r.topic.clear(); pushToast("Language changed - choose the passage again"); }
 }
 
+static void setFocus(HCState& st, FocusTarget f) {
+    if (st.focus == f) return;
+    st.focus = f;
+    if (!st.ui.win) return;
+    if (f != FOC_NONE) SDL_StartTextInput(st.ui.win);
+    else SDL_StopTextInput(st.ui.win);
+}
+
+static bool g_arMode = false;
 }  // namespace
 
 void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int areaW, int areaH) {
@@ -1525,6 +1556,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
     st.cur = 0;
     st.drop = 0;
     st.targetStr = "30";
+    g_arMode = false;
     for (auto& w : st.wrap) { w.h = 0; w.lines.clear(); }
 
     st.draft = HostCreateDraft{};
@@ -1546,11 +1578,11 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
     s.passageIsCustom2 = true;
     s.language2 = "en";
     st.qualifyEnabled = false;
-    st.focus = FOC_PASSAGE;
+    st.focus = FOC_NONE;
     st.open = true;
 
     applyGeometry(st, areaW, areaH);
-    if (win) SDL_StartTextInput(win);
+    if (win) SDL_StopTextInput(win);
 }
 
 void close() {
@@ -1558,6 +1590,7 @@ void close() {
     if (!st.open) return;
     st.open = false;
     st.drop = 0;
+    st.focus = FOC_NONE;
     if (st.ui.win) SDL_StopTextInput(st.ui.win);
 }
 
@@ -1573,7 +1606,7 @@ bool escapePressed() {
     HCState& st = HC();
     if (!st.open) return false;
     if (st.drop) { st.drop = 0; return true; }
-    if (st.focus != FOC_NONE) { st.focus = FOC_NONE; return true; }
+    if (st.focus != FOC_NONE) { setFocus(st, FOC_NONE); return true; }
     return false;
 }
 
@@ -1591,7 +1624,6 @@ void setSelectedLibraryPassage(const std::string& lang, const std::string& diff,
 
 std::string currentLanguage() { return sref(HC().cur).lang; }
 std::string currentDifficulty() { return HC().draft.settings.difficulty; }
-static bool g_arMode = false;
 bool isArMode() { return g_arMode; }
 void setArMode(bool ar) { g_arMode = ar; }
 void setBackHandler(std::function<void()> fn) { HC().onBack = std::move(fn); }
@@ -1624,7 +1656,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT && (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
-            if (!inside) { st.focus = FOC_NONE; break; }
+            if (!inside) { setFocus(st, FOC_NONE); break; }
             st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
             st.ui.down = true; st.ui.dragging = false;
         }
@@ -1639,7 +1671,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int
         break;
     case SDL_EVENT_FINGER_DOWN:
         st.ui.seenFinger = true;
-        if (!inside) { st.focus = FOC_NONE; break; }
+        if (!inside) { setFocus(st, FOC_NONE); break; }
         st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
         st.ui.down = true; st.ui.dragging = false;
         break;
@@ -1687,7 +1719,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int
                 SDL_free(clip);
             }
         } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
-            if (st.focus == FOC_NAME || st.focus == FOC_TARGET) st.focus = FOC_NONE;
+            if (st.focus == FOC_NAME || st.focus == FOC_TARGET) setFocus(st, FOC_NONE);
             else if (std::string* p = focusedPassage()) *p += '\n';
         } else if (!e.key.repeat && (!st.ui.win || !SDL_TextInputActive(st.ui.win))) {
             char ch = 0;
@@ -1737,7 +1769,7 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
 
     ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] { HC().drop = 0; });     // tap outside closes
     ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BLACK, 0.35f);
-    ui::shadow(U, px, py + 3.f, pw, ph, 14.f, 6.f, 16.f, ui::BLACK, 0.5f);
+    ui::shadow(U, px, py, pw, ph, 14.f, 6.f, 16.f, ui::BLACK, 0.5f);
     ui::gradRR(U, px, py, pw, ph, 14.f, ui::rgb(0x1D2845), ui::rgb(0x131B30));
     ui::strokeRRect(U, px, py, pw, ph, 14.f, 1.2f, ui::withAlpha(accent, 170));
     ui::addHit(U, SDL_FRect{px, py, pw, ph}, [] {});
@@ -1765,7 +1797,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, areaW); st.ui.pxH = std::max(64, areaH);
     float targetSc = cfgScale(st.ui.pxW, st.ui.pxH);
-    if (std::fabs(targetSc - st.ui.sc) > 0.01f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
+    if (std::fabs(targetSc - st.ui.sc) > 0.001f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
     else st.ui.sc = targetSc;
     st.ui.W = (float)st.ui.pxW / st.ui.sc; st.ui.H = (float)st.ui.pxH / st.ui.sc;
     ++st.ui.frame;
@@ -1801,8 +1833,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     ui::gradRR(U, cx, 2.f, cw, H - 4.f, 18.f, ui::rgb(0x1B2640), ui::rgb(0x111829));
     ui::strokeRRect(U, cx, 2.f, cw, H - 4.f, 18.f, 1.2f, ui::rgb(0x4B78C0, 135));
 
-    // ---- Header: test name (+ session tabs for Live Test) ----
-    const float hdrH = 72.f;
+    // ---- Header: test name (+ session tabs for Live Test, stacked cleanly on narrow widths) ----
+    const bool stackHeader = (liveMode && (W - 40.f) < 470.f);
+    const float hdrH = stackHeader ? 128.f : 72.f;
     {
         ui::clipRect(U, SDL_FRect{cx, 2.f, cw, hdrH});
         ui::fillRRect(U, cx, 2.f, cw, H - 4.f, 18.f, ui::withAlpha(accent, 15));
@@ -1811,10 +1844,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         ui::hGrad(U, cx + 18.f, hdrH, cw * 0.35f, 2.f, ui::withAlpha(accent, 200), ui::withAlpha(accent, 0));
 
         const float fx = cx + 16.f, fw = cw - 32.f;
-        // Session switcher card (Live Test only) takes the larger share of the header row.
-        const float cardH = 52.f, cardY = 12.f;
-        const float sessW = liveMode ? (S.secondSessionEnabled ? 76.f + 36.f + 6.f + 82.f + 6.f + 36.f + 14.f : 76.f + 36.f + 6.f + 36.f + 14.f) : 0.f;
-        const float nameW = fw - (liveMode ? sessW + 10.f : 0.f);
+        const float cardH = 50.f;
+        const float sessNeedW = liveMode ? (S.secondSessionEnabled ? 76.f + 36.f + 6.f + 82.f + 6.f + 36.f + 14.f : 76.f + 36.f + 6.f + 36.f + 14.f) : 0.f;
+        const float sessW = stackHeader ? fw : sessNeedW;
+        const float nameW = stackHeader ? fw : (fw - (liveMode ? sessW + 10.f : 0.f));
 
         ui::icon(U, Gfx::IC_PENCIL, fx + 7.f, 20.f, 13.f, accent, 1.f, 2.1f);
         ui::drawText(U, "TEST NAME", fx + 20.f, 14.f, ui::BOLD, 9.5f, mutedLbl);
@@ -1822,25 +1855,26 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             std::string cs = std::to_string((int)utf8Count(S.testName)) + "/" + std::to_string((int)kNameMaxCp);
             ui::drawText(U, cs, fx + nameW - ui::textW(U, cs, ui::MED, 9.5f), 14.f, ui::MED, 9.5f, ui::rgb(0x7F93B4));
         }
-        SDL_FRect in{fx, 30.f, nameW, 34.f};
+        SDL_FRect in{fx, 30.f, nameW, 36.f};
         bool foc = (st.focus == FOC_NAME);
         float fa = ui::animTo(U, "name.focus", foc ? 1.f : 0.f, 12.f);
-        if (fa > 0.01f) ui::shadow(U, in.x, in.y + 1.f, in.w, in.h, 12.f, 0.f, 10.f, accent, 0.30f * fa);
+        if (fa > 0.01f) ui::shadow(U, in.x, in.y, in.w, in.h, 12.f, 0.f, 10.f, accent, 0.30f * fa);
         ui::fillRRect(U, in.x, in.y, in.w, in.h, 12.f, ui::rgb(0x0C111E));
         ui::strokeRRect(U, in.x, in.y, in.w, in.h, 12.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), accent, fa));
         float tx = in.x + 16.f;
         const float ty = in.y + (in.h - ui::fh(U, ui::BOLD, 17.f)) * 0.5f;
         if (S.testName.empty()) ui::drawText(U, "Give your test a name", tx, ty, ui::REG, 13.f, ui::rgb(0x6F809D));
         else tx += ui::drawText(U, ui::clipToW(U, S.testName, ui::BOLD, 14.f, in.w - 36.f), tx, ty, ui::BOLD, 14.f, ui::PUREW);
-        if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, tx + 2.f, in.y + 8.f, 1.8f, in.h - 16.f, 0.9f, accent);
-        ui::addHit(U, in, [] { HC().focus = FOC_NAME; if (HC().ui.win) SDL_StartTextInput(HC().ui.win); });
+        if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, std::min(in.x + in.w - 8.f, tx + 2.f), in.y + 9.f, 1.8f, in.h - 18.f, 0.9f, accent);
+        ui::addHit(U, in, [] { setFocus(HC(), FOC_NAME); });
 
         if (liveMode) {
-            const float sx0 = fx + fw - sessW;
+            const float sx0 = stackHeader ? fx : (fx + fw - sessW);
+            const float cardY = stackHeader ? 72.f : 12.f;
             ui::fillRRect(U, sx0, cardY, sessW, cardH, 14.f, ui::rgb(0x141C30));
             ui::strokeRRect(U, sx0, cardY, sessW, cardH, 14.f, 1.f, ui::withAlpha(accent, 110));
             ui::drawText(U, "SESSION", sx0 + 14.f, cardY + (cardH - ui::fh(U, ui::BOLD, 9.5f)) * 0.5f, ui::BOLD, 9.5f, mutedLbl);
-            const float by = cardY + 8.f, bh = 36.f;
+            const float by = cardY + 7.f, bh = 36.f;
             float x = sx0 + 76.f;
             const float brW = 82.f;
             const float tabW = bh;
@@ -1857,7 +1891,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 ui::addHit(U, r, std::move(fn));
                 return r;
             };
-            sq("1", cur == 0, accentA, accentB, [] { HC().cur = 0; HC().focus = FOC_PASSAGE; });
+            sq("1", cur == 0, accentA, accentB, [] { HC().cur = 0; setFocus(HC(), FOC_NONE); });
             x += tabW + 6.f;
             if (!S.secondSessionEnabled) {
                 SDL_FRect pr{x, by, tabW, bh};
@@ -1870,7 +1904,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                     HCState& s2 = HC();
                     s2.draft.settings.secondSessionEnabled = true;
                     s2.cur = 1;
-                    s2.focus = FOC_PASSAGE;
+                    setFocus(s2, FOC_NONE);
                 });
             } else {
                 // break-time dropdown between session 1 and session 2
@@ -1885,12 +1919,12 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 chevronDown(U, br.x + br.w - 12.f, br.y + bh * 0.5f, 9.f, ui::rgb(0xC7B8FF));
                 ui::addHit(U, br, [br] { HC().drop = 2; HC().dropAnchor = br; });
                 x += br.w + 6.f;
-                SDL_FRect t2 = sq("2", cur == 1, ui::rgb(0xB59CFF), ui::rgb(0x6A4CE0), [] { HC().cur = 1; HC().focus = FOC_PASSAGE; });
-                if (cur == 1) {   // small "x" badge on the corner removes Session 2
-                    SDL_FRect xr{t2.x + t2.w - 12.f, t2.y - 8.f, 20.f, 20.f};
-                    ui::fillRRect(U, xr.x + 2.f, xr.y + 2.f, 16.f, 16.f, 8.f, ui::rgb(0xB12A35));
-                    ui::icon(U, Gfx::IC_X, xr.x + 10.f, xr.y + 10.f, 9.f, ui::PUREW, 1.f, 3.f);
-                    ui::addHit(U, xr, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; });
+                SDL_FRect t2 = sq("2", cur == 1, ui::rgb(0xB59CFF), ui::rgb(0x6A4CE0), [] { HC().cur = 1; setFocus(HC(), FOC_NONE); });
+                if (cur == 1) {   // "x" badge on the corner removes Session 2 (40x40 touch target)
+                    float xcx = t2.x + t2.w - 2.f, xcy = t2.y + 2.f;
+                    ui::fillRRect(U, xcx - 9.f, xcy - 9.f, 18.f, 18.f, 9.f, ui::rgb(0xB12A35));
+                    ui::icon(U, Gfx::IC_X, xcx, xcy, 10.f, ui::PUREW, 1.f, 3.f);
+                    ui::addHit(U, SDL_FRect{xcx - 20.f, xcy - 20.f, 40.f, 40.f}, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; });
                 }
             }
         }
@@ -1933,11 +1967,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             SDL_FRect cell{r.x + 3.f + i * segW, r.y + 3.f, segW, r.h - 6.f};
             ui::Wt wt = t > 0.5f ? ui::BOLD : ui::MED;
             ui::Color tc = ui::lerpC(ui::rgb(0xB5C7E0), ui::PUREW, t);
-            const float fs = 11.2f, isz = 14.f, ig = 6.f;
+            const float fs = (cell.w < 105.f) ? 10.2f : 11.2f, isz = 14.f, ig = 5.f;
             const bool isAr = (i == 2);
             const float iw = isAr ? 16.f : isz;
-            float tw = ui::textW(U, names[i], wt, fs);
-            float sx = cell.x + (cell.w - (iw + ig + tw)) * 0.5f;
+            float maxLblW = std::max(16.f, cell.w - iw - ig - 10.f);
+            std::string lbl = ui::clipToW(U, names[i], wt, fs, maxLblW);
+            float tw = ui::textW(U, lbl, wt, fs);
+            float sx = cell.x + std::max(4.f, (cell.w - (iw + ig + tw)) * 0.5f);
             float cy = cell.y + cell.h * 0.5f;
             if (!isAr) {
                 ui::icon(U, i == 0 ? Gfx::IC_CLIPBOARD : Gfx::IC_TEXT, sx + isz * 0.5f, cy, isz, tc, 1.f, 2.2f);
@@ -1950,7 +1986,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 ui::drawText(U, "AR", br.x + (br.w - atw) * 0.5f,
                              br.y + (br.h - ui::fh(U, ui::BOLD, afs)) * 0.5f, ui::BOLD, afs, ui::PUREW);
             }
-            ui::drawText(U, names[i], sx + iw + ig, cell.y + (cell.h - ui::fh(U, wt, fs)) * 0.5f, wt, fs, tc);
+            ui::drawText(U, lbl, sx + iw + ig, cell.y + (cell.h - ui::fh(U, wt, fs)) * 0.5f, wt, fs, tc);
             ui::addHit(U, cell, i == 0 ? fa : (i == 1 ? fb : fc));
         }
     };
@@ -1998,26 +2034,43 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     int sec = 0;
     const float gap = 14.f;
 
-    // ---------------- LANGUAGE (compact) + TIME dropdown, side by side ----------------
+    // ---------------- LANGUAGE (compact) + TIME dropdown (stacked on narrow widths) ----------------
     {
-        const float h = 88.f;
+        const bool stackLT = (w < 380.f);
+        const float h = stackLT ? 160.f : 88.f;
         float yy = stagger(sec++, y);
         cardBg(x, yy, w, h, accent);
-        const float lw = (w - 44.f) * 0.58f;
-        const float rx = x + 16.f + lw + 12.f, rw = w - 32.f - lw - 12.f;
-        sectionLabel(x + 16.f, yy + 12.f, Gfx::IC_GLOBE, ui::rgb(0x5B97F7), "LANGUAGE" + sessTag);
-        segmented("seg.lang" + std::to_string(cur), x + 16.f, yy + 38.f, lw, "English", "Hindi", R.lang == "en" ? 0 : 1,
-                  [] { setLanguage("en"); }, [] { setLanguage("hi"); });
-        sectionLabel(rx, yy + 12.f, Gfx::IC_TIMER, ui::GOLD, "TIME");
-        SDL_FRect db{rx, yy + 38.f, rw, 36.f};
-        bool hov = ui::ptIn(db, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
-        float ha = ui::animTo(U, "dur.btn", hov ? 1.f : 0.f, 14.f);
-        ui::fillRRect(U, db.x, db.y, db.w, db.h, 11.f, ui::lerpC(ui::rgb(0x0F1525), ui::rgb(0x1B2540), ha));
-        ui::strokeRRect(U, db.x, db.y, db.w, db.h, 11.f, 1.2f, ui::lerpC(ui::withAlpha(ui::GOLD, 150), ui::GOLD, ha));
-        std::string dv = std::to_string(std::clamp(R.dur, 1, 20)) + (R.dur == 1 ? " minute" : " minutes");
-        ui::drawText(U, ui::clipToW(U, dv, ui::BOLD, 12.5f, db.w - 40.f), db.x + 12.f, db.y + (db.h - ui::fh(U, ui::BOLD, 12.5f)) * 0.5f, ui::BOLD, 12.5f, ui::GOLD);
-        chevronDown(U, db.x + db.w - 16.f, db.y + db.h * 0.5f, 11.f, ui::GOLD);
-        ui::addHit(U, db, [db] { HC().drop = 1; HC().dropAnchor = db; });
+        if (stackLT) {
+            sectionLabel(x + 16.f, yy + 12.f, Gfx::IC_GLOBE, ui::rgb(0x5B97F7), "LANGUAGE" + sessTag);
+            segmented("seg.lang" + std::to_string(cur), x + 16.f, yy + 38.f, w - 32.f, "English", "Hindi", R.lang == "en" ? 0 : 1,
+                      [] { setLanguage("en"); }, [] { setLanguage("hi"); });
+            sectionLabel(x + 16.f, yy + 84.f, Gfx::IC_TIMER, ui::GOLD, "TIME");
+            SDL_FRect db{x + 16.f, yy + 110.f, w - 32.f, 38.f};
+            bool hov = ui::ptIn(db, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
+            float ha = ui::animTo(U, "dur.btn", hov ? 1.f : 0.f, 14.f);
+            ui::fillRRect(U, db.x, db.y, db.w, db.h, 11.f, ui::lerpC(ui::rgb(0x0F1525), ui::rgb(0x1B2540), ha));
+            ui::strokeRRect(U, db.x, db.y, db.w, db.h, 11.f, 1.2f, ui::lerpC(ui::withAlpha(ui::GOLD, 150), ui::GOLD, ha));
+            std::string dv = std::to_string(std::clamp(R.dur, 1, 20)) + (R.dur == 1 ? " minute" : " minutes");
+            ui::drawText(U, ui::clipToW(U, dv, ui::BOLD, 12.5f, db.w - 40.f), db.x + 12.f, db.y + (db.h - ui::fh(U, ui::BOLD, 12.5f)) * 0.5f, ui::BOLD, 12.5f, ui::GOLD);
+            chevronDown(U, db.x + db.w - 16.f, db.y + db.h * 0.5f, 11.f, ui::GOLD);
+            ui::addHit(U, db, [db] { HC().drop = 1; HC().dropAnchor = db; });
+        } else {
+            const float lw = (w - 44.f) * 0.58f;
+            const float rx = x + 16.f + lw + 12.f, rw = w - 32.f - lw - 12.f;
+            sectionLabel(x + 16.f, yy + 12.f, Gfx::IC_GLOBE, ui::rgb(0x5B97F7), "LANGUAGE" + sessTag);
+            segmented("seg.lang" + std::to_string(cur), x + 16.f, yy + 38.f, lw, "English", "Hindi", R.lang == "en" ? 0 : 1,
+                      [] { setLanguage("en"); }, [] { setLanguage("hi"); });
+            sectionLabel(rx, yy + 12.f, Gfx::IC_TIMER, ui::GOLD, "TIME");
+            SDL_FRect db{rx, yy + 38.f, rw, 36.f};
+            bool hov = ui::ptIn(db, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
+            float ha = ui::animTo(U, "dur.btn", hov ? 1.f : 0.f, 14.f);
+            ui::fillRRect(U, db.x, db.y, db.w, db.h, 11.f, ui::lerpC(ui::rgb(0x0F1525), ui::rgb(0x1B2540), ha));
+            ui::strokeRRect(U, db.x, db.y, db.w, db.h, 11.f, 1.2f, ui::lerpC(ui::withAlpha(ui::GOLD, 150), ui::GOLD, ha));
+            std::string dv = std::to_string(std::clamp(R.dur, 1, 20)) + (R.dur == 1 ? " minute" : " minutes");
+            ui::drawText(U, ui::clipToW(U, dv, ui::BOLD, 12.5f, db.w - 40.f), db.x + 12.f, db.y + (db.h - ui::fh(U, ui::BOLD, 12.5f)) * 0.5f, ui::BOLD, 12.5f, ui::GOLD);
+            chevronDown(U, db.x + db.w - 16.f, db.y + db.h * 0.5f, 11.f, ui::GOLD);
+            ui::addHit(U, db, [db] { HC().drop = 1; HC().dropAnchor = db; });
+        }
         U.amul = 1.f;
         y += h + gap;
     }
@@ -2034,27 +2087,27 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         const float bx = x + 16.f, bw = w - 32.f;
         float cy = yy + 40.f;
         int paraActive = own ? 0 : (isArMode() ? 2 : 1);
-        segmented3("seg.para" + std::to_string(cur), bx, cy, bw, "Paste", "Existing Passage", "AR Typing", paraActive,
-                   [] { sref(HC().cur).custom = true; setArMode(false); HC().focus = FOC_PASSAGE; if (HC().ui.win) SDL_StartTextInput(HC().ui.win); },
-                   [] { sref(HC().cur).custom = false; setArMode(false); HC().focus = FOC_NONE; },
-                   [] { sref(HC().cur).custom = false; setArMode(true); HC().focus = FOC_NONE; });
+        segmented3("seg.para" + std::to_string(cur), bx, cy, bw, "Paste", "Library", "AR Typing", paraActive,
+                   [] { sref(HC().cur).custom = true; setArMode(false); setFocus(HC(), FOC_PASSAGE); },
+                   [] { sref(HC().cur).custom = false; setArMode(false); setFocus(HC(), FOC_NONE); },
+                   [] { sref(HC().cur).custom = false; setArMode(true); setFocus(HC(), FOC_NONE); });
         cy += 46.f;
         if (own) {
             bool foc = (st.focus == FOC_PASSAGE);
             float fa = ui::animTo(U, "para.focus", foc ? 1.f : 0.f, 12.f);
-            if (fa > 0.01f) ui::shadow(U, bx, cy + 1.f, bw, boxH, 12.f, 0.f, 10.f, accent, 0.30f * fa);
+            if (fa > 0.01f) ui::shadow(U, bx, cy, bw, boxH, 12.f, 0.f, 10.f, accent, 0.30f * fa);
             ui::fillRRect(U, bx, cy, bw, boxH, 12.f, ui::rgb(0x0C111E));
             ui::strokeRRect(U, bx, cy, bw, boxH, 12.f, 1.2f, ui::lerpC(hasT ? ui::rgb(0x3F67A8) : ui::rgb(0x41527A), accent, fa));
-            ui::addHit(U, SDL_FRect{bx, cy, bw, boxH}, [] { HC().focus = FOC_PASSAGE; if (HC().ui.win) SDL_StartTextInput(HC().ui.win); });
+            ui::addHit(U, SDL_FRect{bx, cy, bw, boxH}, [] { setFocus(HC(), FOC_PASSAGE); });
             SDL_FRect textClip = ui::sect(SDL_FRect{bx + 6.f, cy + 6.f, bw - 12.f, boxH - 12.f}, vp);
             ui::clipRect(U, textClip);
             if (!hasT) {
                 const char* ph = R.lang == "hi" ? "Paste or type Hindi text (Mangal InScript)..." : "Paste your text here...";
-                ui::drawText(U, ph, bx + 14.f, cy + 12.f, ui::REG, 12.5f, ui::rgb(0x7C8B9F));
+                ui::drawText(U, ui::clipToW(U, ph, ui::REG, 12.5f, bw - 28.f), bx + 14.f, cy + 12.f, ui::REG, 12.5f, ui::rgb(0x7C8B9F));
             } else {
                 WrapCache& wc = st.wrap[cur];
                 const float wrapW = bw - 30.f;
-                const uint64_t hsh = ui::hashStr(R.text, (uint64_t)cur + 17ULL);
+                const uint64_t hsh = ui::hashStr(R.text, ui::hashStr(R.lang, (uint64_t)cur + 17ULL));
                 if (wc.h != hsh || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
                     wc.lines = ui::wrapLines(U, R.text, ui::REG, 12.5f, wrapW);
                     wc.h = hsh; wc.w = wrapW; wc.sc = U.sc;
@@ -2104,8 +2157,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             ui::fillRRect(U, bx, cy, bw, boxH, 12.f, ui::rgb(0x0C111E));
             ui::strokeRRect(U, bx, cy, bw, boxH, 12.f, 1.2f, hasT ? ui::rgb(0x3F6DB8) : ui::rgb(0x41527A));
             if (!hasT) {
-                ui::drawText(U, "Select a passage from the list on the right", bx + 16.f, cy + 14.f, ui::SEMI, 12.f, accent);
-                ui::drawText(U, "Pick Standard, Advanced, or AR, then tap a passage.", bx + 16.f, cy + 38.f, ui::REG, 10.5f, ui::rgb(0x98AAC3));
+                int winW = 0, winH = 0;
+                if (st.ui.win) SDL_GetWindowSize(st.ui.win, &winW, &winH);
+                const bool portraitHost = (winW > 0 && winH > 0 && winW < winH);
+                ui::drawText(U, ui::clipToW(U, portraitHost ? "Select a passage from the list below" : "Select a passage from the list on the right",
+                                            ui::SEMI, 12.f, bw - 32.f), bx + 16.f, cy + 14.f, ui::SEMI, 12.f, accent);
+                ui::drawText(U, ui::clipToW(U, "Pick Standard, Advanced, or AR, then tap a passage.",
+                                            ui::REG, 10.5f, bw - 32.f), bx + 16.f, cy + 38.f, ui::REG, 10.5f, ui::rgb(0x98AAC3));
             } else {
                 std::string top = R.topic + "  (" + std::to_string(ui::countWords(R.text)) + " words)";
                 ui::icon(U, Gfx::IC_CHECK, bx + 22.f, cy + 20.f, 13.f, ui::GREEN, 1.f, 2.6f);
@@ -2153,15 +2211,14 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             s2.qualifyEnabled = !s2.qualifyEnabled;
             if (s2.qualifyEnabled) {
                 if (s2.draft.settings.targetWpm <= 0) { s2.targetStr = "30"; s2.draft.settings.targetWpm = 30; }
-                s2.focus = FOC_TARGET;
-                if (s2.ui.win) SDL_StartTextInput(s2.ui.win);
-            } else if (s2.focus == FOC_TARGET) s2.focus = FOC_NONE;
+                setFocus(s2, FOC_TARGET);
+            } else if (s2.focus == FOC_TARGET) setFocus(s2, FOC_NONE);
         });
         if (on) {
             SDL_FRect in{x + w - 16.f - inW, yy + (h - 40.f) * 0.5f, inW, 40.f};
             bool foc = (st.focus == FOC_TARGET);
             float fa = ui::animTo(U, "tgt.focus", foc ? 1.f : 0.f, 12.f);
-            if (fa > 0.01f) ui::shadow(U, in.x, in.y + 1.f, in.w, in.h, 12.f, 0.f, 10.f, ui::GOLD, 0.30f * fa);
+            if (fa > 0.01f) ui::shadow(U, in.x, in.y, in.w, in.h, 12.f, 0.f, 10.f, ui::GOLD, 0.30f * fa);
             ui::fillRRect(U, in.x, in.y, in.w, in.h, 12.f, ui::rgb(0x0C111E));
             ui::strokeRRect(U, in.x, in.y, in.w, in.h, 12.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), ui::GOLD, fa));
             float tx = in.x + 14.f;
@@ -2171,7 +2228,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, tx + 2.f, in.y + 9.f, 1.8f, in.h - 18.f, 0.9f, ui::GOLD);
             ui::drawText(U, "WPM", in.x + in.w - 12.f - ui::textW(U, "WPM", ui::SEMI, 10.5f), in.y + (in.h - ui::fh(U, ui::SEMI, 10.5f)) * 0.5f,
                          ui::SEMI, 10.5f, ui::rgb(0x98AAC3));
-            ui::addHit(U, in, [] { HC().focus = FOC_TARGET; if (HC().ui.win) SDL_StartTextInput(HC().ui.win); });
+            ui::addHit(U, in, [] { setFocus(HC(), FOC_TARGET); });
         } else {
             ui::icon(U, Gfx::IC_GAUGE, x + w - 30.f, yy + h * 0.5f, 20.f, ui::rgb(0x6F809D), 1.f, 2.2f);
         }
@@ -2268,14 +2325,16 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
 
     if (st.toastT > 0.f && !st.toast.empty()) {
         float ta = std::min(1.f, st.toastT * 2.5f);
-        float tws = ui::textW(U, st.toast, ui::SEMI, 11.5f) + 48.f;
+        float maxTw = std::max(100.f, W - 24.f);
+        std::string msg = ui::clipToW(U, st.toast, ui::SEMI, 11.5f, maxTw - 48.f);
+        float tws = std::min(maxTw, ui::textW(U, msg, ui::SEMI, 11.5f) + 48.f);
         float tx = (W - tws) * 0.5f, ty = H - footH - 44.f + (1.f - ta) * 8.f;
         U.amul = ta;
-        ui::shadow(U, tx, ty + 2.f, tws, 32.f, 16.f, 4.f, 12.f, ui::BLACK, 0.5f);
+        ui::shadow(U, tx, ty, tws, 32.f, 16.f, 4.f, 12.f, ui::BLACK, 0.5f);
         ui::fillRRect(U, tx, ty, tws, 32.f, 16.f, ui::rgb(0x131B2E));
         ui::strokeRRect(U, tx, ty, tws, 32.f, 16.f, 1.2f, accent);
         ui::icon(U, Gfx::IC_CHECK, tx + 18.f, ty + 16.f, 13.f, accent, 1.f, 2.6f);
-        ui::drawText(U, st.toast, tx + 32.f, ty + (32.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f, ui::SEMI, 11.5f, ui::PUREW);
+        ui::drawText(U, msg, tx + 32.f, ty + (32.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f, ui::SEMI, 11.5f, ui::PUREW);
         U.amul = 1.f;
     }
 
@@ -3258,6 +3317,7 @@ struct RSState {
 
     std::string toast;
     float toastT = 0.f;
+    float endConfirmT = 0.f;
     uint64_t lastRev = 0;
     int reviewSess = 0;          // which session's review is shown (multi-session tests)
     ui::Ctx ui;
@@ -3639,7 +3699,17 @@ static void launchSpectator(RSState& st, const CandidateEntry& c, int pw, int ph
     ecfg.subExamName       = "Live View";
     ecfg.topic.clear();
     ecfg.paragraphText     = sessionPassageText(ts, specIdx);
-    ecfg.onlineStartEpochMs = st.room.startedAtMs + (specIdx > 0 ? (int64_t)(sessionDurationMin(ts, 0) * 60 + ts.breakSec) * 1000LL : 0LL);
+    const int64_t sessOff  = (specIdx > 0) ? (int64_t)(sessionDurationMin(ts, 0) * 60 + ts.breakSec) * 1000LL : 0LL;
+    if (ts.roomMode == "live") {
+        if (c.joinedAtMs > 0) {
+            ecfg.onlineStartEpochMs = c.joinedAtMs + sessOff;
+        } else {
+            ecfg.onlineMode = false;
+            ecfg.onlineStartEpochMs = 0;
+        }
+    } else {
+        ecfg.onlineStartEpochMs = st.room.startedAtMs + sessOff;
+    }
     ecfg.serverNowMsFn     = [] { return RS().serverNowMs; };
     std::string pid = c.participantId;
     ecfg.spectatorFeed = [pid](ExamTyping::SpectatorFeed& f) {
@@ -4020,6 +4090,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const RoomBackendO
     st.specPtrCaptured = false;
     st.scrollY = 0.f;
     st.toastT = 0.f;
+    st.endConfirmT = 0.f;
     st.lastRev = 0;
     st.reviewSess = 0;
     st.ui.tAnim = 0.f;
@@ -4353,6 +4424,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     st.ui.dt = std::clamp(dt, 0.001f, 0.05f);
     st.ui.amul = 1.f;
     if (st.toastT > 0.f) st.toastT = std::max(0.f, st.toastT - dt);
+    if (st.endConfirmT > 0.f) st.endConfirmT = std::max(0.f, st.endConfirmT - dt);
     st.ui.hits.clear();
     st.ui.hasClip = false;
 
@@ -4420,17 +4492,61 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
         float sx = stageX + 264.f, sw = 240.f;
         ui::glassPanel(st.ui, sx, y, sw, h, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+        const bool isLive = (rm.settings.roomMode == "live");
         const bool roomDone = (rm.status == RoomStatus::Completed || rm.effectiveCompleted);
-        ui::Color dotC = roomDone ? ui::CYAN : (!rm.hostConnected ? ui::RED : (rm.status == RoomStatus::Running ? ui::GREEN : ui::CYAN));
+        const bool hostOnline = rm.hostConnected || st.isHost;
+        ui::Color dotC = ui::CYAN;
+        const char* connLbl = "Waiting Room";
+        if (isLive) {
+            if (rm.status == RoomStatus::Cancelled) {
+                dotC = ui::RED; connLbl = "Test Ended";
+            } else {
+                dotC = st.isHost ? ui::GOLD : ui::GREEN;
+                connLbl = st.isHost ? "Live Analysis" : "Live Test Active";
+            }
+        } else if (roomDone) {
+            dotC = ui::CYAN; connLbl = "Test Completed";
+        } else if (!hostOnline) {
+            dotC = ui::RED; connLbl = "Host Offline";
+        } else if (rm.status == RoomStatus::Running) {
+            dotC = ui::GREEN; connLbl = "Test Running";
+        }
         {
             float pl = 0.5f + 0.5f * std::sin(st.ui.tAnim * 4.5f);
             ui::radialGlow(st.ui, sx + 19.5f, y + 20.5f, 13.f, ui::withAlpha(dotC, (int)(45 + 75 * pl)));
             ui::fillRRect(st.ui, sx + 14.f, y + 15.f, 11.f, 11.f, 5.5f, dotC);
         }
-        const char* connLbl = roomDone ? "Test Completed"
-                            : (!rm.hostConnected ? "Host Offline"
-                            : (rm.status == RoomStatus::Running ? "Test Running" : "Waiting Room"));
         ui::drawText(st.ui, connLbl, sx + 34.f, y + 12.f, ui::BOLD, 12.5f, dotC);
+
+        // Creator-only small button in the top-right to end an active Live Test early (away from Back to Lobby).
+        if (st.isHost && isLive && rm.status == RoomStatus::Running) {
+            bool confirming = (st.endConfirmT > 0.f);
+            float bw = confirming ? 132.f : 108.f, bh = 34.f;
+            float bx = stageX + stageW - bw, by = y + (h - bh) * 0.5f;
+            if (bx > sx + sw + 10.f) {
+                SDL_FRect eb{bx, by, bw, bh};
+                bool eh = ui::ptIn(eb, st.ui.mx, st.ui.my);
+                float ea = ui::animTo(st.ui, "live.end", eh ? 1.f : 0.f, 14.f);
+                ui::Color bg = confirming
+                                   ? ui::lerpC(ui::rgb(0xA32630), ui::rgb(0xC9303C), ea)
+                                   : ui::lerpC(ui::rgb(0x2A1620), ui::rgb(0x5E181E), ea);
+                ui::Color brd = confirming ? ui::GOLD : ui::lerpC(ui::rgb(0xA33844), ui::RED, ea);
+                ui::fillRRect(st.ui, eb.x, eb.y, eb.w, eb.h, 10.f, bg);
+                ui::strokeRRect(st.ui, eb.x, eb.y, eb.w, eb.h, 10.f, 1.1f, brd);
+                ui::labelIcon(st.ui, eb, confirming ? "Confirm End?" : "End Test", ui::BOLD, 11.5f,
+                              ui::PUREW, confirming ? Gfx::IC_X : Gfx::IC_POWER, 13.f, false);
+                ui::addHit(st.ui, eb, [] {
+                    RSState& rs = RS();
+                    if (rs.endConfirmT <= 0.f) {
+                        rs.endConfirmT = 3.0f;
+                        return;
+                    }
+                    rs.endConfirmT = 0.f;
+                    if (rs.ops.onCancelRoom) rs.ops.onCancelRoom();
+                    if (rs.ops.onLeaveOrExit) rs.ops.onLeaveOrExit();
+                });
+            }
+        }
     }
 
     // 4. LEFT SIDEBAR COLUMN: Room Test Details + Live Counts + Bottom Control Buttons!

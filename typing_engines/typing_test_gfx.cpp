@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <list>
 #include <unordered_map>
 
 namespace TypingTestGfx {
@@ -15,19 +16,29 @@ struct TexEntry {
     SDL_Texture* tex = nullptr;
     float w = 0.f;
     float h = 0.f;
+    std::list<std::string>::iterator lruIt;
+};
+
+struct WidthEntry {
+    int w = 0;
+    std::list<std::string>::iterator lruIt;
 };
 
 struct FontStore {
     bool decoded[11] = {};
     std::vector<unsigned char> bytes[11];
     std::unordered_map<int, TTF_Font*> latinFonts;
+    std::list<int> latinLru;
     std::unordered_map<int, TTF_Font*> devaFonts;
-    std::vector<TTF_Font*> owned;
+    std::list<int> devaLru;
     std::unordered_map<std::string, TexEntry> textCache;
-    std::unordered_map<std::string, int> widthCache;
+    std::list<std::string> textLru;
+    std::unordered_map<std::string, WidthEntry> widthCache;
+    std::list<std::string> widthLru;
     SDL_Renderer* boundRen = nullptr;
-    static const size_t kMaxTextCache = 512;   // cap text textures (was unlimited up to 2400 before purge)
-    static const size_t kMaxWidthCache = 1024; // cap width measurements (was 8000)
+    static const size_t kMaxTextCache = 512;
+    static const size_t kMaxWidthCache = 1024;
+    static const size_t kMaxFontsPerMap = 24;
 };
 
 FontStore& store() {
@@ -79,9 +90,24 @@ TTF_Font* openMemFont(int fbIdx, float px) {
 TTF_Font* getFontRun(Wt wt, int px, bool deva) {
     FontStore& st = store();
     auto& map = deva ? st.devaFonts : st.latinFonts;
+    auto& lru = deva ? st.devaLru : st.latinLru;
     int key = (int)wt * 10000 + px;
     auto it = map.find(key);
-    if (it != map.end()) return it->second;
+    if (it != map.end()) {
+        lru.remove(key);
+        lru.push_front(key);
+        return it->second;
+    }
+
+    if (map.size() >= FontStore::kMaxFontsPerMap && !lru.empty()) {
+        int oldKey = lru.back();
+        lru.pop_back();
+        auto oit = map.find(oldKey);
+        if (oit != map.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            map.erase(oit);
+        }
+    }
 
     TTF_Font* f = nullptr;
     if (deva) {
@@ -95,8 +121,8 @@ TTF_Font* getFontRun(Wt wt, int px, bool deva) {
             if (!f) f = TTF_OpenFont("/system/fonts/Roboto-Regular.ttf", (float)px);
         }
     }
-    if (f) st.owned.push_back(f);
     map[key] = f;
+    lru.push_front(key);
     return f;
 }
 
@@ -129,7 +155,14 @@ struct ScriptRun {
     bool deva = false;
 };
 
-void splitScriptRuns(const std::string& s, std::vector<ScriptRun>& runs) {
+bool isDevaNeutral(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == 0x00A0 ||
+           cp == ',' || cp == '.' || cp == ';' || cp == ':' ||
+           cp == '!' || cp == '?' || cp == '-' || cp == '(' ||
+           cp == ')' || cp == '\'' || cp == '"' || cp == '/';
+}
+
+void splitScriptRuns(const std::string& s, std::vector<ScriptRun>& runs, TTF_Font* latFont, TTF_Font* devaFont) {
     runs.clear();
     if (s.empty()) return;
     bool prevDeva = false;
@@ -140,8 +173,10 @@ void splitScriptRuns(const std::string& s, std::vector<ScriptRun>& runs) {
         bool d;
         if (isDevaCp(cp)) {
             d = true;
-        } else if (cp == ' ' && haveRun) {
-            d = prevDeva;
+        } else if (isDevaNeutral(cp) && haveRun) {
+            d = prevDeva && (cp == ' ' || !devaFont || TTF_FontHasGlyph(devaFont, cp));
+        } else if (cp >= 0x80 && latFont && devaFont && !TTF_FontHasGlyph(latFont, cp) && TTF_FontHasGlyph(devaFont, cp)) {
+            d = true;
         } else {
             d = false;
         }
@@ -156,36 +191,44 @@ void splitScriptRuns(const std::string& s, std::vector<ScriptRun>& runs) {
     }
 }
 
-TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt wt, int px, Color c) {
+TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt wt, int px) {
     FontStore& st = store();
     if (st.boundRen != cs.ren) {
         clearCaches();
         st.boundRen = cs.ren;
     }
-    // Incremental eviction: drop one texture when over cap instead of purging all at once (stutter).
-    if (st.textCache.size() > FontStore::kMaxTextCache) {
-        auto it = st.textCache.begin();
-        if (it != st.textCache.end() && it->second.tex) { SDL_DestroyTexture(it->second.tex); st.textCache.erase(it); }
-    }
-    std::string key = std::to_string(deva ? 1 : 0) + "|" + std::to_string((int)wt) + "|" + std::to_string(px) + "|" +
-                      std::to_string(((int)c.r << 16) | ((int)c.g << 8) | (int)c.b) + "|" + s;
+    std::string key = std::to_string(deva ? 1 : 0) + "|" + std::to_string((int)wt) + "|" + std::to_string(px) + "|" + s;
     auto it = st.textCache.find(key);
-    if (it != st.textCache.end()) return it->second.tex ? &it->second : nullptr;
+    if (it != st.textCache.end()) {
+        st.textLru.splice(st.textLru.begin(), st.textLru, it->second.lruIt);
+        return it->second.tex ? &it->second : nullptr;
+    }
+    while (st.textCache.size() >= FontStore::kMaxTextCache && !st.textLru.empty()) {
+        const std::string& oldKey = st.textLru.back();
+        auto oit = st.textCache.find(oldKey);
+        if (oit != st.textCache.end()) {
+            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+            st.textCache.erase(oit);
+        }
+        st.textLru.pop_back();
+    }
 
     TexEntry ent;
     if (TTF_Font* f = getFontRun(wt, px, deva)) {
-        SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, SDL_Color{c.r, c.g, c.b, 255});
+        SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, SDL_Color{255, 255, 255, 255});
         if (sf) {
             ent.tex = SDL_CreateTextureFromSurface(cs.ren, sf);
             if (ent.tex) {
                 SDL_SetTextureBlendMode(ent.tex, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_NEAREST);
+                SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_LINEAR);
             }
             ent.w = (float)sf->w;
             ent.h = (float)sf->h;
             SDL_DestroySurface(sf);
         }
     }
+    st.textLru.push_front(key);
+    ent.lruIt = st.textLru.begin();
     auto ins = st.textCache.emplace(std::move(key), ent);
     return ins.first->second.tex ? &ins.first->second : nullptr;
 }
@@ -313,20 +356,29 @@ float textWidth(const CanvasState& cs, const std::string& s, Wt wt, float dpSize
     int px = fontPx(cs, dpSize);
     std::string ckey = std::to_string((int)wt) + "|" + std::to_string(px) + "|" + s;
     auto cit = st.widthCache.find(ckey);
-    if (cit != st.widthCache.end()) return (float)cit->second / cs.dpScale;
-    if (st.widthCache.size() > FontStore::kMaxWidthCache) st.widthCache.clear();
+    if (cit != st.widthCache.end()) {
+        st.widthLru.splice(st.widthLru.begin(), st.widthLru, cit->second.lruIt);
+        return (float)cit->second.w / cs.dpScale;
+    }
+    while (st.widthCache.size() >= FontStore::kMaxWidthCache && !st.widthLru.empty()) {
+        st.widthCache.erase(st.widthLru.back());
+        st.widthLru.pop_back();
+    }
 
+    TTF_Font* lf = getFontRun(wt, px, false);
+    TTF_Font* df = getFontRun(wt, px, true);
     static std::vector<ScriptRun> runs;
-    splitScriptRuns(s, runs);
+    splitScriptRuns(s, runs, lf, df);
     int totalW = 0;
     for (const auto& r : runs) {
-        if (TTF_Font* f = getFontRun(wt, px, r.deva)) {
+        if (TTF_Font* f = r.deva ? df : lf) {
             int w = 0, h = 0;
             TTF_GetStringSize(f, r.text.c_str(), 0, &w, &h);
             totalW += w;
         }
     }
-    st.widthCache.emplace(std::move(ckey), totalW);
+    st.widthLru.push_front(ckey);
+    st.widthCache.emplace(std::move(ckey), WidthEntry{totalW, st.widthLru.begin()});
     return (float)totalW / cs.dpScale;
 }
 
@@ -334,21 +386,23 @@ float drawText(const CanvasState& cs, const std::string& s, float x, float y, Wt
     if (s.empty() || !cs.ren) return 0.f;
     int px = fontPx(cs, dpSize);
     Uint8 modA = (Uint8)std::clamp(c.a * alpha, 0.f, 255.f);
-    static std::vector<ScriptRun> runs;
-    splitScriptRuns(s, runs);
-
     TTF_Font* lf = getFontRun(wt, px, false);
+    TTF_Font* df = getFontRun(wt, px, true);
+    static std::vector<ScriptRun> runs;
+    splitScriptRuns(s, runs, lf, df);
+
     int baseAsc = lf ? TTF_GetFontAscent(lf) : (int)std::lround(px * 0.8f);
     float curX = std::round(x * cs.dpScale);
     float topY = std::round(y * cs.dpScale);
     float startX = curX;
 
     for (const auto& r : runs) {
-        TTF_Font* rf = getFontRun(wt, px, r.deva);
+        TTF_Font* rf = r.deva ? df : lf;
         int runAsc = rf ? TTF_GetFontAscent(rf) : baseAsc;
-        TexEntry* t = getRunTex(cs, r.text, r.deva, wt, px, c);
+        TexEntry* t = getRunTex(cs, r.text, r.deva, wt, px);
         if (!t) continue;
         if (modA > 0) {
+            SDL_SetTextureColorMod(t->tex, c.r, c.g, c.b);
             SDL_SetTextureAlphaMod(t->tex, modA);
             SDL_FRect dst{std::round(curX), std::round(topY + (float)(baseAsc - runAsc)), t->w, t->h};
             SDL_RenderTexture(cs.ren, t->tex, nullptr, &dst);
@@ -692,7 +746,9 @@ void clearCaches() {
         if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     }
     st.textCache.clear();
+    st.textLru.clear();
     st.widthCache.clear();
+    st.widthLru.clear();
     st.boundRen = nullptr;
     // Fonts are NOT renderer-bound: keep them to avoid expensive reload stutter.
 }

@@ -87,7 +87,9 @@ struct HubState {
     std::string playerName = "User";
 
     std::vector<OnlineTest::RoomInfo> liveRooms;
+    std::vector<size_t> shownRoomIdx;  // reusable scratch index list (avoids per-frame RoomInfo copies)
     bool lobbyLoading = false;
+    bool skipNextLeaveRefresh = false;
     float lobbyRefreshT = 0.f;
     std::string toast;
     float toastT = 0.f;
@@ -213,8 +215,7 @@ static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, f
             g.textCache.clear();
         }
     }
-    const uint64_t seed = ((uint64_t)(int)wt << 56) ^ ((uint64_t)(uint32_t)std::lround(sz * 10.f * g.sc) << 24) ^
-                          (((uint64_t)col.r << 16) | ((uint64_t)col.g << 8) | col.b);
+    const uint64_t seed = ((uint64_t)(int)wt << 40) ^ (uint64_t)(uint32_t)std::lround(sz * 10.f * g.sc);
     const uint64_t k = hashStr(s, seed);
     auto it = g.textCache.find(k);
     if (it == g.textCache.end()) {
@@ -222,7 +223,7 @@ static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, f
         TTF_Font* f = fontOf(g, wt, sz);
         TTF_Font* df = devaFontOf(g, wt, sz);
         if (f || df) {
-            if (SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{col.r, col.g, col.b, 255})) {
+            if (SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255})) {
                 tt.tex = SDL_CreateTextureFromSurface(g.ren, sf);
                 if (tt.tex) SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
                 tt.w = (float)sf->w / g.sc;
@@ -234,6 +235,7 @@ static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, f
     }
     it->second.used = g.frame;
     if (!it->second.tex) return 0.f;
+    SDL_SetTextureColorMod(it->second.tex, col.r, col.g, col.b);
     SDL_SetTextureAlphaMod(it->second.tex, (Uint8)std::clamp(col.a * am * g.amul, 0.f, 255.f));
     SDL_FRect dst{std::round(x * g.sc), std::round(y * g.sc), it->second.w * g.sc, it->second.h * g.sc};
     SDL_RenderTexture(g.ren, it->second.tex, nullptr, &dst);
@@ -308,11 +310,12 @@ static void radialGlow(PanelGfx& g, float cx, float cy, float rad, Color col) {
     for (int i = 0; i < seg; ++i) { idx[i * 3] = 0; idx[i * 3 + 1] = i + 1; idx[i * 3 + 2] = i + 2; }
     SDL_RenderGeometry(g.ren, nullptr, v, seg + 2, idx, seg * 3);
 }
+static void gradG(PanelGfx& g, float x, float y, float w, float h, float r, Color top, Color bot, float am = 1.f);
 static void glassPanel(PanelGfx& g, float x, float y, float w, float h, float r = 15.f,
                        Color tint = rgb(0x2C528E, 165), Color rim = rgb(0x8CDBFF, 95)) {
-    shadowRR(g, x, y + 3.f, w, h, r, 6.f, 14.f, BLACK, 0.36f);
+    shadowRR(g, x, y, w, h, r, 6.f, 14.f, BLACK, 0.36f);
     fillRR(g, x, y, w, h, r, rgb(0x182138, 224));
-    fillRR(g, x + 1.f, y + 1.f, w - 2.f, h * 0.35f, r, rgb(0x2C528E, 22));
+    gradG(g, x + 1.f, y + 1.f, w - 2.f, h - 2.f, std::max(0.f, r - 1.f), rgb(0x2C528E, 26), rgb(0x2C528E, 0));
     (void)tint;
     strokeRR(g, x, y, w, h, r, 1.15f, rim);
 }
@@ -356,16 +359,20 @@ struct Layout {
     float midW, rightX, rightW;
 };
 
+static float quantizeScale(float s) {
+    return std::max(0.45f, std::round(s * 20.f) / 20.f);
+}
+
 static Layout computeLayout(int fw, int fh) {
     Layout l;
     l.portrait = fw < fh;
     if (l.portrait) {
         // Portrait fallback: keep a phone-like logical width (~430dp) and replace the
         // sidebar with a compact two-row header + horizontal tab strip.
-        l.sc = std::clamp((float)fw / 430.f, 0.72f, 1.8f);
+        l.sc = quantizeScale(std::clamp((float)fw / 430.f, 0.72f, 1.8f));
         l.W = (float)fw / l.sc;
         l.H = (float)fh / l.sc;
-        l.hdrH = 106.f;
+        l.hdrH = 116.f;
         l.leftX = 16.f;
         l.leftW = 0.f;
         l.stageX = 16.f;
@@ -379,7 +386,7 @@ static Layout computeLayout(int fw, int fh) {
         return l;
     }
     l.hdrH = HDR_H;
-    l.sc = std::clamp((float)fh / 720.f, 0.58f, 1.8f);
+    l.sc = quantizeScale(std::clamp((float)fh / 720.f, 0.58f, 1.8f));
     l.W = (float)fw / l.sc;
     l.H = (float)fh / l.sc;
     l.leftX = 24.f;
@@ -461,13 +468,13 @@ static void refreshLobby() {
     });
 }
 
-static void openLiveTab() {
+static void openLiveTab(bool doRefresh = true) {
     HubState& s = S();
     s.activeTab = HubTab::LiveTest;
     s.nameModalOpen = false;
     OnlineTest::HostConfigUI::close();
     s.mainGfx.scrollY = 0.f;
-    refreshLobby();
+    if (doRefresh) refreshLobby();
 }
 
 static void openCreateTab(HubTab tab) {
@@ -491,7 +498,15 @@ static OnlineTest::RoomBackendOps makeRoomOps() {
     ops.onToggleReady = [] { AnywhereOnlineTest::toggleReady(); };
     ops.onStartExam = [] { AnywhereOnlineTest::startExam(); };
     ops.onRemoveCandidate = [](const std::string& pid) { AnywhereOnlineTest::removeCandidate(pid); };
-    ops.onCancelRoom = [] { AnywhereOnlineTest::cancelRoom(); };
+    ops.onCancelRoom = [] {
+        std::string rid = AnywhereOnlineTest::state().room.roomId;
+        auto& rooms = S().liveRooms;
+        rooms.erase(std::remove_if(rooms.begin(), rooms.end(),
+                                   [&](const OnlineTest::RoomInfo& r) { return r.roomId == rid; }),
+                    rooms.end());
+        S().skipNextLeaveRefresh = true;
+        AnywhereOnlineTest::cancelRoom([] { refreshLobby(); });
+    };
     ops.onUpdatePreTestSettings = [](const OnlineTest::TestSettings& ts) { AnywhereOnlineTest::updatePreTestSettings(ts); };
     ops.onOpenCandidateReview = [](const OnlineTest::CandidateEntry& c) {
         OnlineTest::RoomScreen::openParticipantView(c.participantId);
@@ -505,7 +520,9 @@ static void leaveToLobby() {
     OnlineTest::ExamIntro::close();
     OnlineTest::RoomScreen::close();
     S().inRoomOverlay = false;
-    openLiveTab();
+    bool skip = S().skipNextLeaveRefresh;
+    S().skipNextLeaveRefresh = false;
+    openLiveTab(!skip);
 }
 
 static void showRoomConsole() {
@@ -630,6 +647,13 @@ static void openRoomConsole() {
 static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
     HubState& s = S();
     if (isLiveTest) {
+        if (rc.isCreator) {
+            AnywhereOnlineTest::openLiveAnalysis(rc.roomId, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
+                if (!ok) { toastMsg(err); return; }
+                openRoomConsole();
+            });
+            return;
+        }
         // Live test: no waiting room. Exam-style instruction screen first; joining + launch happen on "Start Exam".
         // If someone on this system has already taken this live test, leave the name box blank for the next person.
         std::string nm = (rc.iJoined || rc.iCompleted)
@@ -700,8 +724,8 @@ static void wireBackendCallbacks() {
                 OnlineTest::HostConfigUI::close();
                 S().activeTab = HubTab::LiveTest;
                 S().nameModalOpen = false;
-                toastMsg("Live Test published! Others can join by name from Active Tests.");
-                refreshLobby();
+                openRoomConsole();
+                OnlineTest::RoomScreen::showToast("Live Test published! Monitor participants & reviews here.", 3.6f);
                 return;
             }
             openRoomConsole();
@@ -855,7 +879,7 @@ static void iconG(PanelGfx& g, int id, float cx, float cy, float size, Color col
                               (Uint8)std::clamp(col.a * am * g.amul, 0.f, 255.f), sw, angleDeg);
 }
 
-static void gradG(PanelGfx& g, float x, float y, float w, float h, float r, Color top, Color bot, float am = 1.f) {
+static void gradG(PanelGfx& g, float x, float y, float w, float h, float r, Color top, Color bot, float am) {
     if (w <= 0.f || h <= 0.f) return;
     float k = am * g.amul;
     OnlineTest::Gfx::gradRoundedPx(g.ren, x * g.sc, y * g.sc, w * g.sc, h * g.sc, r * g.sc,
@@ -900,20 +924,25 @@ static void drawSidebarGlyph(PanelGfx& g, int kind, float cx, float cy, Color co
 }
 
 static void drawJoinButton(PanelGfx& g, SDL_FRect b, Color accent, bool hover, int idx,
-                           int actionMode /* 0 = JOIN, 1 = REVIEW, 2 = OPEN */) {
+                           int actionMode /* 0 = JOIN, 1 = REVIEW, 2 = OPEN, 3 = ANALYSIS */) {
     bool goldBtn = (actionMode == 0 && accent.r > 200 && accent.g > 150);
     float ha = animTo(g, "join.h" + std::to_string(idx), hover ? 1.f : 0.f, 14.f);
     Color fill = (actionMode == 1)
                      ? blendC(rgb(0x1E9E73), rgb(0x27C48F), ha)
-                     : (goldBtn ? blendC(rgb(0xE5AB2E), rgb(0xF2B530), ha) : blendC(rgb(0x2E76E8), rgb(0x3982F7), ha));
+                     : ((actionMode == 3)
+                            ? blendC(rgb(0x6C4CE0), rgb(0x8262F5), ha)
+                            : (goldBtn ? blendC(rgb(0xE5AB2E), rgb(0xF2B530), ha) : blendC(rgb(0x2E76E8), rgb(0x3982F7), ha)));
     Color ink = goldBtn ? rgb(0x1A1304) : PUREW;
-    const char* lbl = (actionMode == 1) ? "REVIEW" : ((actionMode == 2) ? "OPEN" : "JOIN");
+    const char* lbl = (actionMode == 1) ? "REVIEW"
+                    : ((actionMode == 2) ? "OPEN"
+                    : ((actionMode == 3) ? "ANALYSIS" : "JOIN"));
     fillRR(g, b.x, b.y, b.w, b.h, 11.f, fill);
     labelIconG(g, b, lbl, BOLD, 11.f, ink, OnlineTest::Gfx::IC_ARROW_RIGHT, 15.f, true, 3.f * ha);
 }
 
 static void drawTestCard(PanelGfx& g, const OnlineTest::RoomInfo& r, SDL_FRect rc, bool compact, int idx) {
     bool live = (r.settings.roomMode == "live");
+    bool liveAnalysis = (live && r.isCreator);
     bool reviewReady = (!live && (r.iCompleted || r.effectiveCompleted));
     bool resumeRunning = (!live && !reviewReady && r.status == OnlineTest::RoomStatus::Running && r.iJoined);
     Color accent = live ? GOLD : (reviewReady ? GREEN : ROOMACC);
@@ -924,17 +953,16 @@ static void drawTestCard(PanelGfx& g, const OnlineTest::RoomInfo& r, SDL_FRect r
     rc.y += (1.f - e) * 16.f - ha * 2.f;
 
     float pulse = 0.5f + 0.5f * std::sin(g.tAnim * 3.f + (float)idx);
-    // No wide coloured halo around the card (it looked heavy / bleeding). Only a very soft
-    // hover tint inside the card; the frame itself is a clean thin border.
-    if (ha > 0.01f) {
-        radialGlow(g, rc.x + rc.w * 0.5f, rc.y + rc.h * 0.5f, rc.w * 0.40f,
-                   withA(accent, (int)((live ? 10 : 14) * ha)));
-    }
-    shadowRR(g, rc.x, rc.y + 3.f, rc.w, rc.h, 16.f, 6.f, 14.f, BLACK, 0.28f + 0.12f * ha);
+    shadowRR(g, rc.x, rc.y, rc.w, rc.h, 16.f, 6.f, 14.f, BLACK, 0.28f + 0.12f * ha);
 
     Color topC = live ? blendC(rgb(0x20283A), GOLD, 0.04f + 0.05f * ha) : blendC(rgb(0x1E2944), ROOMACC, 0.05f + 0.07f * ha);
     Color botC = live ? blendC(rgb(0x151A26), GOLD, 0.02f + 0.03f * ha) : blendC(rgb(0x141C30), ROOMACC, 0.02f + 0.04f * ha);
     gradG(g, rc.x, rc.y, rc.w, rc.h, 16.f, topC, botC);
+    // Hover glow stays strictly inside the rounded card perimeter (zero bleed).
+    if (ha > 0.01f) {
+        fillRR(g, rc.x + 1.f, rc.y + 1.f, rc.w - 2.f, rc.h - 2.f, 15.f,
+               withA(accent, (int)((live ? 12 : 16) * ha)));
+    }
     strokeRR(g, rc.x, rc.y, rc.w, rc.h, 16.f, 1.1f,
              withA(accent, live ? (int)(95 + 90 * ha) : (int)(80 + 100 * ha)));
     hGrad(g, rc.x + 16.f, rc.y + 1.5f, rc.w - 32.f, 1.f, withA(accent, live ? 80 : 60), withA(accent, 0));
@@ -954,15 +982,23 @@ static void drawTestCard(PanelGfx& g, const OnlineTest::RoomInfo& r, SDL_FRect r
     drawC(g, ini, SDL_FRect{ax, ay, av, av}, BOLD, compact ? 17.f : 18.f, live ? GOLD : rgb(0xC7DEFF));
 
     float tx = ax + av + 16.f;
-    float jbW = compact ? 96.f : 112.f, jbH = compact ? 38.f : 42.f;
+    float jbW = compact ? (liveAnalysis ? 108.f : 96.f) : (liveAnalysis ? 120.f : 112.f);
+    float jbH = compact ? 38.f : 42.f;
     float jbX = rc.x + rc.w - jbW - 18.f;
     float jbY = rc.y + (rc.h - jbH) * 0.5f;
     float nameSz = compact ? 14.5f : 16.f;
     float badgeReserve = 0.f;
-    if (live) badgeReserve = 56.f;
-    else if (reviewReady) badgeReserve = 22.f + tw(g, "COMPLETED", BOLD, 8.5f);
-    else if (resumeRunning) badgeReserve = 22.f + tw(g, "RUNNING", BOLD, 8.5f);
-    else if (r.joinedCount > 0) badgeReserve = 34.f + tw(g, std::to_string(r.joinedCount), BOLD, 9.f);
+    if (live) {
+        badgeReserve = 56.f;
+        if (r.joinedCount > 0) badgeReserve += 6.f + 34.f + tw(g, std::to_string(r.joinedCount), BOLD, 9.f);
+    } else if (reviewReady) {
+        badgeReserve = 22.f + tw(g, "COMPLETED", BOLD, 8.5f);
+        if (r.joinedCount > 0) badgeReserve += 6.f + 34.f + tw(g, std::to_string(r.joinedCount), BOLD, 9.f);
+    } else if (resumeRunning) {
+        badgeReserve = 22.f + tw(g, "RUNNING", BOLD, 8.5f);
+    } else if (r.joinedCount > 0) {
+        badgeReserve = 34.f + tw(g, std::to_string(r.joinedCount), BOLD, 9.f);
+    }
     float nameMax = std::max(40.f, jbX - tx - (badgeReserve > 0.f ? badgeReserve + 18.f : 10.f));
     std::string nameS = clipT(g, OnlineTest::displayTestName(r.settings, hostDisp), BOLD, nameSz, nameMax);
     float nameY = rc.y + (compact ? 13.f : 15.f);
@@ -1046,7 +1082,7 @@ static void drawTestCard(PanelGfx& g, const OnlineTest::RoomInfo& r, SDL_FRect r
         tryChip(std::to_string(std::clamp(r.settings.durationMin, 1, 20)) + " MIN", OnlineTest::Gfx::IC_TIMER);
     tryChip(r.settings.useBackspace ? "BACKSPACE" : "NO BS", OnlineTest::Gfx::IC_DELETE);
 
-    const int actionMode = reviewReady ? 1 : (resumeRunning ? 2 : 0);
+    const int actionMode = liveAnalysis ? 3 : (reviewReady ? 1 : (resumeRunning ? 2 : 0));
     drawJoinButton(g, SDL_FRect{jbX, jbY, jbW, jbH}, accent, hov, idx, actionMode);
     g.amul = 1.f;
 }
@@ -1059,10 +1095,13 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
     bool allMode = (modeStr == "all");
     bool liveMode = (modeStr == "live");
     bool roomMode = (modeStr == "room");
-    std::vector<OnlineTest::RoomInfo> shown;
-    for (const auto& rr : st.liveRooms) {
-        std::string md = rr.settings.roomMode.empty() ? std::string("room") : rr.settings.roomMode;
-        if (allMode || md == modeStr) shown.push_back(rr);
+    auto& shown = st.shownRoomIdx;
+    shown.clear();
+    shown.reserve(st.liveRooms.size());
+    for (size_t i = 0; i < st.liveRooms.size(); ++i) {
+        const auto& rr = st.liveRooms[i];
+        const bool isLive = (rr.settings.roomMode == "live");
+        if (allMode || (liveMode ? isLive : !isLive)) shown.push_back(i);
     }
     Color accent = liveMode ? GOLD : (roomMode ? ROOMACC : CYAN);
     bool wide = (w > 620.f);
@@ -1101,7 +1140,7 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
         cy2 += (1.f - ent) * 14.f;
 
         radialGlow(g, cx2 + cw2 * 0.5f, cy2 + ch2 * 0.42f, cw2 * 0.5f, withA(accent, 30));
-        shadowRR(g, cx2, cy2 + 3.f, cw2, ch2, 18.f, 8.f, 18.f, BLACK, 0.34f);
+        shadowRR(g, cx2, cy2, cw2, ch2, 18.f, 8.f, 18.f, BLACK, 0.34f);
         gradG(g, cx2, cy2, cw2, ch2, 18.f, rgb(0x1F2B46), rgb(0x151D30));
         strokeRR(g, cx2, cy2, cw2, ch2, 18.f, 1.1f, withA(rgb(0x86A2CF), 95));
         hGrad(g, cx2 + 24.f, cy2 + 1.5f, cw2 - 48.f, 1.3f, withA(accent, 150), withA(accent, 0));
@@ -1120,7 +1159,8 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
         Color tileTop = allMode ? rgb(0x38B9F5) : (liveMode ? rgb(0xF7BB38) : rgb(0x4D8EF7));
         Color tileBot = allMode ? rgb(0x2791C2) : (liveMode ? rgb(0xE0A72D) : rgb(0x2B6CD6));
         gradG(g, icx - ib * 0.5f, icy - ib * 0.5f, ib, ib, ib * 0.30f, tileTop, tileBot);
-        fillRR(g, icx - ib * 0.5f + 2.f, icy - ib * 0.5f + 2.f, ib - 4.f, ib * 0.42f, ib * 0.26f, rgb(0xFFFFFF, 38));
+        gradG(g, icx - ib * 0.5f + 1.5f, icy - ib * 0.5f + 1.5f, ib - 3.f, ib - 3.f, ib * 0.27f,
+              rgb(0xFFFFFF, 40), rgb(0xFFFFFF, 0));
         drawSidebarGlyph(g, allMode ? 7 : (liveMode ? 3 : 4), icx, icy, PUREW, big ? 26.f : 21.f);
 
         const char* et = allMode ? "NO ACTIVE TESTS YET" : (liveMode ? "NO LIVE TESTS ON AIR" : "NO ROOMS YET");
@@ -1156,16 +1196,21 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
         float cardW = (vp.w - (cols - 1) * gap) / cols;
         float cardH = 92.f;
         for (size_t i = 0; i < shown.size(); ++i) {
-            const auto& r = shown[i];
+            const auto& r = st.liveRooms[shown[i]];
             int colIdx = (int)(i % (size_t)cols);
             float rx = vp.x + colIdx * (cardW + gap);
             float ry = origin + (float)(i / (size_t)cols) * (cardH + gap);
+            if (ry + cardH < vp.y - 4.f || ry > vp.y + vp.h + 4.f) continue;  // viewport culling
             SDL_FRect rc{rx, ry, cardW, cardH};
             drawTestCard(g, r, rc, cols == 1, (int)i);
 
-            OnlineTest::RoomInfo copy = r;
+            std::string rid = r.roomId;
             bool isLiveTest = (r.settings.roomMode == "live");
-            addHit(g, rc, [copy, isLiveTest] { joinOrOpenRoom(copy, isLiveTest); });
+            addHit(g, rc, [rid, isLiveTest] {
+                for (const auto& rm : S().liveRooms) {
+                    if (rm.roomId == rid) { joinOrOpenRoom(rm, isLiveTest); return; }
+                }
+            });
         }
         size_t rowsN = (shown.size() + cols - 1) / cols;
         g.contentH = (float)rowsN * (cardH + gap) - gap;
@@ -1185,8 +1230,8 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
     PanelGfx& g = st.rightGfx;
     g.ren = ren;
     g.pxW = std::max(64, rw); g.pxH = std::max(64, rh);
-    float targetSc = std::clamp(std::min((float)g.pxW / 440.f, (float)g.pxH / 640.f), 0.72f, 1.32f);
-    if (std::fabs(targetSc - g.sc) > 0.01f) { g.sc = targetSc; freeGfx(g); }
+    float targetSc = quantizeScale(std::clamp(std::min((float)g.pxW / 440.f, (float)g.pxH / 640.f), 0.72f, 1.32f));
+    if (std::fabs(targetSc - g.sc) > 0.001f) { g.sc = targetSc; freeGfx(g); }
     else g.sc = targetSc;
     g.W = (float)g.pxW / g.sc; g.H = (float)g.pxH / g.sc;
     ++g.frame;
@@ -1288,6 +1333,7 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
             const float titleSz = 12.f;
             const float titleH = fh(g, REG, titleSz);
             for (const auto& item : arList) {
+                if (y + rowH < vp.y - 4.f || y > vp.y + vp.h + 4.f) { y += rowH + 2.f; continue; }
                 bool sel = (!S().selectedParagraphId.empty() && S().selectedParagraphId == item.id) ||
                            (OnlineTest::HostConfigUI::currentPassageTopic() == item.title);
                 SDL_FRect rRow{rowX, y, rowW, rowH};
@@ -1315,10 +1361,15 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
                 boxRR(g, bRect.x, bRect.y, bRect.w, bRect.h, 5.5f, 1.1f, bRim, bBg);
                 drawC(g, code, bRect, SEMI, 10.2f, bFg);
 
-                ArTypingBank::ArPassage copy = item;
-                addHit(g, rRow, [copy, lang] {
-                    S().selectedParagraphId = copy.id;
-                    OnlineTest::HostConfigUI::setSelectedLibraryPassage(lang, "ar", copy.title, copy.text);
+                std::string itemId = item.id;
+                addHit(g, rRow, [itemId, lang] {
+                    for (const auto& a : ArTypingBank::listFor(lang)) {
+                        if (a.id == itemId) {
+                            S().selectedParagraphId = a.id;
+                            OnlineTest::HostConfigUI::setSelectedLibraryPassage(lang, "ar", a.title, a.text);
+                            return;
+                        }
+                    }
                 });
                 y += rowH + 2.f;
             }
@@ -1326,6 +1377,7 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
     } else {
         for (const auto& item : list) {
             float ch = 74.f;
+            if (y + ch < vp.y - 4.f || y > vp.y + vp.h + 4.f) { y += ch + 8.f; continue; }
             bool sel = (OnlineTest::HostConfigUI::currentPassageTopic() == item.topic);
             boxRR(g, pad, y, cw, ch, 12.f, sel ? 1.5f : 1.f,
                   sel ? CYAN : rgb(0x4E7CC7, 110), sel ? rgb(0x314778, 225) : rgb(0x172036, 220));
@@ -1335,10 +1387,15 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
             drawT(g, std::to_string(item.words) + " words  |  " + std::to_string(item.keystrokes) + " keys",
                   pad + 12.f, y + 50.f, MED, 10.f, CYAN);
             if (sel) iconG(g, OnlineTest::Gfx::IC_CHECK, pad + cw - 20.f, y + ch * 0.5f, 15.f, CYAN, 1.f, 2.6f);
-            ParagraphBank::ParagraphItem copy = item;
-            addHit(g, SDL_FRect{pad, y, cw, ch}, [copy, lang] {
-                S().selectedParagraphId = copy.id;
-                OnlineTest::HostConfigUI::setSelectedLibraryPassage(lang, S().rightDiff, copy.topic, copy.text);
+            std::string itemId = item.id;
+            addHit(g, SDL_FRect{pad, y, cw, ch}, [itemId, lang] {
+                for (const auto& p : ParagraphBank::listFor(lang, S().rightDiff)) {
+                    if (p.id == itemId) {
+                        S().selectedParagraphId = p.id;
+                        OnlineTest::HostConfigUI::setSelectedLibraryPassage(lang, S().rightDiff, p.topic, p.text);
+                        return;
+                    }
+                }
             });
             y += ch + 8.f;
         }
@@ -1403,7 +1460,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
 
     // ---- Portrait compact header + horizontal tab strip ----
     if (l.portrait) {
-        const float padX = 16.f, rowH = 54.f;
+        const float padX = 16.f, rowH = 58.f;
         const float logoH = 32.f, logoW = logoH * st.logoAspect;
         const float logoX = padX, logoY = (rowH - logoH) * 0.5f;
         const float lp = 0.5f + 0.5f * std::sin(g.tAnim * 1.8f);
@@ -1417,10 +1474,13 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             drawC(g, "TM", SDL_FRect{logoX, logoY, logoW, logoH}, BOLD, 13.f, CYAN);
         }
 
-        // Right-hand controls: compact Refresh pill + identity avatar.
-        const float rw = 86.f, rh = 32.f, rx = W - padX - rw, ry = (rowH - rh) * 0.5f;
-        const float av = 28.f, ax = rx - 8.f - av, ay = (rowH - av) * 0.5f;
-        const float titleSz = 18.f, titleX = logoX + logoW + 8.f;
+        // Right-hand controls: >=42dp Refresh pill (icon/short label while syncing so nothing clips) + avatar.
+        const bool iconOnlyRef = (W < 380.f);
+        const char* refLbl = st.lobbyLoading ? "Sync..." : "Refresh";
+        const float rw = iconOnlyRef ? 44.f : (st.lobbyLoading ? 86.f : 92.f);
+        const float rh = 42.f, rx = W - padX - rw, ry = (rowH - rh) * 0.5f;
+        const float av = 30.f, ax = rx - 8.f - av, ay = (rowH - av) * 0.5f;
+        const float titleSz = 17.5f, titleX = logoX + logoW + 8.f;
         const float titleW = tw(g, "TYPING MAESTRO", BOLD, titleSz);
         const float pillSz = 8.5f, liveW = 26.f + tw(g, "LIVE", BOLD, pillSz);
         const float pillX = titleX + titleW + 8.f;
@@ -1443,12 +1503,16 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             SDL_FRect rb{rx, ry, rw, rh};
             bool rhov = ptIn(rb, g.mx, g.my);
             float ra = animTo(g, "hdr.refresh", rhov ? 1.f : 0.f, 14.f);
-            fillRR(g, rx, ry, rw, rh, 10.f, blendC(rgb(0x1F2B47), rgb(0x2A3A5F), ra));
+            fillRR(g, rx, ry, rw, rh, 11.f, blendC(rgb(0x1F2B47), rgb(0x2A3A5F), ra));
             Color ric = st.lobbyLoading ? GOLD : blendC(rgb(0x9FE1FF), CYAN, ra);
             float spin = st.lobbyLoading ? std::fmod(g.tAnim * 420.f, 360.f) : 180.f * ra;
-            drawSidebarGlyph(g, 6, rx + 17.f, ry + rh * 0.5f, ric, 14.f, spin);
-            drawT(g, st.lobbyLoading ? "Syncing..." : "Refresh", rx + 31.f,
-                  ry + (rh - fh(g, SEMI, 10.5f)) * 0.5f - 0.3f, SEMI, 10.5f, PUREW);
+            if (iconOnlyRef) {
+                drawSidebarGlyph(g, 6, rx + rw * 0.5f, ry + rh * 0.5f, ric, 16.f, spin);
+            } else {
+                drawSidebarGlyph(g, 6, rx + 17.f, ry + rh * 0.5f, ric, 15.f, spin);
+                drawT(g, clipT(g, refLbl, SEMI, 10.5f, rw - 38.f), rx + 31.f,
+                      ry + (rh - fh(g, SEMI, 10.5f)) * 0.5f - 0.3f, SEMI, 10.5f, PUREW);
+            }
             addHit(g, rb, [] { refreshLobby(); });
         }
 
@@ -1461,8 +1525,8 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             drawC(g, ini, SDL_FRect{ax, ay, av, av}, BOLD, 13.f, PUREW);
         }
 
-        // Navigation tabs along row 2, with a compact Quit button on the right.
-        const float tabY = 60.f, tabH = 38.f, quitW = 38.f, gap = 6.f;
+        // Navigation tabs along row 2 (>=44dp touch targets), with a compact Quit button on the right.
+        const float tabY = 64.f, tabH = 44.f, quitW = 44.f, gap = 6.f;
         const float quitX = W - padX - quitW;
         const float tabsAvail = W - 2.f * padX - quitW - 8.f;
         struct PTab {
@@ -1497,21 +1561,27 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             Color fill = blendC(base, blendC(rgb(0x1C2741), tb.acc, 0.17f), aa);
             fillRR(g, rc.x, rc.y, rc.w, rc.h, 12.f, fill);
             if (aa > 0.01f) {
-                fillRR(g, rc.x + 2.f, rc.y + 2.f, rc.w - 4.f, rc.h * 0.45f, 10.f, withA(tb.acc, (int)(18 * aa)));
+                gradG(g, rc.x + 1.f, rc.y + 1.f, rc.w - 2.f, rc.h - 2.f, 11.f,
+                      withA(tb.acc, (int)(20 * aa)), withA(tb.acc, 0));
                 hGrad(g, rc.x + 14.f, rc.y + 1.2f, rc.w - 28.f, 1.2f, withA(tb.acc, (int)(160 * aa)), withA(tb.acc, 0));
                 fillRR(g, rc.x + 1.f, rc.y + rc.h * (0.5f - 0.2f * aa), 3.f, rc.h * 0.4f * aa, 1.5f, withA(tb.acc, (int)(235 * aa)));
             }
             Color ink = blendC(rgb(0xB9C9E0), PUREW, aa);
-            drawSidebarGlyph(g, tb.glyph, rc.x + 16.f, rc.y + rc.h * 0.5f, ink, 14.5f);
-            float labelX = rc.x + 29.f;
-            float badgeCx = rc.x + rc.w - 6.f - 8.5f;
-            float labelMax = std::max(12.f, badgeCx - 8.5f - 4.f - labelX);
+            const bool showBadge = (twd >= 98.f);
+            const float bd = (twd < 118.f) ? 15.f : 17.f;
+            drawSidebarGlyph(g, tb.glyph, rc.x + 15.f, rc.y + rc.h * 0.5f, ink, 14.5f);
+            float labelX = rc.x + 28.f;
+            float badgeCx = rc.x + rc.w - 6.f - bd * 0.5f;
+            float labelMax = std::max(12.f, (showBadge ? (badgeCx - bd * 0.5f - 4.f) : (rc.x + rc.w - 6.f)) - labelX);
             drawT(g, clipT(g, tb.label, BOLD, 11.f, labelMax), labelX,
                   rc.y + (rc.h - fh(g, BOLD, 11.f)) * 0.5f - 0.5f, BOLD, 11.f, ink);
-            float bd = 17.f, bx = badgeCx - bd * 0.5f, by = rc.y + (rc.h - bd) * 0.5f;
-            fillRR(g, bx, by, bd, bd, bd * 0.5f, withA(tb.acc, (int)(14 + 42 * aa)));
-            strokeRR(g, bx, by, bd, bd, bd * 0.5f, 1.1f, withA(blendC(rgb(0x9AADC6), tb.acc, aa), (int)(130 + 100 * aa)));
-            drawC(g, std::to_string(tb.badge), SDL_FRect{bx, by, bd, bd}, BOLD, 9.5f, blendC(rgb(0xB9C9E0), PUREW, aa));
+            if (showBadge) {
+                float bx = badgeCx - bd * 0.5f, by = rc.y + (rc.h - bd) * 0.5f;
+                fillRR(g, bx, by, bd, bd, bd * 0.5f, withA(tb.acc, (int)(14 + 42 * aa)));
+                strokeRR(g, bx, by, bd, bd, bd * 0.5f, 1.1f, withA(blendC(rgb(0x9AADC6), tb.acc, aa), (int)(130 + 100 * aa)));
+                drawC(g, std::to_string(tb.badge), SDL_FRect{bx, by, bd, bd}, BOLD, twd < 118.f ? 8.5f : 9.5f,
+                      blendC(rgb(0xB9C9E0), PUREW, aa));
+            }
             addHit(g, rc, tb.fn);
             tx += twd + gap;
         }
@@ -1522,16 +1592,45 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             gradG(g, qr.x, qr.y, qr.w, qr.h, 12.f, blendC(rgb(0x2B1A24), rgb(0x3D1E28), ha),
                   blendC(rgb(0x1D141F), rgb(0x2A161F), ha));
             strokeRR(g, qr.x, qr.y, qr.w, qr.h, 12.f, 1.1f, withA(RED, (int)(120 + 100 * ha)));
-            drawSidebarGlyph(g, 2, qr.x + qr.w * 0.5f, qr.y + qr.h * 0.5f, blendC(rgb(0xF76874), PUREW, ha), 16.f);
+            drawSidebarGlyph(g, 2, qr.x + qr.w * 0.5f, qr.y + qr.h * 0.5f, blendC(rgb(0xF76874), PUREW, ha), 17.f);
             addHit(g, qr, [] { close(); });
         }
         return;
     }
 
-    // Logo + product name + LIVE pill
+    // Landscape header with overlap guard when W < ~790
     {
+        float rh = 42.f, ry = (HH - rh) * 0.5f;
+        float rw = 128.f, rx = W - 24.f - rw;
+        SDL_FRect rb{rx, ry, rw, rh};
+        bool rhov = ptIn(rb, g.mx, g.my);
+        float ra = animTo(g, "hdr.refresh", rhov ? 1.f : 0.f, 14.f);
+        fillRR(g, rx, ry, rw, rh, 12.f, blendC(rgb(0x1F2B47), rgb(0x2A3A5F), ra));
+        Color ric = st.lobbyLoading ? GOLD : blendC(rgb(0x9FE1FF), CYAN, ra);
+        float spin = st.lobbyLoading ? std::fmod(g.tAnim * 420.f, 360.f) : 180.f * ra;
+        drawSidebarGlyph(g, 6, rx + 26.f, ry + rh * 0.5f, ric, 19.f, spin);
+        drawT(g, st.lobbyLoading ? "Sync..." : "Refresh", rx + 46.f, ry + (rh - fh(g, SEMI, 13.f)) * 0.5f - 0.5f, SEMI, 13.f, PUREW);
+        addHit(g, rb, [] { refreshLobby(); });
+
         float logoH = 50.f, logoW = logoH * st.logoAspect;
         float logoX = 24.f, logoY = (HH - logoH) * 0.5f;
+        float titleX = logoX + logoW + 12.f;
+        float titleW = tw(g, "TYPING MAESTRO", BOLD, 27.f);
+        float pillSz = 11.5f;
+        float liveW = 36.f + tw(g, "LIVE", BOLD, pillSz);
+
+        std::string nm = st.playerName.empty() ? "User" : st.playerName;
+        std::string ini(1, (char)std::toupper((unsigned char)nm[0]));
+        float nameSz = 15.f;
+        float rawNmW = std::min(tw(g, nm, SEMI, nameSz), 150.f);
+        float leftNeed = titleX + titleW + 14.f + liveW + 16.f;
+        float availNm = rx - 22.f - 50.f - leftNeed;
+        bool showName = (W >= 720.f) && (availNm >= 40.f || rawNmW <= rx - 22.f - 50.f - (titleX + titleW + 16.f));
+        float nmW = showName ? std::min(rawNmW, std::max(40.f, std::min(150.f, availNm > 0.f ? availNm : 96.f))) : 0.f;
+        float totalW = 40.f + (showName ? (10.f + nmW) : 0.f);
+        float ux = rx - 22.f - totalW;
+        float leftLimit = ux - 16.f;
+
         float lp = 0.5f + 0.5f * std::sin(g.tAnim * 1.8f);
         radialGlow(g, logoX + logoW * 0.5f, logoY + logoH * 0.5f, 40.f, withA(CYAN, (int)(22 + 26 * lp)));
         if (st.logoTex) {
@@ -1543,48 +1642,28 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
             strokeRR(g, logoX, logoY, logoW, logoH, 12.f, 1.4f, withA(CYAN, 170));
             drawC(g, "TM", SDL_FRect{logoX, logoY, logoW, logoH}, BOLD, 18.f, CYAN);
         }
-        float titleX = logoX + logoW + 12.f;
-        drawT(g, "TYPING MAESTRO", titleX, 21.f, BOLD, 27.f, PUREW);
-        float titleW = tw(g, "TYPING MAESTRO", BOLD, 27.f);
+        bool showLivePill = (titleX + titleW + 14.f + liveW <= leftLimit);
+        float titleMax = std::max(40.f, (showLivePill ? (leftLimit - liveW - 14.f) : leftLimit) - titleX);
+        std::string titleDrawn = clipT(g, "TYPING MAESTRO", BOLD, 27.f, titleMax);
+        drawT(g, titleDrawn, titleX, 21.f, BOLD, 27.f, PUREW);
+        if (showLivePill) {
+            float px = titleX + tw(g, titleDrawn, BOLD, 27.f) + 14.f, py = (HH - 28.f) * 0.5f;
+            float bl = 0.5f + 0.5f * std::sin(g.tAnim * 4.f);
+            shadowRR(g, px, py, liveW, 28.f, 14.f, 0.f, 10.f, rgb(0xF5B731), 0.22f + 0.14f * bl);
+            fillRR(g, px, py, liveW, 28.f, 14.f, rgb(0x1E1708));
+            strokeRR(g, px, py, liveW, 28.f, 14.f, 1.3f, rgb(0xF5B731));
+            radialGlow(g, px + 17.f, py + 14.f, 13.f, rgb(0xF73E4E, (int)(40 + 100 * bl)));
+            fillRR(g, px + 13.f, py + 10.f, 8.f, 8.f, 4.f, rgb(0xF73E4E));
+            drawT(g, "LIVE", px + 28.f, py + (28.f - fh(g, BOLD, pillSz)) * 0.5f, BOLD, pillSz, rgb(0xF7B931));
+        }
 
-        float pillSz = 11.5f;
-        float liveW = 36.f + tw(g, "LIVE", BOLD, pillSz);
-        float px = titleX + titleW + 14.f, py = (HH - 28.f) * 0.5f;
-        float bl = 0.5f + 0.5f * std::sin(g.tAnim * 4.f);
-        shadowRR(g, px, py, liveW, 28.f, 14.f, 0.f, 10.f, rgb(0xF5B731), 0.22f + 0.14f * bl);
-        fillRR(g, px, py, liveW, 28.f, 14.f, rgb(0x1E1708));
-        strokeRR(g, px, py, liveW, 28.f, 14.f, 1.3f, rgb(0xF5B731));
-        radialGlow(g, px + 17.f, py + 14.f, 13.f, rgb(0xF73E4E, (int)(40 + 100 * bl)));
-        fillRR(g, px + 13.f, py + 10.f, 8.f, 8.f, 4.f, rgb(0xF73E4E));
-        drawT(g, "LIVE", px + 28.f, py + (28.f - fh(g, BOLD, pillSz)) * 0.5f, BOLD, pillSz, rgb(0xF7B931));
-    }
-
-    // Right side: identity + Refresh button
-    {
-        float rh = 42.f, ry = (HH - rh) * 0.5f;
-        float rw = 128.f, rx = W - 24.f - rw;
-        SDL_FRect rb{rx, ry, rw, rh};
-        bool rhov = ptIn(rb, g.mx, g.my);
-        float ra = animTo(g, "hdr.refresh", rhov ? 1.f : 0.f, 14.f);
-        fillRR(g, rx, ry, rw, rh, 12.f, blendC(rgb(0x1F2B47), rgb(0x2A3A5F), ra));
-        Color ric = st.lobbyLoading ? GOLD : blendC(rgb(0x9FE1FF), CYAN, ra);
-        float spin = st.lobbyLoading ? std::fmod(g.tAnim * 420.f, 360.f) : 180.f * ra;
-        drawSidebarGlyph(g, 6, rx + 26.f, ry + rh * 0.5f, ric, 19.f, spin);
-        drawT(g, st.lobbyLoading ? "Syncing..." : "Refresh", rx + 46.f, ry + (rh - fh(g, SEMI, 13.f)) * 0.5f - 0.5f, SEMI, 13.f, PUREW);
-        addHit(g, rb, [] { refreshLobby(); });
-
-        // Identity: gradient avatar + name
-        std::string nm = st.playerName.empty() ? "User" : st.playerName;
-        std::string ini(1, (char)std::toupper((unsigned char)nm[0]));
-        float nameSz = 15.f;
-        float nmW = std::min(tw(g, nm, SEMI, nameSz), 150.f);
-        float totalW = 40.f + 10.f + nmW;
-        float ux = rx - 22.f - totalW;
         float ap = 0.5f + 0.5f * std::sin(g.tAnim * 2.f);
         radialGlow(g, ux + 20.f, HH * 0.5f, 28.f, withA(ROOMACC, (int)(26 + 24 * ap)));
         gradG(g, ux, HH * 0.5f - 20.f, 40.f, 40.f, 20.f, rgb(0x5895F7), rgb(0x2A69D0));
         drawC(g, ini, SDL_FRect{ux, HH * 0.5f - 20.f, 40.f, 40.f}, BOLD, 17.f, PUREW);
-        drawT(g, clipT(g, nm, SEMI, nameSz, 150.f), ux + 40.f + 10.f, (HH - fh(g, SEMI, nameSz)) * 0.5f, SEMI, nameSz, PUREW);
+        if (showName) {
+            drawT(g, clipT(g, nm, SEMI, nameSz, nmW), ux + 40.f + 10.f, (HH - fh(g, SEMI, nameSz)) * 0.5f, SEMI, nameSz, PUREW);
+        }
     }
 
     // ---- Left sidebar panel ----
@@ -1610,7 +1689,8 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
         Color fill = blendC(base, blendC(rgb(0x1C2741), acc, 0.17f), aa);
         fillRR(g, rc.x, rc.y, rc.w, rc.h, 14.f, fill);
         if (aa > 0.01f) {
-            fillRR(g, rc.x + 2.f, rc.y + 2.f, rc.w - 4.f, rc.h * 0.45f, 12.f, withA(acc, (int)(18 * aa)));
+            gradG(g, rc.x + 1.f, rc.y + 1.f, rc.w - 2.f, rc.h - 2.f, 13.f,
+                  withA(acc, (int)(20 * aa)), withA(acc, 0));
             hGrad(g, rc.x + 16.f, rc.y + 1.2f, rc.w - 32.f, 1.2f, withA(acc, (int)(160 * aa)), withA(acc, 0));
         }
         fillRR(g, rc.x + 1.f, rc.y + rc.h * (0.5f - 0.2f * aa), 3.f, rc.h * 0.4f * aa, 1.5f, withA(acc, (int)(235 * aa)));
@@ -1618,7 +1698,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
         float tsz = 40.f;
         float tx = rc.x + 14.f, ty = rc.y + (h - tsz) * 0.5f - 1.2f * ha;
         gradG(g, tx, ty, tsz, tsz, 12.f, tTop, tBot);
-        fillRR(g, tx + 1.5f, ty + 1.5f, tsz - 3.f, tsz * 0.42f, 10.f, rgb(0xFFFFFF, 40));
+        gradG(g, tx + 1.f, ty + 1.f, tsz - 2.f, tsz - 2.f, 11.f, rgb(0xFFFFFF, 42), rgb(0xFFFFFF, 0));
         drawSidebarGlyph(g, glyphKind, tx + tsz * 0.5f, ty + tsz * 0.5f, PUREW, 21.f + 2.f * ha);
 
         float tsz2 = 14.5f;
@@ -1775,8 +1855,14 @@ void onEventFullscreen(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         return;
     }
 
-    if (st.nameModalOpen && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT)) {
-        handleNameModalKey(e);
+    if (st.nameModalOpen) {
+        if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_TEXT_INPUT) {
+            handleNameModalKey(e);
+            return;
+        }
+        if (e.type == SDL_EVENT_MOUSE_WHEEL) return;  // swallow wheel events behind modal
+        float dummyScroll = 0.f;
+        handlePointer(st.mainGfx, e, lx, ly, true, dummyScroll, 0.f);
         return;
     }
 
@@ -1807,7 +1893,7 @@ void onEventFullscreen(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
     }
 
-    float maxS = std::max(0.f, st.mainGfx.contentH - std::max(80.f, l.stageH - 60.f));
+    float maxS = std::max(0.f, st.mainGfx.contentH - std::max(80.f, l.stageH - 40.f));
     handlePointer(st.mainGfx, e, lx, ly, true, st.mainGfx.scrollY, maxS);
 }
 
@@ -1879,7 +1965,7 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
     PanelGfx& g = st.mainGfx;
     g.ren = ren;
     g.pxW = std::max(64, fw); g.pxH = std::max(64, fh);
-    if (std::fabs(l.sc - g.sc) > 0.01f) { g.sc = l.sc; freeGfx(g); }
+    if (std::fabs(l.sc - g.sc) > 0.001f) { g.sc = l.sc; freeGfx(g); }
     else g.sc = l.sc;
     g.W = l.W; g.H = l.H;
     ++g.frame;
@@ -1900,10 +1986,14 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     // Join-by-name modal for a published Live Test (creator is not in the test)
     if (st.nameModalOpen) {
-        fillRR(g, 0, 0, g.W, g.H, 0.f, BLACK, 0.72f);
+        g.hits.clear();  // block click-through to room cards / tabs underneath
+        addHit(g, SDL_FRect{0.f, 0.f, g.W, g.H}, [] {});
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, (Uint8)std::lround(0.72f * 255.f));
+        SDL_FRect fullR{0.f, 0.f, g.W * g.sc, g.H * g.sc};
+        SDL_RenderFillRect(ren, &fullR);
         float mw = std::min(g.W - 40.f, 440.f), mh = 236.f;
         float mx0 = (g.W - mw) * 0.5f, my0 = (g.H - mh) * 0.5f;
-        shadowRR(g, mx0, my0 + 6.f, mw, mh, 20.f, 12.f, 28.f, BLACK, 0.5f);
+        shadowRR(g, mx0, my0, mw, mh, 20.f, 12.f, 28.f, BLACK, 0.5f);
         fillRR(g, mx0, my0, mw, mh, 20.f, rgb(0x131C30, 250));
         strokeRR(g, mx0, my0, mw, mh, 20.f, 1.4f, withA(GOLD, 150));
         hGrad(g, mx0 + 24.f, my0 + 1.5f, mw - 48.f, 1.6f, withA(GOLD, 210), withA(GOLD, 0));
@@ -1914,32 +2004,33 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
         drawSidebarGlyph(g, 3, ix + 18.f, my0 + 34.f, PUREW, 20.f);
         drawT(g, "JOIN LIVE TEST", ix + 48.f, my0 + 14.f, BOLD, 15.f, PUREW);
         std::string who = st.pendingNameRoom.hostName.empty() ? "Host" : st.pendingNameRoom.hostName;
-        drawT(g, "Host: " + who + "  ·  " + std::to_string(st.pendingNameRoom.settings.durationMin) + " min  ·  " +
-                  (st.pendingNameRoom.settings.language == "hi" ? "Hindi" : "English"),
-              ix + 48.f, my0 + 35.f, MED, 10.5f, GREY);
+        std::string meta = "Host: " + who + "  ·  " + std::to_string(st.pendingNameRoom.settings.durationMin) + " min  ·  " +
+                           (st.pendingNameRoom.settings.language == "hi" ? "Hindi" : "English");
+        drawT(g, clipT(g, meta, MED, 10.5f, iw - 48.f), ix + 48.f, my0 + 35.f, MED, 10.5f, GREY);
 
         float fy = my0 + 66.f;
         drawT(g, "YOUR NAME", ix, fy, BOLD, 8.5f, GOLD);
         fy += 15.f;
         boxRR(g, ix, fy, iw, 40.f, 10.f, 1.4f, GOLD, rgb(0x0A0E18));
         std::string shownName = st.inName.empty() ? "Type your name..." : st.inName;
-        drawT(g, clipT(g, shownName, st.inName.empty() ? REG : SEMI, 13.5f, iw - 24.f),
-              ix + 12.f, fy + 10.f, st.inName.empty() ? REG : SEMI, 13.5f,
-              st.inName.empty() ? rgb(0x5E7396) : PUREW);
+        float drawnW = drawT(g, clipT(g, shownName, st.inName.empty() ? REG : SEMI, 13.5f, iw - 24.f),
+                             ix + 12.f, fy + 10.f, st.inName.empty() ? REG : SEMI, 13.5f,
+                             st.inName.empty() ? rgb(0x5E7396) : PUREW);
         {
             float blink = 0.5f + 0.5f * std::sin(g.tAnim * 5.f);
-            fillRR(g, ix + iw - 12.f, fy + 10.f, 2.f, 20.f, 1.f, withA(GOLD, (int)(90 + 150 * blink)));
+            float caretX = std::clamp(ix + 12.f + (st.inName.empty() ? 0.f : drawnW + 2.f), ix + 10.f, ix + iw - 10.f);
+            fillRR(g, caretX, fy + 10.f, 2.f, 20.f, 1.f, withA(GOLD, (int)(90 + 150 * blink)));
         }
 
         float by = my0 + mh - 58.f, bw2 = (iw - 12.f) * 0.5f;
-        bool ch1 = ptIn(SDL_FRect{ix, by, bw2, 40.f}, g.mx, g.my);
-        boxRR(g, ix, by, bw2, 40.f, 10.f, 1.f, withA(rgb(0x6E9AE0), ch1 ? 160 : 90), ch1 ? rgb(0x202B44) : rgb(0x151D30));
-        drawC(g, "Cancel", SDL_FRect{ix, by, bw2, 40.f}, SEMI, 12.5f, WHITE);
-        addHit(g, SDL_FRect{ix, by, bw2, 40.f}, [] {
+        bool ch1 = ptIn(SDL_FRect{ix, by, bw2, 42.f}, g.mx, g.my);
+        boxRR(g, ix, by, bw2, 42.f, 10.f, 1.f, withA(rgb(0x6E9AE0), ch1 ? 160 : 90), ch1 ? rgb(0x202B44) : rgb(0x151D30));
+        drawC(g, "Cancel", SDL_FRect{ix, by, bw2, 42.f}, SEMI, 12.5f, WHITE);
+        addHit(g, SDL_FRect{ix, by, bw2, 42.f}, [] {
             S().nameModalOpen = false;
             if (S().win) SDL_StopTextInput(S().win);
         });
-        SDL_FRect jb{ix + bw2 + 12.f, by, bw2, 40.f};
+        SDL_FRect jb{ix + bw2 + 12.f, by, bw2, 42.f};
         bool ch2 = ptIn(jb, g.mx, g.my);
         fillRR(g, jb.x, jb.y, jb.w, jb.h, 11.f, ch2 ? rgb(0x28C78D) : rgb(0x24B47F));
         labelIconG(g, jb, "Join Test", BOLD, 12.5f, PUREW, OnlineTest::Gfx::IC_ARROW_RIGHT, 16.f, true, ch2 ? 3.f : 0.f);
@@ -1948,10 +2039,12 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     if (st.toastT > 0.f && !st.toast.empty()) {
         float ta = std::min(1.f, st.toastT * 2.5f);
-        float tws = tw(g, st.toast, SEMI, 12.f) + 28.f;
+        float maxTw = std::max(80.f, g.W - 24.f);
+        std::string msg = clipT(g, st.toast, SEMI, 12.f, maxTw - 28.f);
+        float tws = std::min(maxTw, tw(g, msg, SEMI, 12.f) + 28.f);
         float tx = (g.W - tws) * 0.5f, ty = g.H - 52.f;
         boxRR(g, tx, ty, tws, 32.f, 16.f, 1.f, CYAN, rgb(0x131B2E), ta);
-        drawC(g, st.toast, SDL_FRect{tx, ty, tws, 32.f}, SEMI, 12.f, PUREW, ta);
+        drawC(g, msg, SDL_FRect{tx, ty, tws, 32.f}, SEMI, 12.f, PUREW, ta);
     }
 
     // Sub-viewports (drawn after background & Left Chrome when Create Room active & modal closed)

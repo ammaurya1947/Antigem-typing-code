@@ -47,6 +47,10 @@ struct ParaUi {
     std::string cachedArLang;
     float cachedW = -1.f;
     std::vector<CachedCardLayout> cardCache;
+    bool hasFinger = false;
+    SDL_FingerID activeFinger = 0;
+    float scrollVel = 0.f;
+    Uint64 lastMoveNs = 0;
 };
 
 ParaUi& pui() {
@@ -91,6 +95,7 @@ void rebuildCardLayouts(const std::vector<ParagraphBank::ParagraphItem>& items, 
         u.scroll.y = 0.f;
     }
     u.cachedSeq = st.filterSeq;
+    u.cachedArRev = 0;
     u.cachedW = previewW;
     u.cardCache.clear();
     u.cardCache.resize(items.size());
@@ -125,6 +130,7 @@ void rebuildArLayouts(const std::vector<ArTypingBank::ArPassage>& items, float p
     }
     u.cachedArRev = arRev;
     u.cachedArLang = lang;
+    u.cachedSeq = 0;
     u.cachedW = previewW;
     u.cardCache.clear();
     u.cardCache.resize(items.size());
@@ -218,10 +224,32 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             }
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            if (u.in.down && !u.hasFinger) {
+                if (!u.in.dragging && std::hypot(dx - u.in.downX, dy - u.in.downY) > 8.f) u.in.dragging = true;
+                if (u.in.dragging) {
+                    float ddy = dy - u.in.my;
+                    u.scroll.y -= ddy;
+                    Uint64 ts = e.motion.timestamp;
+                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
+                    u.lastMoveNs = ts;
+                }
+            }
+            u.in.mx = dx;
+            u.in.my = dy;
+            break;
         case SDL_EVENT_FINGER_MOTION:
+            if (!u.hasFinger || e.tfinger.fingerID != u.activeFinger) break;
             if (u.in.down) {
                 if (!u.in.dragging && std::hypot(dx - u.in.downX, dy - u.in.downY) > 8.f) u.in.dragging = true;
-                if (u.in.dragging) u.scroll.y -= (dy - u.in.my);
+                if (u.in.dragging) {
+                    float ddy = dy - u.in.my;
+                    u.scroll.y -= ddy;
+                    Uint64 ts = e.tfinger.timestamp;
+                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
+                    u.lastMoveNs = ts;
+                }
             }
             u.in.mx = dx;
             u.in.my = dy;
@@ -232,24 +260,32 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             u.in.my = u.in.downY = dy;
             u.in.down = true;
             u.in.dragging = false;
+            u.scrollVel = 0.f;
+            u.lastMoveNs = 0;
             break;
         case SDL_EVENT_FINGER_DOWN:
-            if (!inside) break;
+            if (!inside || u.hasFinger) break;
+            u.hasFinger = true;
+            u.activeFinger = e.tfinger.fingerID;
             u.in.mx = u.in.downX = dx;
             u.in.my = u.in.downY = dy;
             u.in.down = true;
             u.in.dragging = false;
+            u.scrollVel = 0.f;
+            u.lastMoveNs = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (e.button.button != SDL_BUTTON_LEFT) break;
             u.in.mx = dx;
             u.in.my = dy;
+            if (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL) u.scrollVel = 0.f;
             if (u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
                     if (pointIn(u.hits[i].r, dx, dy)) {
                         auto fn = u.hits[i].fn;
                         u.in.down = false;
                         u.in.dragging = false;
+                        u.scrollVel = 0.f;
                         fn();
                         return;
                     }
@@ -260,14 +296,19 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             break;
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            u.in.mx = dx;
-            u.in.my = dy;
+            if (!u.hasFinger || e.tfinger.fingerID != u.activeFinger) break;
+            u.hasFinger = false;
+            if (e.type == SDL_EVENT_FINGER_CANCELED || (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL)) {
+                u.scrollVel = 0.f;
+            }
             if (e.type == SDL_EVENT_FINGER_UP && u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
                     if (pointIn(u.hits[i].r, dx, dy)) {
                         auto fn = u.hits[i].fn;
                         u.in.down = false;
                         u.in.dragging = false;
+                        u.in.mx = u.in.my = -1e5f;
+                        u.scrollVel = 0.f;
                         fn();
                         return;
                     }
@@ -275,9 +316,14 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             }
             u.in.down = false;
             u.in.dragging = false;
+            u.in.mx = u.in.my = -1e5f;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
-            if (inside) u.scroll.y -= e.wheel.y * 44.f;
+            if (inside) {
+                float wy = e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f);
+                u.scroll.y -= wy * 44.f;
+                u.scrollVel = 0.f;
+            }
             break;
         default:
             break;
@@ -291,6 +337,16 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
 
     if (st.paragraphPulseT > 0.f) {
         st.paragraphPulseT = std::max(0.f, st.paragraphPulseT - dt * 2.f);
+    }
+
+    float clampedDt = std::clamp(dt, 0.0005f, 0.05f);
+    if (!(u.in.down && u.in.dragging)) {
+        if (std::fabs(u.scrollVel) > 20.f) {
+            u.scroll.y += u.scrollVel * clampedDt;
+            u.scrollVel *= std::exp(-4.f * clampedDt);
+        } else {
+            u.scrollVel = 0.f;
+        }
     }
 
     beginFrame(ren, rw, rh, 430.f, 660.f, u.cs);
@@ -308,22 +364,24 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     if (isArMode) {
         ArTypingBank::refreshIfNeeded(false);
     }
+    static const std::vector<ArTypingBank::ArPassage> kEmptyAr;
+    static const std::vector<ParagraphBank::ParagraphItem> kEmptyItems;
     const auto& arSnap = ArTypingBank::state();
-    const auto& arItems = ArTypingBank::listFor(st.cfg.language);
-    const int arTotCnt = ArTypingBank::countFor(st.cfg.language);
-    const auto& items = ParagraphBank::listFor(st.cfg.language, st.cfg.difficulty);
+    const auto& arItems = isArMode ? ArTypingBank::listFor(st.cfg.language) : kEmptyAr;
+    const int arTotCnt = isArMode ? ArTypingBank::countFor(st.cfg.language) : 0;
+    const auto& items = isArMode ? kEmptyItems : ParagraphBank::listFor(st.cfg.language, st.cfg.difficulty);
 
     const bool singleCol = st.singleColumnMode;
     // Header (aligned with mid Config header; back button when shown full-screen on Phone)
-    const float pillH = 14.f + fontHeight(u.cs, SEMI, 11.5f);
-    const float rowH = std::max(32.f, fontHeight(u.cs, BOLD, 15.5f) + 10.f);
+    const float pillH = std::max(28.f, 14.f + fontHeight(u.cs, SEMI, 11.5f));
+    const float rowH = std::max(38.f, fontHeight(u.cs, BOLD, 15.5f) + 10.f);
     const float headerTop = 10.f;
     {
         float titleX = 16.f;
         if (singleCol) {
-            SDL_FRect backHit{10.f, headerTop, 36.f, rowH};
+            SDL_FRect backHit{6.f, headerTop, 42.f, std::max(rowH, 42.f)};
             float am = pressedRect(backHit) ? 0.65f : 1.f;
-            drawChevronLeft(u.cs, backHit.x + 14.f, backHit.y + rowH * 0.5f, 11.f, 2.2f, WHITE, am);
+            drawChevronLeft(u.cs, backHit.x + 18.f, headerTop + rowH * 0.5f, 11.f, 2.2f, WHITE, am);
             addHit(backHit, [&st] { st.paragraphOpen = false; });
             titleX = 46.f;
         }
@@ -349,10 +407,10 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             fillRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, rgb(0xFFFFFF, 36));
             strokeRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, 1.f, rgb(0xFFFFFF, 78));
             drawTextCentered(u.cs, arSnap.loading ? "..." : "Sync", sp, SEMI, 11.f, WHITE);
-            addHit(sp, [] { ArTypingBank::refreshIfNeeded(true); });
+            addHit(SDL_FRect{sp.x - 4.f, sp.y - 6.f, sp.w + 8.f, sp.h + 12.f}, [] { ArTypingBank::refreshIfNeeded(true); });
             rightLimit = sp.x - 8.f;
         }
-        std::string hdrTitle = ellipsize(u.cs, isArMode ? "AR Typing Passages" : "Select Paragraph", BOLD, 15.5f, std::max(60.f, rightLimit - titleX));
+        std::string hdrTitle = ellipsize(u.cs, isArMode ? "AR Typing Passages" : "Select Paragraph", BOLD, 15.5f, std::max(40.f, rightLimit - titleX));
         drawText(u.cs, hdrTitle, titleX,
                  headerTop + (rowH - fontHeight(u.cs, BOLD, 15.5f)) * 0.5f, BOLD, 15.5f, WHITE);
     }
@@ -397,15 +455,27 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         const float boxInX = arBox.x + 5.f;
         const float boxInW = arBox.w - 18.f; // leaves clean room for internal thin scrollbar
         if (arSnap.hasError && (arSnap.isNetworkError || arItems.empty())) {
-            float cyErr = arBox.y + std::max(16.f, (arBox.h - 110.f) * 0.42f);
-            drawTextCentered(u.cs, arSnap.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
-                             SDL_FRect{arBox.x + 14.f, cyErr, arBox.w - 28.f, 24.f}, BOLD, 14.f, rgb(0xB91C1C));
             std::string subMsg = arSnap.isNetworkError
                 ? "Connect to the internet to load AR Typing passages."
                 : arSnap.errorMessage;
-            drawTextCentered(u.cs, ellipsize(u.cs, subMsg, REG, 11.f, arBox.w - 30.f),
-                             SDL_FRect{arBox.x + 15.f, cyErr + 28.f, arBox.w - 30.f, 22.f}, REG, 11.f, META_COL);
-            SDL_FRect rbtn{arBox.x + (arBox.w - 114.f) * 0.5f, cyErr + 62.f, 114.f, 34.f};
+            float errWrapW = std::max(60.f, arBox.w - 30.f);
+            std::vector<std::string> errLines = wrapText(u.cs, subMsg, REG, 11.f, errWrapW);
+            if (errLines.size() > 4) {
+                errLines.resize(4);
+                errLines[3] = ellipsize(u.cs, errLines[3], REG, 11.f, errWrapW, true);
+            }
+            float errLineH = fontHeight(u.cs, REG, 11.f) + 2.f;
+            float blockH = 28.f + (float)errLines.size() * errLineH + 14.f + 40.f;
+            float cyErr = arBox.y + std::max(16.f, (arBox.h - blockH) * 0.42f);
+            std::string errTitle = ellipsize(u.cs, arSnap.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
+                                             BOLD, 14.f, std::max(60.f, arBox.w - 28.f));
+            drawTextCentered(u.cs, errTitle, SDL_FRect{arBox.x + 14.f, cyErr, arBox.w - 28.f, 24.f}, BOLD, 14.f, rgb(0xB91C1C));
+            float lyErr = cyErr + 28.f;
+            for (const auto& ln : errLines) {
+                drawTextCentered(u.cs, ln, SDL_FRect{arBox.x + 15.f, lyErr, arBox.w - 30.f, errLineH}, REG, 11.f, META_COL);
+                lyErr += errLineH;
+            }
+            SDL_FRect rbtn{arBox.x + (arBox.w - 118.f) * 0.5f, lyErr + 14.f, 118.f, 40.f};
             fillRR(u.cs, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 8.f, NAVY);
             drawTextCentered(u.cs, "Retry", rbtn, BOLD, 12.f, WHITE);
             addHit(rbtn, [] { ArTypingBank::refreshIfNeeded(true); });
@@ -415,7 +485,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             float cyEmp = arBox.y + std::max(16.f, (arBox.h - 86.f) * 0.42f);
             drawTextCentered(u.cs, "No AR passages available right now",
                              SDL_FRect{arBox.x + 12.f, cyEmp, arBox.w - 24.f, 24.f}, SEMI, 12.5f, META_COL);
-            SDL_FRect rbtn{arBox.x + (arBox.w - 114.f) * 0.5f, cyEmp + 36.f, 114.f, 34.f};
+            SDL_FRect rbtn{arBox.x + (arBox.w - 118.f) * 0.5f, cyEmp + 36.f, 118.f, 40.f};
             fillRR(u.cs, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 8.f, NAVY);
             drawTextCentered(u.cs, "Refresh", rbtn, BOLD, 12.f, WHITE);
             addHit(rbtn, [] { ArTypingBank::refreshIfNeeded(true); });
@@ -488,21 +558,21 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             drawCard(u.cs, cardX, y, cardW, h, 15.f, fillCol, borderCol, isSelected ? 1.6f : 1.f, shadCol, shadAlpha, isSelected ? 11.f : 9.f);
 
             float cx = cardX + off, cy = y + off;
-            float badgeCx = cx + BADGE_R;
-            float badgeCy = cy + headRowH * 0.5f;
+            std::string num = std::to_string(i + 1);
+            float badgeH = BADGE_R * 2.f;
+            float badgeW = std::max(badgeH, textWidth(u.cs, num, SEMI, BADGE_TXT) + 9.f);
+            float badgeY = cy + (headRowH - badgeH) * 0.5f;
             Color badgeFill = isSelected ? rgb(0xD4E8F7) : rgb(0xEAF2F8);
             Color badgeBorder = isSelected ? SELECTED_BORDER : rgb(0xC8DAE8);
             Color badgeText = isSelected ? NAVY : rgb(0x3E6480);
-            fillCircle(u.cs, badgeCx, badgeCy, BADGE_R, badgeFill);
-            strokeCircle(u.cs, badgeCx, badgeCy, BADGE_R, isSelected ? 1.3f : 1.f, badgeBorder);
-            std::string num = std::to_string(i + 1);
-            drawTextCentered(u.cs, num, SDL_FRect{badgeCx - BADGE_R, badgeCy - BADGE_R, BADGE_R * 2.f, BADGE_R * 2.f},
-                             SEMI, BADGE_TXT, badgeText);
+            fillRR(u.cs, cx, badgeY, badgeW, badgeH, badgeH * 0.5f, badgeFill);
+            strokeRR(u.cs, cx, badgeY, badgeW, badgeH, badgeH * 0.5f, isSelected ? 1.3f : 1.f, badgeBorder);
+            drawTextCentered(u.cs, num, SDL_FRect{cx, badgeY, badgeW, badgeH}, SEMI, BADGE_TXT, badgeText);
 
             float tx = cx;
             if (!para.topic.empty()) {
-                float hx = cx + BADGE_R * 2.f + BADGE_GAP;
-                float hw = std::max(40.f, previewW - (BADGE_R * 2.f + BADGE_GAP));
+                float hx = cx + badgeW + BADGE_GAP;
+                float hw = std::max(40.f, previewW - (badgeW + BADGE_GAP));
                 std::string top = ellipsize(u.cs, para.topic, SEMI, HEAD_TXT, hw);
                 float th = fontHeight(u.cs, SEMI, HEAD_TXT);
                 drawText(u.cs, top, hx, cy + (headRowH - th) * 0.5f, SEMI, HEAD_TXT, isSelected ? NAVY : rgb(0x0F172A));
@@ -518,11 +588,17 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
                                    std::to_string(para.words) + " words";
             std::string rightMeta = "Attempts : " + std::to_string(para.attempts);
             float rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
-            float maxLeftW = previewW - rwMeta - 8.f;
-            if (maxLeftW > 0.f && textWidth(u.cs, leftMeta, REG, META_TXT) > maxLeftW) {
-                leftMeta = ellipsize(u.cs, leftMeta, REG, META_TXT, maxLeftW);
+            if (rwMeta > previewW) {
+                rightMeta = ellipsize(u.cs, rightMeta, REG, META_TXT, std::max(20.f, previewW));
+                rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
             }
-            drawText(u.cs, leftMeta, cx, ty, REG, META_TXT, META_COL);
+            float maxLeftW = std::max(0.f, previewW - rwMeta - 8.f);
+            if (maxLeftW > 12.f) {
+                if (textWidth(u.cs, leftMeta, REG, META_TXT) > maxLeftW) {
+                    leftMeta = ellipsize(u.cs, leftMeta, REG, META_TXT, maxLeftW);
+                }
+                drawText(u.cs, leftMeta, cx, ty, REG, META_TXT, META_COL);
+            }
             drawText(u.cs, rightMeta, cx + previewW - rwMeta, ty, REG, META_TXT, META_COL);
 
             std::string id = para.id;
@@ -534,6 +610,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     }
     endScroll();
 
+    if (u.scroll.y <= 0.f || u.scroll.y >= std::max(0.f, u.scroll.contentH - vp.h)) u.scrollVel = 0.f;
     // Scrollbar indicator
     if (isArMode) {
         if (u.scroll.contentH > vp.h + 1.f) {
@@ -600,6 +677,11 @@ void resetParagraphUi() {
     u.hits.clear();
     u.cardCache.clear();
     u.cachedW = -1.f;
+    u.cachedSeq = 0;
+    u.cachedArRev = 0;
+    u.cachedArLang.clear();
+    u.hasFinger = false;
+    u.scrollVel = 0.f;
 }
 
 }  // namespace TypingTestGfx

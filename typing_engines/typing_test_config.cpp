@@ -29,6 +29,10 @@ struct ConfigUi {
     float navH = 44.f;
     std::unordered_map<const bool*, float> toggleAnim;
     CanvasState cs;
+    bool hasFinger = false;
+    SDL_FingerID activeFinger = 0;
+    float scrollVel = 0.f;
+    Uint64 lastMoveNs = 0;
 };
 
 ConfigUi& ui() {
@@ -64,13 +68,19 @@ void endScroll() {
 }
 
 float labelH() { return fontHeight(ui().cs, SEMI, 10.f) + 6.f; }
-float pillH() { return 12.f + fontHeight(ui().cs, SEMI, 12.5f); }
-float timePillH() { return 10.f + fontHeight(ui().cs, MED, 12.5f); }
+float pillH() { return std::max(38.f, 14.f + fontHeight(ui().cs, SEMI, 12.5f)); }
+float timePillH() { return std::max(36.f, 12.f + fontHeight(ui().cs, MED, 12.5f)); }
 float timeGridH() { return 2.f * timePillH() + 6.f; }
-float toggleRowH() { return std::max(fontHeight(ui().cs, REG, 12.5f), 21.f) + 6.f; }
-float toggleBlockH(int n) { return n * toggleRowH(); }
+float measureToggleRowH(const char* label, float w) {
+    ConfigUi& u = ui();
+    float maxW = std::max(40.f, w - 44.f - 14.f);
+    auto lines = wrapText(u.cs, label, REG, 12.5f, maxW);
+    float lineH = fontHeight(u.cs, REG, 12.5f) + 1.f;
+    float textH = std::max(1, (int)lines.size()) * lineH;
+    return std::max(38.f, std::max(textH, 22.f) + 10.f);
+}
 
-void drawIOSToggle(float x, float y, bool& value, std::function<void()> onToggle = nullptr) {
+void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& value, std::function<void()> onToggle = nullptr) {
     ConfigUi& u = ui();
     const float TRACK_W = 44.f, TRACK_H = 22.f, THUMB_SIZE = 18.f, THUMB_OFF = 2.f;
     const float THUMB_ON = TRACK_W - THUMB_SIZE - THUMB_OFF;
@@ -96,7 +106,7 @@ void drawIOSToggle(float x, float y, bool& value, std::function<void()> onToggle
     fillRR(u.cs, tx, ty, THUMB_SIZE, THUMB_SIZE, THUMB_SIZE * 0.5f, WHITE);
 
     bool* vp = &value;
-    addHit(SDL_FRect{x - 8.f, y - 6.f, TRACK_W + 16.f, TRACK_H + 12.f}, [vp, onToggle] {
+    addHit(SDL_FRect{rowW > 0.f ? (x + TRACK_W - rowW) : (x - 8.f), rowY, rowW > 0.f ? rowW : (TRACK_W + 16.f), rowH}, [vp, onToggle] {
         *vp = !*vp;
         if (onToggle) onToggle();
     });
@@ -154,9 +164,17 @@ void timeGrid(float x, float y, float w, int current, std::function<void(int)> o
 
 float toggleRow(float x, float y, float w, const char* label, bool& value, std::function<void()> onToggle = nullptr) {
     ConfigUi& u = ui();
-    float rh = toggleRowH(), content = rh - 6.f;
-    drawText(u.cs, label, x, y + 3.f + (content - fontHeight(u.cs, REG, 12.5f)) * 0.5f, REG, 12.5f, rgb(0x1E293B));
-    drawIOSToggle(x + w - 44.f, y + 3.f + (content - 22.f) * 0.5f, value, std::move(onToggle));
+    float maxW = std::max(40.f, w - 44.f - 14.f);
+    auto lines = wrapText(u.cs, label, REG, 12.5f, maxW);
+    float lineH = fontHeight(u.cs, REG, 12.5f) + 1.f;
+    float textH = std::max(1, (int)lines.size()) * lineH;
+    float rh = std::max(38.f, std::max(textH, 22.f) + 10.f);
+    float ty = y + (rh - textH) * 0.5f;
+    for (const auto& ln : lines) {
+        drawText(u.cs, ln, x, ty, REG, 12.5f, rgb(0x1E293B));
+        ty += lineH;
+    }
+    drawIOSToggle(x + w - 44.f, y + (rh - 22.f) * 0.5f, y, w, rh, value, std::move(onToggle));
     return rh;
 }
 
@@ -203,10 +221,32 @@ void onConfigEvent(const SDL_Event& e, float lx, float ly, bool inside, int mw, 
             }
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            if (u.in.down && !u.hasFinger) {
+                if (!u.in.dragging && std::hypot(dx - u.in.downX, dy - u.in.downY) > 8.f) u.in.dragging = true;
+                if (u.in.dragging) {
+                    float ddy = dy - u.in.my;
+                    u.scroll.y -= ddy;
+                    Uint64 ts = e.motion.timestamp;
+                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
+                    u.lastMoveNs = ts;
+                }
+            }
+            u.in.mx = dx;
+            u.in.my = dy;
+            break;
         case SDL_EVENT_FINGER_MOTION:
+            if (!u.hasFinger || e.tfinger.fingerID != u.activeFinger) break;
             if (u.in.down) {
                 if (!u.in.dragging && std::hypot(dx - u.in.downX, dy - u.in.downY) > 8.f) u.in.dragging = true;
-                if (u.in.dragging) u.scroll.y -= (dy - u.in.my);
+                if (u.in.dragging) {
+                    float ddy = dy - u.in.my;
+                    u.scroll.y -= ddy;
+                    Uint64 ts = e.tfinger.timestamp;
+                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
+                    u.lastMoveNs = ts;
+                }
             }
             u.in.mx = dx;
             u.in.my = dy;
@@ -217,24 +257,32 @@ void onConfigEvent(const SDL_Event& e, float lx, float ly, bool inside, int mw, 
             u.in.my = u.in.downY = dy;
             u.in.down = true;
             u.in.dragging = false;
+            u.scrollVel = 0.f;
+            u.lastMoveNs = 0;
             break;
         case SDL_EVENT_FINGER_DOWN:
-            if (!inside) break;
+            if (!inside || u.hasFinger) break;
+            u.hasFinger = true;
+            u.activeFinger = e.tfinger.fingerID;
             u.in.mx = u.in.downX = dx;
             u.in.my = u.in.downY = dy;
             u.in.down = true;
             u.in.dragging = false;
+            u.scrollVel = 0.f;
+            u.lastMoveNs = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (e.button.button != SDL_BUTTON_LEFT) break;
             u.in.mx = dx;
             u.in.my = dy;
+            if (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL) u.scrollVel = 0.f;
             if (u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
                     if (pointIn(u.hits[i].r, dx, dy)) {
                         auto fn = u.hits[i].fn;
                         u.in.down = false;
                         u.in.dragging = false;
+                        u.scrollVel = 0.f;
                         fn();
                         return;
                     }
@@ -245,14 +293,19 @@ void onConfigEvent(const SDL_Event& e, float lx, float ly, bool inside, int mw, 
             break;
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            u.in.mx = dx;
-            u.in.my = dy;
+            if (!u.hasFinger || e.tfinger.fingerID != u.activeFinger) break;
+            u.hasFinger = false;
+            if (e.type == SDL_EVENT_FINGER_CANCELED || (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL)) {
+                u.scrollVel = 0.f;
+            }
             if (e.type == SDL_EVENT_FINGER_UP && u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
                     if (pointIn(u.hits[i].r, dx, dy)) {
                         auto fn = u.hits[i].fn;
                         u.in.down = false;
                         u.in.dragging = false;
+                        u.in.mx = u.in.my = -1e5f;
+                        u.scrollVel = 0.f;
                         fn();
                         return;
                     }
@@ -260,9 +313,14 @@ void onConfigEvent(const SDL_Event& e, float lx, float ly, bool inside, int mw, 
             }
             u.in.down = false;
             u.in.dragging = false;
+            u.in.mx = u.in.my = -1e5f;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
-            if (inside) u.scroll.y -= e.wheel.y * 38.f;
+            if (inside) {
+                float wy = e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f);
+                u.scroll.y -= wy * 38.f;
+                u.scrollVel = 0.f;
+            }
             break;
         default:
             break;
@@ -275,6 +333,14 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
     if (!st.configOpen) return false;
 
     u.dt = std::min(0.1f, std::max(0.001f, dt));
+    if (!(u.in.down && u.in.dragging)) {
+        if (std::fabs(u.scrollVel) > 20.f) {
+            u.scroll.y += u.scrollVel * u.dt;
+            u.scrollVel *= std::exp(-4.f * u.dt);
+        } else {
+            u.scrollVel = 0.f;
+        }
+    }
     beginFrame(ren, mw, mh, 430.f, 660.f, u.cs);
     u.hits.clear();
     u.hasClip = false;
@@ -286,16 +352,18 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
 
     // Header bar matching reference: back chevron + centered "Customize Your Typing Test"
     const float navTop = 7.f;
-    const float rowH = std::max(28.f, fontHeight(u.cs, SEMI, 15.f) + 8.f);
+    const float rowH = std::max(40.f, fontHeight(u.cs, SEMI, 15.f) + 8.f);
     {
-        SDL_FRect backHit{12.f, navTop, 36.f, rowH};
+        SDL_FRect backHit{6.f, navTop, 44.f, rowH};
         float am = pressedRect(backHit) ? 0.65f : 1.f;
-        drawChevronLeft(u.cs, backHit.x + 14.f, backHit.y + rowH * 0.5f, 11.f, 2.2f, WHITE, am);
+        drawChevronLeft(u.cs, backHit.x + 18.f, backHit.y + rowH * 0.5f, 11.f, 2.2f, WHITE, am);
         addHit(backHit, [] {
             TypingTestSetup::close();
             pushToast("Returned to Home");
         });
-        drawTextCentered(u.cs, "Customize Your Typing Test", SDL_FRect{48.f, navTop, std::max(100.f, W - 96.f), rowH}, SEMI, 15.f, WHITE);
+        float hdrAvail = std::max(60.f, W - 104.f);
+        std::string hdrTxt = ellipsize(u.cs, "Customize Your Typing Test", SEMI, 15.f, hdrAvail);
+        drawTextCentered(u.cs, hdrTxt, SDL_FRect{52.f, navTop, hdrAvail, rowH}, SEMI, 15.f, WHITE);
         u.navH = navTop + rowH + 4.f;
     }
 
@@ -349,7 +417,8 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
 
     // 4. Backspace card
     {
-        float h = 10.f + lblH + toggleRowH() + 8.f;
+        float rh0 = measureToggleRowH("Use Backspace", iw);
+        float h = 10.f + lblH + rh0 + 8.f;
         drawCardBg(cx, y, cw, h);
         drawSectionHeader(ix, y + 9.f, 3, "BACKSPACE");
         toggleRow(ix, y + 10.f + lblH, iw, "Use Backspace", st.cfg.useBackspace);
@@ -358,19 +427,23 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
 
     // 5. Word Highlight card (3 exact rows matching design)
     {
-        float h = 10.f + lblH + toggleBlockH(3) + 8.f;
+        const char* l0 = "Highlight current word";
+        const char* l1 = "Highlight wrong word (while typing)";
+        const char* l2 = "Highlight correct/wrong word (typed)";
+        float h = 10.f + lblH + measureToggleRowH(l0, iw) + measureToggleRowH(l1, iw) + measureToggleRowH(l2, iw) + 8.f;
         drawCardBg(cx, y, cw, h);
         drawSectionHeader(ix, y + 9.f, 4, "WORD HIGHLIGHT");
         float ty = y + 10.f + lblH;
-        ty += toggleRow(ix, ty, iw, "Highlight current word", st.cfg.highlightRunning);
-        ty += toggleRow(ix, ty, iw, "Highlight wrong word (while typing)", st.cfg.highlightWrong);
-        toggleRow(ix, ty, iw, "Highlight correct/wrong word (typed)", st.cfg.colorCorrect, [&st] {
+        ty += toggleRow(ix, ty, iw, l0, st.cfg.highlightRunning);
+        ty += toggleRow(ix, ty, iw, l1, st.cfg.highlightWrong);
+        toggleRow(ix, ty, iw, l2, st.cfg.colorCorrect, [&st] {
             st.cfg.colorWrong = st.cfg.colorCorrect;
         });
         y += h + 10.f;
     }
 
     u.scroll.contentH = (y - origin);
+    if (u.scroll.y <= 0.f || u.scroll.y >= std::max(0.f, u.scroll.contentH - vp.h)) u.scrollVel = 0.f;
     endScroll();
 
     if (u.scroll.contentH > vp.h + 1.f) {
@@ -409,6 +482,8 @@ void resetConfigUi() {
     ConfigUi& u = ui();
     u.hits.clear();
     u.toggleAnim.clear();
+    u.hasFinger = false;
+    u.scrollVel = 0.f;
 }
 
 }  // namespace TypingTestGfx

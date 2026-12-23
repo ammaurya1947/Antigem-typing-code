@@ -151,9 +151,9 @@ void fillPolyFn(const std::vector<SDL_FPoint>& p, const ColorFn& cf, bool aa = t
     SDL_FPoint cen{0, 0};
     for (auto& q : p) { cen.x += q.x; cen.y += q.y; }
     cen.x /= n; cen.y /= n;
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
-    v.reserve(n * 2 + 1);
+    static std::vector<SDL_Vertex> v;
+    static std::vector<int> idx;
+    v.clear(); idx.clear();
     v.push_back({cen, fc(cf(cen.x, cen.y)), {0, 0}});
     for (auto& q : p) v.push_back({q, fc(cf(q.x, q.y)), {0, 0}});
     for (int i = 0; i < n; i++) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % n); }
@@ -187,10 +187,9 @@ void fillRRectG(float x, float y, float w, float h, R4 r, const ColorFn& cf) {
 
 void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
     int n = (int)a.size();
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
-    v.reserve(n * 2);
-    idx.reserve(n * 6);
+    static std::vector<SDL_Vertex> v;
+    static std::vector<int> idx;
+    v.clear(); idx.clear();
     for (auto& q : a) v.push_back({q, fc(ca), {0, 0}});
     for (auto& q : b) v.push_back({q, fc(cb), {0, 0}});
     for (int i = 0; i < n; i++) {
@@ -411,7 +410,7 @@ void drawIcon(int k, float x, float y, float s) {
 // -----------------------------------------------------------------------------
 // Crisp Bundled Inter Text Cache (LearnTypingFonts::FB64)
 // -----------------------------------------------------------------------------
-struct Tex { SDL_Texture* t = nullptr; float w = 0, h = 0; };
+struct Tex { SDL_Texture* t = nullptr; float w = 0, h = 0; uint64_t used = 0; };
 
 enum Wt { WT_REG = 0, WT_MED = 1, WT_SEMI = 2, WT_BOLD = 3 };
 
@@ -421,6 +420,8 @@ struct FontStore {
     std::map<int, TTF_Font*> fonts;
     std::map<int, TTF_Font*> devaFonts;
     std::unordered_map<std::string, Tex> texCache;
+    std::unordered_map<std::string, float> wCache;
+    uint64_t frame = 1;
     SDL_Renderer* boundRen = nullptr;
 };
 
@@ -461,6 +462,7 @@ void clearTextCaches() {
     FontStore& st = fstore();
     for (auto& kv : st.texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     st.texCache.clear();
+    st.wCache.clear();
 }
 
 void dropAllAssets() {
@@ -481,6 +483,11 @@ TTF_Font* fontWt(float sz, int wt) {
     FontStore& st = fstore();
     auto it = st.fonts.find(key);
     if (it != st.fonts.end()) return it->second;
+    if (st.fonts.size() > 96) {
+        clearTextCaches();
+        for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
+        st.fonts.clear();
+    }
 
     TTF_Font* f = nullptr;
     const auto& data = fontBytes(wt);
@@ -506,6 +513,11 @@ TTF_Font* devaFontWt(float sz, int wt) {
     FontStore& st = fstore();
     auto it = st.devaFonts.find(key);
     if (it != st.devaFonts.end()) return it->second;
+    if (st.devaFonts.size() > 48) {
+        clearTextCaches();
+        for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+        st.devaFonts.clear();
+    }
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
     st.devaFonts[key] = df;
     return df;
@@ -518,12 +530,23 @@ float textH(float sz, bool bold = false) {
 
 float textW(const std::string& s, float sz, int wt = WT_REG, float ls = 0.f) {
     if (s.empty()) return 0.f;
-    TTF_Font* f = fontWt(sz, wt);
-    TTF_Font* df = devaFontWt(sz, wt);
-    if (!f && !df) return s.size() * sz * 0.5f;
-    int w = 0, h = 0;
-    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
-    float out = (float)w / g_dens;
+    FontStore& st = fstore();
+    int px = std::max(8, (int)std::lround(sz * g_dens));
+    std::string wk = std::to_string(px) + ":" + std::to_string(wt) + ":" + s;
+    auto wit = st.wCache.find(wk);
+    float out = 0.f;
+    if (wit != st.wCache.end()) {
+        out = wit->second / g_dens;
+    } else {
+        if (st.wCache.size() > 2048) st.wCache.clear();
+        TTF_Font* f = fontWt(sz, wt);
+        TTF_Font* df = devaFontWt(sz, wt);
+        if (!f && !df) return s.size() * sz * 0.5f;
+        int w = 0, h = 0;
+        TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
+        st.wCache.emplace(std::move(wk), (float)w);
+        out = (float)w / g_dens;
+    }
     if (ls > 0.f && s.size() > 1) {
         int cps = 0;
         for (unsigned char c : s) if ((c & 0xC0) != 0x80) ++cps;
@@ -538,12 +561,21 @@ Tex makeTex(const std::string& s, float sz, int wt) {
         clearTextCaches();
         st.boundRen = g_ren;
     }
-    if (st.texCache.size() > 1500) clearTextCaches();
+    if (st.texCache.size() > 1200) {
+        for (auto it = st.texCache.begin(); it != st.texCache.end(); ) {
+            if (it->second.used + 180 < st.frame) {
+                if (it->second.t) SDL_DestroyTexture(it->second.t);
+                it = st.texCache.erase(it);
+            } else ++it;
+        }
+        if (st.texCache.size() > 1500) clearTextCaches();
+    }
     int px = std::max(8, (int)std::lround(sz * g_dens));
     std::string k = std::to_string(px) + ":" + std::to_string(wt) + ":" + s;
     auto it = st.texCache.find(k);
-    if (it != st.texCache.end()) return it->second;
+    if (it != st.texCache.end()) { it->second.used = st.frame; return it->second; }
     Tex tx;
+    tx.used = st.frame;
     TTF_Font* f = fontWt(sz, wt);
     TTF_Font* df = devaFontWt(sz, wt);
     if ((f || df) && !s.empty() && g_ren) {
@@ -1896,9 +1928,9 @@ void handleSelectSub(int si) {
 // -----------------------------------------------------------------------------
 constexpr float TRACK_W = 48.f, TRACK_H = 28.f, THUMB = 24.f;
 
-float toggleRowH(float w, const std::string& sub, bool isLast) {
+float toggleRowH(float w, const std::string& label, const std::string& sub, bool isLast) {
     float gw = w - TRACK_W - 14.f;
-    float gh = textH(13.5f, false);
+    float gh = textWrapped(label, 0, 0, 13.5f, WHITE, gw, 18.f, 4, WT_MED, false);
     if (!sub.empty()) gh += 3.f + textWrapped(sub, 0, 0, 11.f, WHITE, gw, 15.f, 99, WT_REG, false);
     return 22.f + std::max(gh, TRACK_H) + (isLast ? 0.f : 1.f);
 }
@@ -1906,13 +1938,13 @@ float toggleRowH(float w, const std::string& sub, bool isLast) {
 float toggleRow(float x, float y, float w, const std::string& label, const std::string& sub, bool& value,
                 bool isLast) {
     float gw = w - TRACK_W - 14.f;
-    float lh = textH(13.5f, false);
+    float lh = textWrapped(label, 0, 0, 13.5f, WHITE, gw, 18.f, 4, WT_MED, false);
     float sh = sub.empty() ? 0.f : textWrapped(sub, 0, 0, 11.f, WHITE, gw, 15.f, 99, WT_REG, false);
     float gh = lh + (sub.empty() ? 0.f : 3.f + sh);
     float rh = 22.f + std::max(gh, TRACK_H);
 
     float gy = y + 11.f + (rh - 22.f - gh) * 0.5f;
-    drawTextWt(label, x, gy, 13.5f, hex("#162B3D"), WT_MED);
+    textWrapped(label, x, gy, 13.5f, hex("#162B3D"), gw, 18.f, 4, WT_MED, true);
     if (!sub.empty()) textWrapped(sub, x, gy + lh + 3.f, 11.f, MUTED, gw, 15.f, 99, WT_REG, true);
 
     float tx = x + w - TRACK_W, ty = y + (rh - TRACK_H) * 0.5f;
@@ -1923,7 +1955,7 @@ float toggleRow(float x, float y, float w, const std::string& label, const std::
     float thx = tx + 2.f + (TRACK_W - THUMB - 4.f) * t, thy = ty + (TRACK_H - THUMB) * 0.5f;
     softShadow(thx, thy, THUMB, THUMB, THUMB * 0.5f, 4.5f, 0.16f, 1.5f);
     fillRRect(thx, thy, THUMB, THUMB, THUMB * 0.5f, WHITE);
-    if (tapped(x + w - TRACK_W - 10.f, y, TRACK_W + 10.f, rh)) {
+    if (tapped(x + w - TRACK_W - 14.f, y, TRACK_W + 14.f, std::max(44.f, rh))) {
         value = !value;
         syncPublicAndParagraph();
     }
@@ -2225,7 +2257,7 @@ void renderFrame() {
     // ---- 2. Language & Difficulty ----
     {
         y += GAPC;
-        const float padC = 10.f, lblH = 15.f, gapL = 5.f, segH = 30.f, subGap = 8.f;
+        const float padC = 10.f, lblH = 15.f, gapL = 5.f, segH = 38.f, subGap = 8.f;
         const float subH = lblH + gapL + segH;
         const float cardH = padC + subH + subGap + subH + padC;
         float sy = S(y), x0 = CX + PADC, y0 = sy + padC;
@@ -2256,82 +2288,103 @@ void renderFrame() {
     // ---- 3. Exam Details Card (stat tiles + penalty callout + rule sections) ----
     {
         y += GAPC;
-        DescFields f = parseDescriptionFields(localizeDescription(sub.description, st.language));
-        const NaturePill np = naturePill(f.nature);
-
         struct Tile { std::string label, big, unit, sub; SDL_Color tint; };
-        std::vector<Tile> tiles;
-        {
-            SpeedTile sp = parseSpeedTile(f.speed);
-            tiles.push_back({"MIN SPEED", sp.big, sp.unit, sp.sub, hex("#FEF3C7")});
-            std::string kn = leadingNumber(f.keystrokes);
-            tiles.push_back({"KEYSTROKES", kn.empty() ? "-" : kn, "", "", hex("#EEF2F7")});
-            std::string tn = leadingNumber(f.time);
-            tiles.push_back({"TIME", tn.empty() ? "-" : tn, tn.empty() ? "" : "MIN", "", hex("#E0EDF7")});
-            std::string bsBig = !sub.rule.backspaceAllowed ? "Off" : (sub.rule.backspaceWordLock ? "Limited" : "On");
-            std::string bsSub;
-            {
-                static const std::regex re(R"(\(([^)]*)\))");
-                std::smatch m;
-                if (std::regex_search(f.backspace, m, re)) bsSub = trim(m[1].str());
-            }
-            tiles.push_back({"BACKSPACE", bsBig, "", bsSub, hex("#ECF1F6")});
-            std::string hlSub;
-            {
-                static const std::regex re(R"(\(([^)]*)\))");
-                std::smatch m;
-                if (std::regex_search(f.highlight, m, re)) hlSub = trim(m[1].str());
-            }
-            tiles.push_back({"HIGHLIGHT", sub.rule.highlightCurrentWord ? "On" : "Off", "", hlSub, hex("#E9F5EC")});
-        }
-
         struct Sec { int icon; std::string label; std::vector<std::string> items; SDL_Color bg; float h = 0.f; };
-        std::vector<Sec> secs;
-        auto addSec = [&](int ic, const std::string& lbl, std::vector<std::string> items, const char* bg) {
-            if (!items.empty()) secs.push_back({ic, lbl, std::move(items), hex(bg)});
+        struct ParsedDetailsCache {
+            int exIdx = -1, subIdx = -1;
+            std::string lang;
+            float iw = -1.f;
+            DescFields f;
+            NaturePill np;
+            std::vector<Tile> tiles;
+            std::vector<Sec> secs;
+            float secsH = 0.f;
+            bool caution = false;
+            float footH = 0.f;
         };
-        if (!f.accuracy.empty()) addSec(IC_TARGET, "ACCURACY / ERROR LIMIT", splitClauses(f.accuracy), "#F5F8FB");
-        {
-            std::vector<std::string> pen;
-            if (!SR.chip.empty()) pen.push_back("What happens: " + SR.chip);
-            const PenaltyText pt = penaltyText(SR, Lx);
-            for (size_t i = 0; i < pt.formula.size(); i++) pen.push_back(i == 0 ? "Formula: " + pt.formula[i] : pt.formula[i]);
-            if (!pt.simple.empty()) pen.push_back("In simple words: " + pt.simple);
-            for (const auto& c : splitClauses(f.penalty)) pen.push_back(c);
-            addSec(IC_WARNING, "PENALTY", pen, "#FFF7E6");
-        }
-        if (!f.score.empty())    addSec(IC_SCORE, "HOW YOU ARE SCORED", splitClauses(f.score), "#F3F0FF");
-        {
-            std::vector<std::string> scr;
-            if (!f.backspace.empty()) scr.push_back("Backspace: " + f.backspace);
-            if (!f.highlight.empty()) {
-                auto hs = splitClauses(f.highlight);
-                for (size_t i = 0; i < hs.size(); i++) scr.push_back(i == 0 ? "Highlighting: " + hs[i] : hs[i]);
+        static ParsedDetailsCache dcache;
+        const std::string footTxt = "Items marked reported / not published could not be confirmed from an official notice. Check the latest official advertisement before the exam.";
+        if (dcache.exIdx != st.examIdx || dcache.subIdx != st.subIdx || dcache.lang != st.language || std::fabs(dcache.iw - IW) > 0.5f) {
+            dcache.exIdx = st.examIdx; dcache.subIdx = st.subIdx; dcache.lang = st.language; dcache.iw = IW;
+            dcache.f = parseDescriptionFields(localizeDescription(sub.description, st.language));
+            const DescFields& f = dcache.f;
+            dcache.np = naturePill(f.nature);
+            dcache.tiles.clear();
+            {
+                SpeedTile sp = parseSpeedTile(f.speed);
+                dcache.tiles.push_back({"MIN SPEED", sp.big, sp.unit, sp.sub, hex("#FEF3C7")});
+                std::string kn = leadingNumber(f.keystrokes);
+                dcache.tiles.push_back({"KEYSTROKES", kn.empty() ? "-" : kn, "", "", hex("#EEF2F7")});
+                std::string tn = leadingNumber(f.time);
+                dcache.tiles.push_back({"TIME", tn.empty() ? "-" : tn, tn.empty() ? "" : "MIN", "", hex("#E0EDF7")});
+                std::string bsBig = !sub.rule.backspaceAllowed ? "Off" : (sub.rule.backspaceWordLock ? "Limited" : "On");
+                std::string bsSub;
+                {
+                    static const std::regex re(R"(\(([^)]*)\))");
+                    std::smatch m;
+                    if (std::regex_search(f.backspace, m, re)) bsSub = trim(m[1].str());
+                }
+                dcache.tiles.push_back({"BACKSPACE", bsBig, "", bsSub, hex("#ECF1F6")});
+                std::string hlSub;
+                {
+                    static const std::regex re(R"(\(([^)]*)\))");
+                    std::smatch m;
+                    if (std::regex_search(f.highlight, m, re)) hlSub = trim(m[1].str());
+                }
+                dcache.tiles.push_back({"HIGHLIGHT", sub.rule.highlightCurrentWord ? "On" : "Off", "", hlSub, hex("#E9F5EC")});
             }
-            addSec(IC_KEYBOARD, "TEST SCREEN RULES", scr, "#F5F8FB");
-        }
-        if (!f.nature.empty()) addSec(IC_CHART, "EXAM TYPE", {f.nature}, "#EAF4FC");
+            dcache.secs.clear();
+            auto addSec = [&](int ic, const std::string& lbl, std::vector<std::string> items, const char* bg) {
+                if (!items.empty()) dcache.secs.push_back({ic, lbl, std::move(items), hex(bg)});
+            };
+            if (!f.accuracy.empty()) addSec(IC_TARGET, "ACCURACY / ERROR LIMIT", splitClauses(f.accuracy), "#F5F8FB");
+            {
+                std::vector<std::string> pen;
+                if (!SR.chip.empty()) pen.push_back("What happens: " + SR.chip);
+                const PenaltyText pt = penaltyText(SR, Lx);
+                for (size_t i = 0; i < pt.formula.size(); i++) pen.push_back(i == 0 ? "Formula: " + pt.formula[i] : pt.formula[i]);
+                if (!pt.simple.empty()) pen.push_back("In simple words: " + pt.simple);
+                for (const auto& c : splitClauses(f.penalty)) pen.push_back(c);
+                addSec(IC_WARNING, "PENALTY", pen, "#FFF7E6");
+            }
+            if (!f.score.empty())    addSec(IC_SCORE, "HOW YOU ARE SCORED", splitClauses(f.score), "#F3F0FF");
+            {
+                std::vector<std::string> scr;
+                if (!f.backspace.empty()) scr.push_back("Backspace: " + f.backspace);
+                if (!f.highlight.empty()) {
+                    auto hs = splitClauses(f.highlight);
+                    for (size_t i = 0; i < hs.size(); i++) scr.push_back(i == 0 ? "Highlighting: " + hs[i] : hs[i]);
+                }
+                addSec(IC_KEYBOARD, "TEST SCREEN RULES", scr, "#F5F8FB");
+            }
+            if (!f.nature.empty()) addSec(IC_CHART, "EXAM TYPE", {f.nature}, "#EAF4FC");
 
-        const float secPad = 11.f, secHdr = 16.f, secGap = 8.f;
-        float secsH = 0.f;
-        for (auto& s : secs) {
-            s.h = secPad + secHdr + 7.f + bulletList(s.items, 0.f, 0.f, IW - 2.f * secPad, VALC, false) + secPad;
-            secsH += s.h + secGap;
+            const float secPad = 11.f, secHdr = 16.f, secGap = 8.f;
+            dcache.secsH = 0.f;
+            for (auto& s : dcache.secs) {
+                s.h = secPad + secHdr + 7.f + bulletList(s.items, 0.f, 0.f, IW - 2.f * secPad, VALC, false) + secPad;
+                dcache.secsH += s.h + secGap;
+            }
+            dcache.caution = descriptionNeedsCaution(sub.description);
+            dcache.footH = dcache.caution ? textWrapped(footTxt, 0.f, 0.f, 10.5f, WHITE, IW - 22.f, 14.5f, 6, WT_REG, false) : 0.f;
         }
+        const NaturePill& np = dcache.np;
+        const auto& tiles = dcache.tiles;
+        const auto& secs = dcache.secs;
+        const float secPad = 11.f, secHdr = 16.f, secGap = 8.f;
+        const float secsH = dcache.secsH;
+        const bool caution = dcache.caution;
+        const float footH = dcache.footH;
+        const float cautionH = caution ? 10.f + footH + 10.f : 0.f;
 
         const float hH = 10.f + textH(10.f, true) + 2.f + textH(16.5f, true) + 10.f;
-        const float tileH = 68.f, tileGap = 6.f;
+        const float tileH = 74.f, tileGap = 6.f;
         const int tileCount = (int)tiles.size();
         int tileCols = 5;
         if ((IW - 4.f * tileGap) / 5.f < 63.f) tileCols = 3;
         const float tileW = (IW - (tileCols - 1) * tileGap) / tileCols;
         const int tileRows = (tileCount + tileCols - 1) / tileCols;
         const float tilesH = tileRows * tileH + (tileRows - 1) * tileGap;
-
-        const bool caution = descriptionNeedsCaution(sub.description);
-        const std::string footTxt = "Items marked reported / not published could not be confirmed from an official notice. Check the latest official advertisement before the exam.";
-        const float footH = caution ? textWrapped(footTxt, 0.f, 0.f, 10.5f, WHITE, IW - 22.f, 14.5f, 6, WT_REG, false) : 0.f;
-        const float cautionH = caution ? 10.f + footH + 10.f : 0.f;
 
         const float cardH = hH + 12.f + tilesH + 10.f + secsH + (caution ? cautionH + 2.f : 0.f) + 4.f;
 
@@ -2366,12 +2419,12 @@ void renderFrame() {
             fillRRect(tx, ty, tileW, tileH, 12.f, tl.tint);
             ringRRect(tx, ty, tileW, tileH, 12.f, 1.f, rgba(18, 50, 74, 0.07f));
             float cxm = tx + tileW * 0.5f;
-            drawTextCxWt(fitText(tl.label, 8.5f, tileW - 4.f, WT_SEMI), cxm, ty + 8.f, 8.5f, INK2, WT_SEMI);
+            drawTextCxWt(fitText(tl.label, 8.5f, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, 8.5f, INK2, WT_SEMI);
             std::string big = fitText(tl.big, 16.f, tileW - 8.f, WT_BOLD);
             float bw = textW(big, 16.f, WT_BOLD), uw = tl.unit.empty() ? 0.f : textW(tl.unit, 8.5f, WT_SEMI);
             float total = bw + (uw > 0.f ? 3.f + uw : 0.f);
             if (total > tileW - 6.f) { uw = 0.f; total = bw; }
-            float bx = cxm - total * 0.5f, by = ty + 8.f + textH(8.5f, true) + 4.f;
+            float bx = cxm - total * 0.5f, by = ty + 6.f + textH(8.5f, true) + 2.f;
             drawTextWt(big, bx, by, 16.f, INK, WT_BOLD);
             if (uw > 0.f) drawTextWt(tl.unit, bx + bw + 3.f, by + textH(16.f, true) - textH(8.5f, true) - 2.f, 8.5f, INK2, WT_SEMI);
             if (!tl.sub.empty()) {
@@ -2476,13 +2529,18 @@ void renderFrame() {
             const int rows = (n + perRow - 1) / perRow;
             const float cw = (IW - gap * (perRow - 1)) / perRow;
             const float gridH = rows * chipH + (rows - 1) * gap;
-            const float noteH = custom ? 34.f : 0.f;
+            const std::string noteMsg = "Custom time. Speed limits in the rule above are written for " + std::to_string(offMin) + " min.";
+            const float rbW = 64.f, rbH = 30.f;
+            const float noteTxtH = custom ? textWrapped(noteMsg, 0.f, 0.f, 10.5f, INK, IW - 24.f - rbW - 8.f, 15.f, 4, WT_MED, false) : 0.f;
+            const float noteH = custom ? std::max(38.f, noteTxtH + 10.f) : 0.f;
             const float cardH = PADC + 18.f + 10.f + gridH + (custom ? 10.f + noteH : 0.f) + PADC;
             float sy = S(y) + slide, y0 = sy + PADC;
             card(sy, cardH);
             cardLabel(x0, y0, IC_TIMER, "TIME DURATION");
             const std::string offTxt = "Official: " + std::to_string(offMin) + " min";
-            drawTextWt(offTxt, x0 + IW - textW(offTxt, 10.5f, WT_SEMI), y0 + (18.f - textH(10.5f, true)) * 0.5f, 10.5f, hex("#22A559"), WT_SEMI);
+            float offMax = std::max(60.f, IW - textW("TIME DURATION", 10.5f, WT_BOLD, 0.85f) - 34.f);
+            std::string offShown = fitText(offTxt, 10.5f, offMax, WT_SEMI);
+            drawTextWt(offShown, x0 + IW - textW(offShown, 10.5f, WT_SEMI), y0 + (18.f - textH(10.5f, true)) * 0.5f, 10.5f, hex("#22A559"), WT_SEMI);
             float gy = y0 + 18.f + 10.f;
             for (int i = 0; i < n; i++) {
                 int r = i / perRow, c = i % perRow;
@@ -2506,13 +2564,12 @@ void renderFrame() {
             if (custom) {
                 float ny = gy + gridH + 10.f;
                 fillRRect(x0, ny, IW, noteH, 12.f, hex("#FFF4DB"));
-                const float rbW = 58.f, rbH = 24.f, rbX = x0 + IW - rbW - 8.f, rbY = ny + (noteH - rbH) * 0.5f;
-                textWrapped("Custom time. Speed limits in the rule above are written for " + std::to_string(offMin) + " min.",
-                            x0 + 10.f, ny + (noteH - 30.f) * 0.5f, 10.5f, hex("#7A5200"), IW - 20.f - rbW - 8.f, 15.f, 2, WT_MED, true);
-                bool pr = pressedIn(rbX, rbY, rbW, rbH);
+                const float rbX = x0 + IW - rbW - 8.f, rbY = ny + (noteH - rbH) * 0.5f;
+                textWrapped(noteMsg, x0 + 10.f, ny + (noteH - noteTxtH) * 0.5f, 10.5f, hex("#7A5200"), IW - 24.f - rbW - 8.f, 15.f, 4, WT_MED, true);
+                bool pr = pressedIn(rbX - 4.f, rbY - 6.f, rbW + 8.f, std::max(42.f, rbH + 12.f));
                 fillRRect(rbX, rbY, rbW, rbH, rbH * 0.5f, pr ? BTN2 : BTN1);
                 drawTextCxWt("Reset", rbX + rbW * 0.5f, rbY + (rbH - textH(11.f, true)) * 0.5f, 11.f, WHITE, WT_SEMI);
-                if (tapped(rbX, rbY, rbW, rbH)) { st.duration = offMin; syncPublicAndParagraph(); }
+                if (tapped(rbX - 4.f, rbY - 6.f, rbW + 8.f, std::max(42.f, rbH + 12.f))) { st.duration = offMin; syncPublicAndParagraph(); }
             }
             y += cardH;
         }
@@ -2524,7 +2581,7 @@ void renderFrame() {
                               : (sub.rule.backspaceWordLock ? "Official test: only the current word can be edited"
                                                             : "Official test: Backspace is allowed");
             if (st.useBackspace != sub.rule.backspaceAllowed) bsSub += " (you changed this)";
-            const float rowH = toggleRowH(IW, bsSub, true);
+            const float rowH = toggleRowH(IW, "Use Backspace", bsSub, true);
             const float cardH = PADC + 18.f + 4.f + rowH + 4.f;
             float sy = S(y) + slide, y0 = sy + PADC;
             card(sy, cardH);
@@ -2540,7 +2597,9 @@ void renderFrame() {
                                    (sub.rule.highlightCurrentWord ? "highlighting on" : "no highlighting");
             const std::string s2 = "Turns the word red as soon as a letter is wrong";
             const std::string s3 = "Shows green / red on words after you finish them";
-            const float rowsH = toggleRowH(IW, s1, false) + toggleRowH(IW, s2, false) + toggleRowH(IW, s3, true);
+            const float rowsH = toggleRowH(IW, "Highlight current word", s1, false) +
+                                toggleRowH(IW, "Highlight wrong word (while typing)", s2, false) +
+                                toggleRowH(IW, "Highlight correct/wrong word (typed)", s3, true);
             const float cardH = PADC + 18.f + 4.f + rowsH + 4.f;
             float sy = S(y) + slide, y0 = sy + PADC;
             card(sy, cardH);
@@ -2706,12 +2765,22 @@ Result evaluate(const Attempt& a) {
 
 namespace Embed {
 
+static float computeExamDens(int pw, int ph) {
+    float d = std::clamp((float)pw / 430.f, 0.72f, 3.0f);
+    if (pw > ph) {
+        d = std::clamp(std::min((float)pw / 430.f, (float)ph / 560.f), 0.72f, 2.5f);
+    }
+    return std::round(d * 20.f) / 20.f;
+}
+static SDL_FingerID g_examFingerId = 0;
+static bool g_examTouchActive = false;
+
 void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph, const std::string& playerName) {
     g_win = win;
     g_ren = ren;
     if (!playerName.empty()) g_playerName = playerName;
     if (pw > 0 && ph > 0) {
-        g_dens = std::clamp((float)pw / 430.f, 0.72f, 3.0f);
+        g_dens = computeExamDens(pw, ph);
         g_W = (float)pw / g_dens;
         g_H = (float)ph / g_dens;
     }
@@ -2719,6 +2788,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph, const std::string&
     g_mouseDown = false;
     g_dragging = false;
     g_click = false;
+    g_examTouchActive = false;
     g_scrollVel = 0.f;
     st.scrollY = 0.f;
     st.modalScroll = 0.f;
@@ -2733,6 +2803,7 @@ void close() {
     g_mouseDown = false;
     g_dragging = false;
     g_click = false;
+    g_examTouchActive = false;
     if (TypingTestSetup::isOpen() && TypingTestSetup::state().source == "exam") {
         TypingTestSetup::close();
     }
@@ -2743,11 +2814,11 @@ bool isOpen() { return g_open; }
 void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph) {
     if (!g_open) return;
     if (pw > 0 && ph > 0) {
-        g_dens = std::clamp((float)pw / 430.f, 0.72f, 3.0f);
+        g_dens = computeExamDens(pw, ph);
         g_W = (float)pw / g_dens;
         g_H = (float)ph / g_dens;
     }
-    if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) {
+    if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION || e.type == SDL_EVENT_FINGER_CANCELED) {
         g_seenFinger = true;
     }
     if (g_seenFinger &&
@@ -2772,7 +2843,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             }
             break;
         case SDL_EVENT_FINGER_DOWN:
-            if (inside) {
+            if (inside && !g_examTouchActive) {
+                g_examTouchActive = true; g_examFingerId = e.tfinger.fingerID;
                 g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_dragDY = 0.f;
                 g_mx = g_downX = px; g_my = g_downY = py;
             }
@@ -2788,14 +2860,30 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             break;
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
+            if (g_examTouchActive && e.tfinger.fingerID != g_examFingerId) break;
+            g_examTouchActive = false;
             g_mx = px; g_my = py;
             if (e.type == SDL_EVENT_FINGER_UP && g_mouseDown && !g_dragging && inside) {
                 g_click = true; g_clickX = px; g_clickY = py;
             }
+            g_mx = -1e4f; g_my = -1e4f;
             g_mouseDown = false; g_dragging = false;
             break;
-        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_MOUSE_MOTION: {
+            float prevY = g_my;
+            g_mx = px; g_my = py;
+            if (g_mouseDown) {
+                if (!g_dragging && std::hypot(px - g_downX, py - g_downY) > 7.f) g_dragging = true;
+                if (g_dragging) {
+                    float dy = py - prevY;
+                    (st.modalVisible ? st.modalScroll : st.scrollY) -= dy;
+                    g_dragDY += dy;
+                }
+            }
+            break;
+        }
         case SDL_EVENT_FINGER_MOTION: {
+            if (g_examTouchActive && e.tfinger.fingerID != g_examFingerId) break;
             float prevY = g_my;
             g_mx = px; g_my = py;
             if (g_mouseDown) {
@@ -2810,7 +2898,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
         }
         case SDL_EVENT_MOUSE_WHEEL:
             if (inside) {
-                (st.modalVisible ? st.modalScroll : st.scrollY) -= e.wheel.y * 44.f;
+                float wy = e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f);
+                (st.modalVisible ? st.modalScroll : st.scrollY) -= wy * 44.f;
                 g_scrollVel = 0.f;
             }
             break;
@@ -2822,9 +2911,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int pw, int ph) {
     if (!g_open || !ren) return false;
     g_ren = ren;
     g_dt = std::clamp(dt, 0.0005f, 0.05f);
+    fstore().frame++;
 
     if (pw > 0 && ph > 0) {
-        g_dens = std::clamp((float)pw / 430.f, 0.72f, 3.0f);
+        g_dens = computeExamDens(pw, ph);
         g_W = (float)pw / g_dens;
         g_H = (float)ph / g_dens;
     }

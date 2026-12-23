@@ -750,12 +750,16 @@ static TTF_Font* getDevaFallback(bool bold, int px) {
     if (it != gFbFonts.end()) return it->second;
     const auto& dbytes = fontBytes(bold ? 10 : 9);
     TTF_Font* fb = nullptr;
+    bool fromBoldFace = false;
     if (!dbytes.empty()) {
-        if (SDL_IOStream* io = SDL_IOFromConstMem(dbytes.data(), dbytes.size()))
+        if (SDL_IOStream* io = SDL_IOFromConstMem(dbytes.data(), dbytes.size())) {
             fb = TTF_OpenFontIO(io, true, (float)px);
+            if (fb && bold) fromBoldFace = true;
+        }
     }
     if (!fb) {
-        const char* cands[] = {
+        static int sDevaIdx = -2;
+        static const char* cands[] = {
             "/system/fonts/NotoSansDevanagari-VF.ttf",
             "/system/fonts/NotoSansDevanagari-Regular.ttf",
             "/system/fonts/NotoSansDevanagariUI-Regular.ttf",
@@ -765,15 +769,17 @@ static TTF_Font* getDevaFallback(bool bold, int px) {
             "/Library/Fonts/Devanagari Sangam MN.ttc",
             "/System/Library/Fonts/Kohinoor.ttc",
         };
-        for (const char* p : cands) {
-            if (!fileExists(p)) continue;
-            fb = TTF_OpenFont(p, (float)px);
-            if (fb) break;
+        if (sDevaIdx == -2) {
+            sDevaIdx = -1;
+            for (int i = 0; i < (int)(sizeof(cands) / sizeof(cands[0])); ++i) {
+                if (fileExists(cands[i])) { sDevaIdx = i; break; }
+            }
         }
+        if (sDevaIdx >= 0) fb = TTF_OpenFont(cands[sDevaIdx], (float)px);
     }
     if (fb) {
         TTF_SetFontHinting(fb, TTF_HINTING_LIGHT);
-        if (bold) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
+        if (bold && !fromBoldFace) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
     }
     gFbFonts[fkey] = fb;
     return fb;
@@ -803,30 +809,38 @@ static TexEntry* getTex(int kind, float size, const std::string& s) {
     int px = fpx(size);
     std::string key = tkey(kind, px, s);
     auto it = gTex.find(key);
-    if (it != gTex.end()) { it->second.used = gFrame; return &it->second; }
+    if (it != gTex.end()) {
+        it->second.used = gFrame;
+        return it->second.tex ? &it->second : nullptr;
+    }
+    TexEntry e;
+    e.used = gFrame;
     TTF_Font* f = getFont(kind, px);
     TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
-    if (!f && !df) return nullptr;
-    SDL_Color white = {255, 255, 255, 255};
-    SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), white);
-    if (!sf) return nullptr;
-    TexEntry e;
-    e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
-    e.w = sf->w; e.h = sf->h; e.used = gFrame;
-    SDL_DestroySurface(sf);
-    if (!e.tex) return nullptr;
-    SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
-    return &(gTex[key] = e);
+    if (f || df) {
+        SDL_Color white = {255, 255, 255, 255};
+        SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), white);
+        if (sf) {
+            e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
+            e.w = sf->w; e.h = sf->h;
+            SDL_DestroySurface(sf);
+            if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+        }
+    }
+    auto ins = gTex.emplace(std::move(key), e).first;
+    return ins->second.tex ? &ins->second : nullptr;
 }
 static void flushSprites(bool all);          // defined with the card renderer
 static void flushTextCaches(bool all) {
     flushSprites(all);
     for (auto it = gTex.begin(); it != gTex.end();) {
-        if (all || it->second.used + 240 < gFrame) { SDL_DestroyTexture(it->second.tex); it = gTex.erase(it); }
-        else ++it;
+        if (all || it->second.used + 240 < gFrame) {
+            if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+            it = gTex.erase(it);
+        } else ++it;
     }
+    if (all || gMeasure.size() > 2048) gMeasure.clear();
     if (all || gFonts.size() > 160) {
-        if (all) { gMeasure.clear(); }
         for (auto& kv : gFonts) if (kv.second) TTF_CloseFont(kv.second);
         gFonts.clear();
         for (auto& kv : gFbFonts) if (kv.second) TTF_CloseFont(kv.second);
@@ -840,18 +854,20 @@ static float tw(int kind, float size, const std::string& s) {
     std::string key = tkey(kind, px, s);
     auto it = gMeasure.find(key);
     if (it == gMeasure.end()) {
+        if (gMeasure.size() > 2048) gMeasure.clear();
         int w = 0, h = 0;
         TTF_Font* f = getFont(kind, px);
         TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
         if (f || df) TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
-        it = gMeasure.emplace(key, std::make_pair(w, h)).first;
+        it = gMeasure.emplace(std::move(key), std::make_pair(w, h)).first;
     }
     return it->second.first / G.sc;
 }
 // draw text; (x, cy) = anchor x and vertical centre. anchor 0=left 1=centre 2=right. returns width (dp)
 static float text(int kind, float size, const std::string& s, float x, float cy, Col c, int anchor = 0, float scaleY = 1.f, float scaleX = 1.f) {
+    if (s.empty() || scaleY < 0.02f || c.a * G.alpha < 0.003f) return 0;
     TexEntry* t = getTex(kind, size, s);
-    if (!t || scaleY < 0.02f) return 0;
+    if (!t) return 0;
     float wdp = t->w / G.sc;
     float x0 = x - wdp * scaleX * 0.5f * anchor;
     SDL_FRect d;
@@ -954,15 +970,16 @@ static const int kCountryCount = (int)(sizeof(kCountries) / sizeof(kCountries[0]
 static int indiaIndex() { for (int i = 0; i < kCountryCount; i++) if (std::string(kCountries[i].iso) == "IN") return i; return 0; }
 
 // ---- small text helpers -----------------------------------------------------
-static float twRaw(int kind, float size, const std::string& s) {      // uncached measure (for live-edited text)
-    if (s.empty()) return 0;
-    int px = fpx(size);
-    TTF_Font* f = getFont(kind, px);
-    TTF_Font* df = getDevaFallback(kind == F_SANS_B || kind == F_MONO_B, px);
-    if (!f && !df) return 0;
-    int w = 0, h = 0;
-    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
-    return w / G.sc;
+static float twRaw(int kind, float size, const std::string& s) {
+    return tw(kind, size, s);
+}
+static uint32_t decodeCpAt(const std::string& str, int j, int pe) {
+    unsigned char c = (unsigned char)str[j];
+    if (c < 0x80) return c;
+    if ((c & 0xE0) == 0xC0 && j + 1 < pe) return ((c & 0x1Fu) << 6) | (str[j + 1] & 0x3Fu);
+    if ((c & 0xF0) == 0xE0 && j + 2 < pe) return ((c & 0x0Fu) << 12) | ((str[j + 1] & 0x3Fu) << 6) | (str[j + 2] & 0x3Fu);
+    if ((c & 0xF8) == 0xF0 && j + 3 < pe) return ((c & 0x07u) << 18) | ((str[j + 1] & 0x3Fu) << 12) | ((str[j + 2] & 0x3Fu) << 6) | (str[j + 3] & 0x3Fu);
+    return 0xFFFDu;
 }
 struct LineSpan { int s, e; };                       // byte range [s,e); a hard '\n' belongs to the end of its line
 static std::vector<LineSpan> wrapSpans(int kind, float size, const std::string& str, float maxW) {
@@ -975,12 +992,12 @@ static std::vector<LineSpan> wrapSpans(int kind, float size, const std::string& 
             int j = i + 1; while (j < pe && (str[j] & 0xC0) == 0x80) j++;
             // Keep Devanagari combining marks / matras attached to their base syllable when mid-word wrapping.
             while (j < pe) {
-                auto cps = HindiKeymap::utf8Decode(str.substr(j, std::min(pe - j, 4)));
-                if (cps.empty() || !HindiKeymap::isCombiningDeva(cps[0])) break;
+                uint32_t cp = decodeCpAt(str, j, pe);
+                if (!HindiKeymap::isCombiningDeva(cp)) break;
                 j++; while (j < pe && (str[j] & 0xC0) == 0x80) j++;
             }
             if (str[i] == ' ') lastBreak = j;
-            if (twRaw(kind, size, str.substr(a, j - a)) > maxW && j - a > 1) {
+            if (tw(kind, size, str.substr(a, j - a)) > maxW && j - a > 1) {
                 int brk = (lastBreak > a) ? lastBreak : i;
                 if (brk <= a) brk = j;
                 out.push_back({a, brk}); a = brk; lastBreak = -1; i = brk; continue;
@@ -1059,10 +1076,10 @@ static std::string jsonEsc(const std::string& s) {
 // ---- text field engine (caret, paste, soft-wrap, IME via SDL text input) ----------
 struct Field {
     std::string s; int caret = 0, maxLen = 0; bool multi = false, digits = false;
-    float hscroll = 0, blink = 0;
+    float hscroll = 0, vscroll = 0, blink = 0;
     // wrap cache (multiline)
     std::vector<LineSpan> spans; std::string spanTxt; float spanW = -1;
-    void setText(const std::string& t) { s = t; caret = (int)s.size(); hscroll = 0; blink = 0; spanW = -1; }
+    void setText(const std::string& t) { s = t; caret = (int)s.size(); hscroll = 0; vscroll = 0; blink = 0; spanW = -1; }
     void insert(const std::string& in) {
         std::string t;
         for (char ch : in) {
@@ -1386,8 +1403,28 @@ struct App {
     uint64_t fbGen = 0;
     std::vector<float> msgHv, msgPr;
     std::vector<InboxMsg> localFeedbacks;
+    const std::vector<BadgeEval>& evaluateBadgesCached();
+    SDL_FingerID midFingerId = 0, rightFingerId = 0;
+    bool midTouchActive = false, rightTouchActive = false;
     std::vector<InboxMsg> inbox;
 } A;
+
+static std::vector<BadgeEval> gCachedBadges;
+static int gBadgeSig[11] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+static const std::vector<BadgeEval>& evaluateBadgesCached() {
+    int sig[11] = {PD.tests, PD.bestWpm, PD.accuracy, PD.streak, PD.level,
+                   PD.week[0], PD.week[1], PD.week[2], PD.week[3], PD.week[4], PD.week[5]};
+    bool same = true;
+    for (int i = 0; i < 11; ++i) if (sig[i] != gBadgeSig[i]) { same = false; break; }
+    static int gW6 = -1;
+    if (gW6 != PD.week[6]) same = false;
+    if (!same || gCachedBadges.empty()) {
+        for (int i = 0; i < 11; ++i) gBadgeSig[i] = sig[i];
+        gW6 = PD.week[6];
+        gCachedBadges = evaluateBadges();
+    }
+    return gCachedBadges;
+}
 
 // ============================================================================
 // 6. LAYOUT ENGINE  (single-screen Profile mid + modular Right Panel layouts)
@@ -1467,45 +1504,55 @@ static void layoutBase() {
     L.top = {0, 0, W, L.topH};
     L.scrollR = {0, L.topH, W, H - L.topH};
     const R& sr = L.scrollR;
-    setW(W_BACK, {24.f, 14.f, 33.f, 33.f}, true);
-    setW(W_GEAR, {W - 24.f - 33.f, 14.f, 33.f, 33.f}, true);
+    setW(W_BACK, {18.f, 8.f, 44.f, 44.f}, true);
+    setW(W_GEAR, {W - 18.f - 44.f, 8.f, 44.f, 44.f}, true);
 
-    const float mg = W >= 440.f ? 24.f : 16.f, gap = 13.5f;
+    const float mg = W >= 440.f ? 24.f : 14.f, gap = 13.5f;
     float inner = std::min(W - 2 * mg, 560.f), cx0 = (W - inner) / 2;
     float sp = A.mainSc.snapped();
     float y = L.topH - sp;
 
     // 1. Hero (no card): avatar ring + crown, USER NAME label, big name + pencil, Edit Profile pill
-    L.heroCard = {cx0, y, inner, 96.f};
-    L.avCx = cx0 + 58.5f;
+    const bool narrowHero = inner < 390.f;
+    const float heroH = (narrowHero && A.editing) ? 132.f : 96.f;
+    L.heroCard = {cx0, y, inner, heroH};
+    L.avCx = cx0 + (narrowHero ? 48.f : 58.5f);
     L.avCy = y + 48.6f;
     setWC(W_AVATAR, {L.avCx - 34.f, L.avCy - 34.f, 68.f, 68.f}, true, sr);
 
-    float rx0 = cx0 + 123.f, right = cx0 + inner;
-    float epw = tw(F_SANS_B, 12.5f, "Edit Profile") + 54.f;
-    L.editChip = {right - epw, y + 32.8f, epw, 33.4f};
-    L.nameSave = {right - 84.f, y + 38.f, 84.f, 36.f};
-    L.nameField = {rx0, y + 38.f, std::max(80.f, (right - 84.f - 10.f) - rx0), 36.f};
-    float nameMax = std::max(60.f, L.editChip.x - rx0 - 58.f);
-    L.nameShown = ellipsize(F_SANS_B, 30.f, A.userName.empty() ? "User" : A.userName, nameMax);
-    L.nameDrawW = tw(F_SANS_B, 30.f, L.nameShown);
-    setWC(W_EDITNAME, R{rx0 + L.nameDrawW + 12.f, y + 53.7f - 13.f, 26.f, 26.f}, !A.editing, sr);
-    setWC(W_EDIT, L.editChip, !A.editing, sr);
+    float rx0 = cx0 + (narrowHero ? 98.f : 123.f), right = cx0 + inner;
+    const char* editLbl = narrowHero ? "Edit" : "Edit Profile";
+    float epw = tw(F_SANS_B, 12.5f, editLbl) + (narrowHero ? 40.f : 54.f);
+    L.editChip = {right - epw, y + 32.8f, epw, 34.f};
+    if (narrowHero && A.editing) {
+        L.nameSave = {right - 80.f, y + 88.f, 80.f, 38.f};
+        L.nameField = {cx0, y + 88.f, std::max(100.f, (right - 80.f - 10.f) - cx0), 38.f};
+    } else {
+        L.nameSave = {right - 84.f, y + 38.f, 84.f, 36.f};
+        L.nameField = {rx0, y + 38.f, std::max(80.f, (right - 84.f - 10.f) - rx0), 36.f};
+    }
+    float nameSz = narrowHero ? 23.f : 30.f;
+    float nameMax = std::max(44.f, L.editChip.x - rx0 - 44.f);
+    L.nameShown = ellipsize(F_SANS_B, nameSz, A.userName.empty() ? "User" : A.userName, nameMax);
+    L.nameDrawW = tw(F_SANS_B, nameSz, L.nameShown);
+    setWC(W_EDITNAME, R{rx0 + L.nameDrawW + 8.f, y + 53.7f - 20.f, 40.f, 40.f}, !A.editing, sr);
+    setWC(W_EDIT, R{L.editChip.x - 4.f, L.editChip.y - 5.f, L.editChip.w + 8.f, 44.f}, !A.editing, sr);
     setWC(W_NAMEFIELD, L.nameField, A.editing, sr);
-    setWC(W_SAVE, L.nameSave, A.editing, sr);
-    y += 96.f;
+    setWC(W_SAVE, R{L.nameSave.x - 2.f, L.nameSave.y - 4.f, L.nameSave.w + 4.f, 44.f}, A.editing, sr);
+    y += heroH;
 
     // 2. Level & XP strip
     L.levelCard = {cx0, y, inner, 43.f};
     y += 43.f + gap;
 
     // 3. Three stat cards
-    float sw = (inner - 22.f) / 3.f;
+    float statGap = narrowHero ? 8.f : 11.f;
+    float sw = (inner - 2.f * statGap) / 3.f;
     for (int i = 0; i < 3; i++) {
-        L.stat[i] = {cx0 + i * (sw + 11.f), y, sw, 63.f};
+        L.stat[i] = {cx0 + i * (sw + statGap), y, sw, narrowHero ? 68.f : 63.f};
         setWC(W_STAT0 + i, L.stat[i], true, sr);
     }
-    y += 63.f + gap;
+    y += (narrowHero ? 68.f : 63.f) + gap;
 
     // 4. This Week
     L.actCard = {cx0, y, inner, 91.f};
@@ -1514,23 +1561,23 @@ static void layoutBase() {
     // 5. Badges: 3 tiles + View All
     L.achCard = {cx0, y, inner, 98.f};
     float vaw = tw(F_SANS_B, 12.5f, "View All") + 23.f;
-    L.badgesAllBtn = {L.achCard.right() - 16.f - vaw + 2.f, y + 3.f, vaw + 10.f, 26.f};
+    L.badgesAllBtn = {L.achCard.right() - 16.f - vaw + 2.f, y - 3.f, vaw + 12.f, 40.f};
     setWC(W_BADGES_ALL, L.badgesAllBtn, true, sr);
-    auto allB = evaluateBadges();
-    selectSpotlightBadges(allB, L.achBadgeIdx, L.unlockedTotal, L.continueTotal);
+    const auto& allB = evaluateBadgesCached();
     pickTrio(allB, L.achBadgeIdx);
-    float tileW = (inner - 40.f) / 3.f;
+    float tileGap = narrowHero ? 7.f : 10.f;
+    float tileW = (inner - 20.f - 2.f * tileGap) / 3.f;
     for (int i = 0; i < 3; i++) {
-        L.ach[i] = {cx0 + 10.f + i * (tileW + 10.f), y + 33.3f, tileW, 57.5f};
+        L.ach[i] = {cx0 + 10.f + i * (tileW + tileGap), y + 33.3f, tileW, 57.5f};
         setWC(W_ACH0 + i, L.ach[i], true, sr);
     }
     y += 98.f + gap;
 
     // 6. Navigation card (Messages, Send feedback, Privacy policy)
-    L.supCard = {cx0, y, inner, 114.f};
+    L.supCard = {cx0, y, inner, 132.f};
     const int sup[3] = {W_MSG, W_FB, W_PRIV};
-    for (int i = 0; i < 3; i++) setWC(sup[i], R{cx0, y + 3.f + i * 36.f, inner, 36.f}, true, sr);
-    y += 114.f;
+    for (int i = 0; i < 3; i++) setWC(sup[i], R{cx0, y + 3.f + i * 42.f, inner, 42.f}, true, sr);
+    y += 132.f;
 
     L.contentH = (y + sp) + 18.f - L.topH;
     L.scrollMax = std::max(0.f, L.contentH - sr.h);
@@ -1564,8 +1611,9 @@ static void popClip() { if (!gClips.empty()) gClips.pop_back(); applyClip(); }
 // size has been stable for two frames, so animating heights never thrash the cache.
 static void drawCardDirect(const R& r, float rad, int kind, const Col* tint) {
     const Col acc = palette(sat(A.modeT)).accent;
-    if (kind == 1) { glowRR(r.x, r.y + 8, r.w, r.h, rad, 34.f, rgba(0, 0, 0, 1), 0.44f); glowRR(r, rad, 10.f, rgba(0, 0, 0, 1), 0.22f); }
-    else { glowRR(r.x, r.y + 5, r.w, r.h, rad, 20.f, rgba(0, 0, 0, 1), 0.30f); glowRR(r.x, r.y + 1, r.w, r.h, rad, 5.f, rgba(0, 0, 0, 1), 0.16f); }
+    // Keep outer shadow glow strictly outside r so it does not bleed behind translucent CREAM glass.
+    if (kind == 1) { glowRR(r.x, r.y + 2.f, r.w, r.h, rad, 24.f, rgba(0, 0, 0, 1), 0.36f); glowRR(r, rad, 8.f, rgba(0, 0, 0, 1), 0.22f); }
+    else { glowRR(r.x, r.y + 1.5f, r.w, r.h, rad, 14.f, rgba(0, 0, 0, 1), 0.28f); }
     fillRR(r, rad, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, CREAM}, {1.f, CREAM_DK}}));
     if (tint) {
         fillRR(r, rad, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, withA(*tint, 0.14f)}, {0.48f, withA(*tint, 0.0f)}, {1.f, withA(*tint, 0.0f)}}));
@@ -1574,7 +1622,7 @@ static void drawCardDirect(const R& r, float rad, int kind, const Col* tint) {
     Col botRim = tint ? withA(*tint, .16f) : withA(acc, .17f);
     strokeRR(r, rad, 1.1f, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, topRim}, {1.f, botRim}}));
 }
-struct Sprite { SDL_Texture* tex = nullptr; int w = 0, h = 0, mg = 0; uint64_t used = 0, first = 0; bool seen = false; };
+struct Sprite { SDL_Texture* tex = nullptr; int w = 0, h = 0, mg = 0; uint64_t used = 0, first = 0; bool seen = false, failed = false; };
 static std::unordered_map<std::string, Sprite> gSprites;
 static void flushSprites(bool all) {
     for (auto it = gSprites.begin(); it != gSprites.end();) {
@@ -1591,6 +1639,7 @@ static Sprite* getSprite(const R& base, float rad, int kind, const Col* tint) {
     Sprite& s = gSprites[key];
     s.used = gFrame;
     if (s.tex) return &s;
+    if (s.failed) return nullptr;
     if (!s.seen) { s.seen = true; s.first = gFrame; return nullptr; }
     if (gFrame <= s.first) return nullptr;                    // wait for a second frame at the same size
     static uint64_t bakeFrame = 0; static int bakes = 0;      // at most 2 bakes per frame -> never a hitch
@@ -1600,7 +1649,7 @@ static Sprite* getSprite(const R& base, float rad, int kind, const Col* tint) {
     int mg = (int)std::ceil((kind == 1 ? 64.f : 36.f) * G.sc);
     s.w = wp + 2 * mg; s.h = hp + 2 * mg; s.mg = mg;
     s.tex = SDL_CreateTexture(G.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, s.w, s.h);
-    if (!s.tex) return nullptr;
+    if (!s.tex) { s.failed = true; return nullptr; }
     SDL_SetTextureBlendMode(s.tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);   // target holds premultiplied colour
     SDL_SetTextureScaleMode(s.tex, SDL_SCALEMODE_LINEAR);
     SDL_Texture* prev = SDL_GetRenderTarget(G.ren);
@@ -1748,16 +1797,25 @@ static void drawFieldSingle(Field& f, int kind, float size, const R& in, bool fo
 }
 static void drawFieldMulti(Field& f, int kind, float size, float lh, const R& in, bool focused, Col col, const char* placeholder, Col phCol) {
     auto& sp = f.lines(kind, size, in.w);
+    const int li = focused ? lineOfCaret(sp, f.caret) : 0;
+    const float totalH = sp.size() * lh;
+    if (focused) {
+        float cyTop = li * lh;
+        if (cyTop - f.vscroll < 0.f) f.vscroll = cyTop;
+        else if (cyTop + lh - f.vscroll > in.h) f.vscroll = cyTop + lh - in.h;
+    }
+    f.vscroll = clampf(f.vscroll, 0.f, std::max(0.f, totalH - in.h));
     pushClipDp(in);
     if (f.s.empty()) text(F_SANS, size, placeholder, in.x, in.y + lh / 2, phCol);
     for (size_t i = 0; i < sp.size(); i++) {
+        float ly = in.y + i * lh - f.vscroll;
+        if (ly + lh < in.y || ly > in.bottom()) continue;
         int e = sp[i].e; if (e > sp[i].s && f.s[e - 1] == '\n') e--;
-        if (e > sp[i].s) text(kind, size, f.s.substr(sp[i].s, e - sp[i].s), in.x, in.y + i * lh + lh / 2, col);
+        if (e > sp[i].s) text(kind, size, f.s.substr(sp[i].s, e - sp[i].s), in.x, ly + lh / 2, col);
     }
     if (focused) {
-        int li = lineOfCaret(sp, f.caret);
         float cx = in.x + twRaw(kind, size, f.s.substr(sp[li].s, f.caret - sp[li].s));
-        float cy = in.y + li * lh + lh / 2;
+        float cy = in.y + li * lh - f.vscroll + lh / 2;
         fillRR(cx - 0.8f, cy - size * 0.66f, 1.6f, size * 1.32f, 0.8f, solid(withA(col, caretAlpha(f))));
     }
     popClip();
@@ -2008,7 +2066,8 @@ static void fillRectDp(float x, float y, float w, float h, Col c) {
 static void drawFlag(const R& r, const std::string& iso) {
     const std::vector<FlagOp>* ops = flagOps(iso);
     glowRR(r.x, r.y + 1.5f, r.w, r.h, 3.f, 4.f, rgba(0, 0, 0, 1), 0.16f);
-    pushClipDp(r);
+    // Inset rectangular clip slightly so crisp 3dp rounded border covers corners without square bleed.
+    pushClipDp(R{r.x + 0.9f, r.y + 0.9f, std::max(1.f, r.w - 1.8f), std::max(1.f, r.h - 1.8f)});
     if (!ops) fillRectDp(r.x, r.y, r.w, r.h, rgb(0xC9C4BA));
     else for (const FlagOp& op : *ops) {
         auto X = [&](float u) { return r.x + u * 0.01f * r.w; };
@@ -2228,7 +2287,11 @@ static void drawToast() {
     if (A.toastA < 0.01f) return;
     float e = easeOutCubic(A.toastA);
     float w = std::min(L.W - 32.f, 360.f);
-    auto lines = wrapText(F_SANS, 13.f, A.toastMsg, w - 32 - 26);
+    static std::string cMsg; static float cW = -1.f; static std::vector<std::string> lines;
+    if (cMsg != A.toastMsg || std::fabs(cW - w) > 0.5f) {
+        cMsg = A.toastMsg; cW = w;
+        lines = wrapText(F_SANS, 13.f, A.toastMsg, w - 32 - 26);
+    }
     float h = 16 + 18 + (lines.empty() ? 0.f : lines.size() * 17.f + 4) + 14;
     R r{(L.W - w) / 2, 12.f + (e - 1.f) * (h + 20), w, h};
     G.alpha = e; G.ty = 0; G.snap = e >= 0.999f;
@@ -2365,15 +2428,16 @@ static void drawTopBar(const Pal& pal) {
         fillRR(0, 0, L.W, L.topH, 0.f, linearG(0, 0, 0, L.topH, {{0.f, withA(pal.g1, 0.94f * fr)}, {1.f, withA(pal.g1, 0.78f * fr)}}));
         hline(0, L.W, L.topH - 0.5f, 1.f, withA(pal.accent, 0.14f * fr));
     }
-    auto roundBtn = [&](int wid, R& b, float& s) {
-        b = L.rect[wid]; float h = A.hv[wid], p = A.pr[wid]; s = 1.f - 0.10f * p;
-        fillCircle(b.cx(), b.cy(), b.w * 0.5f * s, rgba(8, 28, 21, 0.80f + 0.08f * h));
-        circleStroke(b.cx(), b.cy(), b.w * 0.5f * s, 1.f, rgba(255, 255, 255, 0.20f + 0.14f * h + 0.08f * p));
-    };
     R b; float s;
-    roundBtn(W_BACK, b, s);
+    b = R{24.f, 14.f, 33.f, 33.f};
+    { float h = A.hv[W_BACK], p = A.pr[W_BACK]; s = 1.f - 0.10f * p;
+      fillCircle(b.cx(), b.cy(), b.w * 0.5f * s, rgba(8, 28, 21, 0.80f + 0.08f * h));
+      circleStroke(b.cx(), b.cy(), b.w * 0.5f * s, 1.f, rgba(255, 255, 255, 0.20f + 0.14f * h + 0.08f * p)); }
     iconChevron(b.cx() - 1.f, b.cy(), 6.8f * s, -1, 2.3f, INK);
-    roundBtn(W_GEAR, b, s);
+    b = R{L.W - 24.f - 33.f, 14.f, 33.f, 33.f};
+    { float h = A.hv[W_GEAR], p = A.pr[W_GEAR]; s = 1.f - 0.10f * p;
+      fillCircle(b.cx(), b.cy(), b.w * 0.5f * s, rgba(8, 28, 21, 0.80f + 0.08f * h));
+      circleStroke(b.cx(), b.cy(), b.w * 0.5f * s, 1.f, rgba(255, 255, 255, 0.20f + 0.14f * h + 0.08f * p)); }
     iconGear(b.cx(), b.cy(), 8.2f * s, 1.7f, INK);
 
     float tY = 29.5f, tW = tw(F_SANS_B, 18.f, "Profile"), grp = 22.f + 10.f + tW, gx = (L.W - grp) / 2.f;
@@ -2412,14 +2476,16 @@ static void drawHeroBlock(const Pal& pal) {
     fillCircle(cx + 31.f, cy + 27.f, 7.8f, rgb(0x04130E));
     fillCircle(cx + 31.f, cy + 27.f, 6.2f, rgb(0x2BE35F));
 
-    float rx0 = r.x + 123.f;
+    const bool narrowHero = r.w < 390.f;
+    float rx0 = r.x + (narrowHero ? 98.f : 123.f);
     float a0 = G.alpha, e = easeInOutCubic(A.editT);
     if (e < 0.999f) {
         G.alpha = a0 * (1.f - e);
         textSp(F_SANS_B, 10.5f, "USER NAME", rx0, r.y + 26.8f, MUTED, 0.7f);
-        text(F_SANS_B, 30.f, L.nameShown, rx0, r.y + 53.f, INK);
+        text(F_SANS_B, narrowHero ? 23.f : 30.f, L.nameShown, rx0, r.y + 53.f, INK);
         {   // pencil circle next to the name
-            R c = L.rect[W_EDITNAME]; float h = A.hv[W_EDITNAME], p = A.pr[W_EDITNAME], s = 1.f - 0.08f * p;
+            R c = {rx0 + L.nameDrawW + (narrowHero ? 8.f : 12.f), r.y + 53.7f - 13.f, 26.f, 26.f};
+            float h = A.hv[W_EDITNAME], p = A.pr[W_EDITNAME], s = 1.f - 0.08f * p;
             fillCircle(c.cx(), c.cy(), c.w * 0.5f * s, rgba(8, 30, 22, 0.80f + 0.10f * h));
             circleStroke(c.cx(), c.cy(), c.w * 0.5f * s, 1.f, rgba(255, 255, 255, 0.24f + 0.16f * h));
             iconPencil(c.cx(), c.cy(), 5.6f * s, 1.5f, INK);
@@ -2430,13 +2496,13 @@ static void drawHeroBlock(const Pal& pal) {
             if (!A.lite) glowRR(q, q.h / 2, 7.f, pal.accent, 0.10f + 0.10f * h);
             fillRR(q, q.h / 2, solid(rgba(6, 30, 21, 0.78f + 0.10f * h)));
             strokeRR(q, q.h / 2, 1.5f, solid(withA(pal.accent, 0.80f + 0.15f * h)));
-            iconPencil(q.x + 20.f, q.cy(), 6.4f, 1.5f, pal.accent);
-            text(F_SANS_B, 12.5f, "Edit Profile", q.x + 34.f, q.cy(), INK);
+            iconPencil(q.x + (narrowHero ? 15.f : 20.f), q.cy(), 6.0f, 1.5f, pal.accent);
+            text(F_SANS_B, 12.5f, narrowHero ? "Edit" : "Edit Profile", q.x + (narrowHero ? 26.f : 34.f), q.cy(), INK);
         }
     }
     if (e > 0.001f) {
         G.alpha = a0 * e;
-        textSp(F_SANS_B, 10.f, "EDIT USER NAME", rx0, r.y + 28.f, pal.accent, 0.6f);
+        textSp(F_SANS_B, 10.f, "EDIT USER NAME", narrowHero ? r.x : rx0, narrowHero ? r.y + 74.f : r.y + 28.f, pal.accent, 0.6f);
         R f = L.nameField;
         float fo = A.fT[0];
         if (fo > 0.01f) glowRR(f, 12.f, 7.f, pal.accent, 0.22f * fo);
@@ -2463,14 +2529,17 @@ static void drawLevel(const Pal& pal) {
     std::string lv = "Level " + std::to_string(PD.level);
     float cy0 = r.y + 15.7f;
     text(F_SANS_B, 14.f, lv, r.x + 58.f, cy0, INK);
-    float lvw = tw(F_SANS_B, 14.f, lv), rkw = tw(F_SANS_B, 10.5f, PD.rank) + 22.f;
-    R rchip{r.x + 58.f + lvw + 12.f, cy0 - 9.5f, rkw, 19.f};
+    std::string xpStr = fmtInt((int)std::lround(PD.xp * cnt(0.45f, 1.2f))) + " / " + fmtInt(PD.xpNext) + " XP";
+    float xpW = tw(F_SANS_B, 12.f, xpStr);
+    float lvw = tw(F_SANS_B, 14.f, lv), chipX = r.x + 58.f + lvw + 10.f;
+    float maxChipW = std::max(36.f, (r.right() - 14.f - xpW - 8.f) - chipX);
+    std::string rkShown = ellipsize(F_SANS_B, 10.5f, PD.rank, std::max(20.f, maxChipW - 18.f));
+    float rkw = std::min(maxChipW, tw(F_SANS_B, 10.5f, rkShown) + 20.f);
+    R rchip{chipX, cy0 - 9.5f, rkw, 19.f};
     fillRR(rchip, 9.5f, solid(withA(pal.accent, 0.16f)));
     strokeRR(rchip, 9.5f, 1.f, solid(withA(pal.accent, 0.60f)));
-    text(F_SANS_B, 10.5f, PD.rank, rchip.cx(), rchip.cy(), pal.accent, 1);
-
-    int xpNow = (int)std::lround(PD.xp * cnt(0.45f, 1.2f));
-    text(F_SANS_B, 12.f, fmtInt(xpNow) + " / " + fmtInt(PD.xpNext) + " XP", r.right() - 14.f, cy0, INK, 2);
+    text(F_SANS_B, 10.5f, rkShown, rchip.cx(), rchip.cy(), pal.accent, 1);
+    text(F_SANS_B, 12.f, xpStr, r.right() - 14.f, cy0, INK, 2);
 
     R tr{r.x + 17.f, r.y + 30.f, r.w - 34.f, 6.5f};
     fillRR(tr, 3.25f, solid(rgba(255, 255, 255, 0.10f)));
@@ -2514,16 +2583,31 @@ static void drawStats(const Pal& pal) {
         statWave(q, 15.f, t);
         strokeRR(q, 15.f, 1.4f, linearG(q.x, q.y, q.x, q.bottom(), {{0.f, withA(t, .85f)}, {1.f, withA(t, .45f)}}));
 
-        float k = 1.f + 0.10f * pu, icx = q.x + 32.f, icy = q.cy();
-        if (!A.lite) radialPx(PX(icx), PY(icy), 30.f * G.sc, t, 0.22f, 1.8f);
-        if (d[i].icon == IC_BOLT) iconBolt(icx, icy, 15.5f * k, t);
-        else if (d[i].icon == IC_TARGET) iconTarget(icx, icy, 11.5f * k, t, A.time);
-        else iconFlame(icx, icy, 15.f * k, t, mixc(t, C_WHITE, .60f));
-
         int v = (int)std::lround(d[i].val * cnt(0.35f + i * 0.08f, 1.0f));
-        float tx = q.x + 66.f;
-        text(F_SANS_B, 28.f, std::to_string(v) + d[i].suf, tx, q.y + 23.5f, INK);
-        text(F_SANS, 11.5f, d[i].label, tx, q.y + 46.f, mixc(MUTED, t, .30f));
+        std::string valStr = std::to_string(v) + d[i].suf;
+        float k = 1.f + 0.08f * h + 0.12f * pu;
+        if (q.w < 135.f) {
+            float icx2 = q.x + 22.f, icy2 = q.y + 22.f;
+            if (!A.lite) radialPx(PX(icx2), PY(icy2), 20.f * G.sc, t, 0.20f, 1.8f);
+            if (d[i].icon == IC_BOLT) iconBolt(icx2, icy2, 11.f * k, t);
+            else if (d[i].icon == IC_TARGET) iconTarget(icx2, icy2, 8.5f * k, t, A.time);
+            else iconFlame(icx2, icy2, 11.f * k, t, mixc(t, C_WHITE, .60f));
+            float tx = q.x + 38.f, mw = std::max(30.f, q.right() - 6.f - tx);
+            float valSz = tw(F_SANS_B, 22.f, valStr) > mw ? 18.f : 22.f;
+            text(F_SANS_B, valSz, valStr, tx, q.y + 22.5f, INK);
+            text(F_SANS, 10.5f, ellipsize(F_SANS, 10.5f, d[i].label, q.w - 16.f), q.x + 8.f, q.y + 49.f, mixc(MUTED, t, .30f));
+        } else {
+            float icx = q.x + 32.f, icy = q.cy();
+            if (!A.lite) radialPx(PX(icx), PY(icy), 30.f * G.sc, t, 0.22f, 1.8f);
+            if (d[i].icon == IC_BOLT) iconBolt(icx, icy, 15.5f * k, t);
+            else if (d[i].icon == IC_TARGET) iconTarget(icx, icy, 11.5f * k, t, A.time);
+            else iconFlame(icx, icy, 15.f * k, t, mixc(t, C_WHITE, .60f));
+
+            float tx = q.x + 66.f, mw = std::max(30.f, q.right() - 8.f - tx);
+            float valSz = tw(F_SANS_B, 28.f, valStr) > mw ? 22.f : 28.f;
+            text(F_SANS_B, valSz, valStr, tx, q.y + 23.5f, INK);
+            text(F_SANS, 11.5f, ellipsize(F_SANS, 11.5f, d[i].label, mw), tx, q.y + 46.f, mixc(MUTED, t, .30f));
+        }
     }
     endEnt();
 }
@@ -2537,11 +2621,13 @@ static void drawActivity(const Pal& pal) {
     text(F_SANS_B, 15.f, "This Week", r.x + 49.f, r.y + 17.6f, INK);
     int weekSum = 0, mx = 1;
     for (int i = 0; i < 7; i++) { weekSum += PD.week[i]; mx = std::max(mx, PD.week[i]); }
+    const int todayMin = (PD.today >= 0 && PD.today < 7) ? PD.week[PD.today] : 0;
     {
         float rx = r.right() - 14.f, ty = r.y + 17.6f;
-        float w2 = text(F_SANS_B, 12.f, "Today " + std::to_string(PD.week[PD.today]) + "m", rx, ty, INK, 2);
-        fillCircle(rx - w2 - 9.f, ty, 1.6f, withA(MUTED, .9f));
-        text(F_SANS_B, 12.f, std::to_string(weekSum) + "m total", rx - w2 - 18.f, ty, pal.accent, 2);
+        float fs = (r.w < 350.f) ? 10.8f : 12.f;
+        float w2 = text(F_SANS_B, fs, "Today " + std::to_string(todayMin) + "m", rx, ty, INK, 2);
+        fillCircle(rx - w2 - 8.f, ty, 1.5f, withA(MUTED, .9f));
+        text(F_SANS_B, fs, std::to_string(weekSum) + "m total", rx - w2 - 16.f, ty, pal.accent, 2);
     }
     float x0 = r.x + 28.f, w = r.w - 56.f, cw = w / 7.f, top = r.y + 36.f, base = r.y + 69.8f, bw = std::min(15.f, cw * 0.5f);
     static const char* day[7] = {"M", "T", "W", "T", "F", "S", "S"};
@@ -2582,7 +2668,7 @@ static void drawAchievements(const Pal& pal) {
     text(F_SANS_B, 15.f, "Badges", r.x + 52.f, r.y + 16.5f, INK);
 
     {   // View All ->
-        R vb = L.badgesAllBtn;
+        R vb = {r.right() - 16.f - (tw(F_SANS_B, 12.5f, "View All") + 23.f) + 2.f, r.y + 3.f, tw(F_SANS_B, 12.5f, "View All") + 33.f, 26.f};
         bool act = (A.rightPage == RP_BADGES);
         float h = A.hv[W_BADGES_ALL], p = A.pr[W_BADGES_ALL];
         R q = scaledR(vb, 1.f - 0.04f * p);
@@ -2593,7 +2679,7 @@ static void drawAchievements(const Pal& pal) {
         arrowDp(rx - 11.f + 2.f * h, cy, 10.f, c);
     }
 
-    auto allB = evaluateBadges();
+    const auto& allB = evaluateBadgesCached();
     for (int i = 0; i < 3; i++) {
         int bIdx = L.achBadgeIdx[i];
         const BadgeDef& bd = kBadges[bIdx];
@@ -2606,14 +2692,16 @@ static void drawAchievements(const Pal& pal) {
         fillRR(q, 13.f, linearG(q.x, q.y, q.right(), q.bottom(), {{0.f, withA(tint, (ev.unlocked ? .26f : .17f) + .04f * h)}, {1.f, withA(tint, .05f)}}));
         strokeRR(q, 13.f, sel ? 1.8f : 1.2f, solid(withA(tint, sel ? .95f : (ev.unlocked ? .78f : .52f))));
 
-        float icx = q.x + 26.f, icy = q.y + 25.f;
-        if (!A.lite) radialPx(PX(icx), PY(icy), 22.f * G.sc, tint, 0.16f, 1.8f);
-        drawIcon(bd.icon, icx, icy, bd.icon == IC_BOLT ? 12.5f : 11.5f, tint, A.time);
+        bool narrowTile = q.w < 130.f;
+        float icx = q.x + (narrowTile ? 19.f : 26.f), icy = q.y + 24.f;
+        if (!A.lite) radialPx(PX(icx), PY(icy), (narrowTile ? 16.f : 22.f) * G.sc, tint, 0.16f, 1.8f);
+        drawIcon(bd.icon, icx, icy, bd.icon == IC_BOLT ? (narrowTile ? 9.5f : 12.5f) : (narrowTile ? 9.f : 11.5f), tint, A.time);
 
-        float tx = q.x + 53.f;
-        text(F_SANS_B, 11.5f, ellipsize(F_SANS_B, 11.5f, bd.name, q.w - 53.f - 6.f), tx, q.y + 18.5f, INK);
+        float tx = q.x + (narrowTile ? 37.f : 53.f);
+        float mw = std::max(28.f, q.right() - 5.f - tx);
+        text(F_SANS_B, narrowTile ? 10.5f : 11.5f, ellipsize(F_SANS_B, narrowTile ? 10.5f : 11.5f, bd.name, mw), tx, q.y + 18.5f, INK);
         Col sub = mixc(tint, C_WHITE, .22f);
-        text(F_SANS_B, 10.f, ellipsize(F_SANS_B, 10.f, ev.unlocked ? std::string("Unlocked") : ("Cont \xC2\xB7 " + ev.progLabel), q.w - 53.f - 4.f), tx, q.y + 34.5f, sub);
+        text(F_SANS_B, narrowTile ? 9.2f : 10.f, ellipsize(F_SANS_B, narrowTile ? 9.2f : 10.f, ev.unlocked ? std::string("Unlocked") : ("Cont \xC2\xB7 " + ev.progLabel), mw), tx, q.y + 34.5f, sub);
         R tr{q.x + 9.f, q.y + 49.f, q.w - 18.f, 4.f};
         fillRR(tr, 2.f, solid(rgba(255, 255, 255, 0.10f)));
         float fw = std::max(5.f, tr.w * (ev.unlocked ? 1.f : ev.pct));
@@ -2736,14 +2824,17 @@ static void loadUserConfig() {
 }
 static void saveUserConfig() {
     std::string path = profileStoreDir() + "user_profile.cfg";
-    if (FILE* f = std::fopen(path.c_str(), "w")) {
+    std::string tmp = path + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         std::fprintf(f, "user=%s\n", trimStr(A.userName).c_str());
         std::fclose(f);
+        std::rename(tmp.c_str(), path.c_str());
     }
 }
 static void saveLocalFeedbackCache() {
     std::string path = profileStoreDir() + "feedback_inbox.dat";
-    FILE* f = std::fopen(path.c_str(), "w");
+    std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
     if (!f) return;
     for (const auto& m : A.localFeedbacks) {
         std::fprintf(f, "F\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%lld\t%d\n",
@@ -2756,6 +2847,7 @@ static void saveLocalFeedbackCache() {
         }
     }
     std::fclose(f);
+    std::rename(tmp.c_str(), path.c_str());
 }
 static void loadLocalFeedbackCache() {
     A.localFeedbacks.clear();
@@ -2812,10 +2904,29 @@ static Field* focusedField() {
     default: return nullptr;
     }
 }
+static R innerOf(int which);
+static void revealInBody(const R& r);
+static float gMidSc = 1.f, gRightSc = 1.f;
+static int   gMidPxW = 1, gMidPxH = 1, gRightPxW = 1, gRightPxH = 1;
+static int   gWrapMsgVersion = 1;
+static void syncTextInputArea(Focus f) {
+    if (!A.win || f == FO_NONE) return;
+    R in = innerOf(f);
+    float sc = (f == FO_NAME) ? gMidSc : gRightSc;
+    SDL_Rect area{(int)std::lround(in.x * sc), (int)std::lround(in.y * sc),
+                  std::max(1, (int)std::lround(in.w * sc)), std::max(1, (int)std::lround(in.h * sc))};
+    SDL_SetTextInputArea(A.win, &area, 0);
+}
 static void setFocus(Focus f) {
-    if (f == A.focus) return;
+    if (f == A.focus) { if (f != FO_NONE) syncTextInputArea(f); return; }
     A.focus = f;
-    if (f != FO_NONE) { SDL_StartTextInput(A.win); if (Field* ff = focusedField()) ff->blink = 0; }
+    if (f != FO_NONE) {
+        syncTextInputArea(f);
+        SDL_StartTextInput(A.win);
+        if (Field* ff = focusedField()) ff->blink = 0;
+        if (f == FO_PHONE) revealInBody(L.phoneRow);
+        else if (f == FO_FEEDBACK) revealInBody(L.fbBox);
+    }
     else SDL_StopTextInput(A.win);
 }
 static void revealInBody(const R& r) {
@@ -3050,6 +3161,7 @@ static void syncUnreadFromInbox() {
     if (cnt != A.unread) { A.unread = cnt; A.badgeBump = 1.f; }
 }
 static void rebuildInbox(const std::vector<InboxMsg>* remoteMsgs, const std::vector<InboxMsg>* remoteFbs) {
+    gWrapMsgVersion++;
     const std::vector<InboxMsg>& rm = remoteMsgs ? *remoteMsgs : gRemoteMsgs;
     const std::vector<InboxMsg>& rf = remoteFbs ? *remoteFbs : gRemoteFeedbacks;
     std::vector<InboxMsg> merged;
@@ -3206,6 +3318,8 @@ static void submitReply() {
     showToast("Reply posted", "Saved as " + who + ".", false);
 }
 
+static void buildRightLayout(float W, float H);
+static void scrollToBadgeCard(int bIdx);
 static void activate(int id) {
     switch (id) {
     case W_BACK: A.open = false; closeRightPage(); setFocus(FO_NONE); break;
@@ -3224,7 +3338,7 @@ static void activate(int id) {
         A.selectedBadge = bIdx;
         A.badgeFilter = 0;
         openRightPage(RP_BADGES);
-        A.badgeSc.jumpTo(std::max(0.f, bIdx * 76.f - 80.f));
+        scrollToBadgeCard(bIdx);
         break;
     }
     case W_NAMEFIELD: setFocus(FO_NAME); placeCaret(FO_NAME); break;
@@ -3314,7 +3428,7 @@ static void keyEdit(Field& f, SDL_Keycode k, SDL_Keymod mod) {
 static void handleKey(const SDL_KeyboardEvent& k) {
     SDL_Keycode key = k.key; SDL_Keymod mod = k.mod;
     bool ctrl = (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
-    if (key == SDLK_ESCAPE) {
+    if (key == SDLK_ESCAPE || key == SDLK_AC_BACK) {
         if (A.dd) { A.dd = false; setFocus(FO_NONE); }
         else if (A.focus == FO_REPLY || A.replyTargetId >= 0) { A.replyTargetId = -1; setFocus(FO_NONE); }
         else if (A.editing) { A.editing = false; setFocus(FO_NONE); }
@@ -3357,8 +3471,6 @@ static void handleKey(const SDL_KeyboardEvent& k) {
 // ============================================================================
 // 9. UNIFIED RIGHT-PANEL VIEWS (Messages, Feedback, Privacy, Badges) + EMBED
 // ============================================================================
-static float gMidSc = 1.f, gRightSc = 1.f;
-static int   gMidPxW = 1, gMidPxH = 1, gRightPxW = 1, gRightPxH = 1;
 
 static float uiFactor(float lw, float lh) {
     float f = clampf(std::min(lw / 520.f, lh / 676.f), 0.72f, 3.2f);
@@ -3444,78 +3556,88 @@ static void addRightHitClip(int id, const R& r, const R& clip) { RL.hits.push_ba
 static void buildRightLayout(float W, float H) {
     RL.W = W; RL.H = H; RL.topH = 54.f;
     RL.hits.clear();
-    RL.closeBtn = {W - 14.f - 32.f, 11.f, 32.f, 32.f};
-    addRightHit(RW_CLOSE, RL.closeBtn);
+    RL.closeBtn = {W - 14.f - 36.f, 9.f, 36.f, 36.f};
+    addRightHit(RW_CLOSE, {W - 14.f - 44.f, 5.f, 44.f, 44.f});
 
     if (A.rightPage == RP_MESSAGES) {
         std::string markLbl = "Read all";
-        float mw = tw(F_SANS_B, 11.f, markLbl) + 16.f;
-        RL.markBtn = {RL.closeBtn.x - 6.f - mw, 13.f, mw, 28.f};
-        if (A.unread > 0) addRightHit(RW_MARK, RL.markBtn);
+        float mw = tw(F_SANS_B, 11.f, markLbl) + 18.f;
+        RL.markBtn = {RL.closeBtn.x - 6.f - mw, 11.f, mw, 32.f};
+        if (A.unread > 0) addRightHit(RW_MARK, {RL.markBtn.x - 4.f, 5.f, RL.markBtn.w + 8.f, 44.f});
 
         std::string syncLbl = A.msgSyncNote.empty() ? "Sync" : A.msgSyncNote;
-        float sw = tw(F_SANS_B, 10.5f, syncLbl) + 16.f;
+        float sw = tw(F_SANS_B, 10.5f, syncLbl) + 18.f;
         float syncRight = (A.unread > 0) ? (RL.markBtn.x - 6.f) : (RL.closeBtn.x - 6.f);
-        RL.syncBtn = {syncRight - sw, 15.f, sw, 24.f};
-        addRightHit(RW_SYNC, RL.syncBtn);
+        RL.syncBtn = {syncRight - sw, 11.f, sw, 32.f};
+        addRightHit(RW_SYNC, {RL.syncBtn.x - 4.f, 5.f, RL.syncBtn.w + 8.f, 44.f});
 
         RL.filterY = RL.topH + 10.f;
         std::string allLbl = "All (" + std::to_string(A.inbox.size()) + ")";
         std::string unLbl = "Unread (" + std::to_string(A.unread) + ")";
-        float wAll = tw(F_SANS_B, 11.5f, allLbl) + 22.f;
-        float wUn = tw(F_SANS_B, 11.5f, unLbl) + 22.f;
-        RL.tab[0] = {14.f, RL.filterY, wAll, 28.f};
-        RL.tab[1] = {RL.tab[0].right() + 8.f, RL.filterY, wUn, 28.f};
-        addRightHit(RW_TAB0, RL.tab[0]);
-        addRightHit(RW_TAB1, RL.tab[1]);
+        float wAll = tw(F_SANS_B, 11.5f, allLbl) + 24.f;
+        float wUn = tw(F_SANS_B, 11.5f, unLbl) + 24.f;
+        RL.tab[0] = {14.f, RL.filterY, wAll, 32.f};
+        RL.tab[1] = {RL.tab[0].right() + 8.f, RL.filterY, wUn, 32.f};
+        addRightHit(RW_TAB0, {RL.tab[0].x, RL.tab[0].y - 4.f, RL.tab[0].w, 42.f});
+        addRightHit(RW_TAB1, {RL.tab[1].x, RL.tab[1].y - 4.f, RL.tab[1].w, 42.f});
 
-        RL.listTop = RL.filterY + 28.f + 10.f;
+        RL.listTop = RL.filterY + 32.f + 10.f;
         RL.listR = {0.f, RL.listTop, W, std::max(40.f, H - RL.listTop)};
 
         RL.visIdx.clear(); RL.cardR.clear(); RL.replyBtnR.clear(); RL.cardLines.clear(); RL.replyLines.clear();
         RL.replyInputR = RL.replySendR = RL.replyCancelR = R{};
         float cardW = std::max(120.f, W - 28.f), innerW = std::max(80.f, cardW - 28.f);
+        struct MsgWrapEntry {
+            int ver = 0; float innerW = -1.f; size_t replyCount = 0;
+            std::vector<std::string> body;
+            std::vector<std::vector<std::string>> replies;
+        };
+        static std::unordered_map<int, MsgWrapEntry> sWrapCache;
         float sp = A.msgSc.snapped(), y = RL.listTop + 2.f - sp, startY = y;
         for (size_t i = 0; i < A.inbox.size(); ++i) {
             const InboxMsg& m = A.inbox[i];
             if (A.msgUnreadOnly && m.read) continue;
             bool exp = (m.id == A.expandedMsgId);
-            auto lines = wrapText(F_SANS, 12.f, m.body, innerW);
+            auto& cw = sWrapCache[m.id];
+            if (cw.ver != gWrapMsgVersion || std::fabs(cw.innerW - innerW) > 0.5f || cw.replyCount != m.replies.size()) {
+                cw.ver = gWrapMsgVersion; cw.innerW = innerW; cw.replyCount = m.replies.size();
+                cw.body = wrapText(F_SANS, 12.f, m.body, innerW);
+                cw.replies.clear();
+                for (const auto& rp : m.replies) {
+                    cw.replies.push_back(wrapText(F_SANS, 11.5f, rp.text, std::max(60.f, innerW - 20.f)));
+                }
+            }
+            const auto& lines = cw.body;
             int showLines = exp ? (int)lines.size() : std::min(2, (int)lines.size());
             float extraH = 0.f;
-            std::vector<std::vector<std::string>> repL;
             if (exp) {
                 if (m.isFeedback && !m.phone.empty()) extraH += 18.f;
-                for (const auto& rp : m.replies) {
-                    auto rl = wrapText(F_SANS, 11.5f, rp.text, std::max(60.f, innerW - 20.f));
-                    extraH += 22.f + rl.size() * 16.f + 8.f;
-                    repL.push_back(std::move(rl));
-                }
-                if (A.replyTargetId == m.id) extraH += 78.f;
-                else extraH += 32.f;
+                for (const auto& rl : cw.replies) extraH += 22.f + rl.size() * 16.f + 8.f;
+                if (A.replyTargetId == m.id) extraH += 88.f;
+                else extraH += 36.f;
             }
-            float ch = 14.f + 16.f + 6.f + 18.f + 6.f + showLines * 17.5f + extraH + (exp ? 12.f : 12.f);
+            float ch = 14.f + 16.f + 6.f + 18.f + 6.f + showLines * 17.5f + extraH + 12.f;
             RL.visIdx.push_back((int)i);
             R cr{14.f, y, cardW, ch};
             RL.cardR.push_back(cr);
-            RL.cardLines.push_back(std::move(lines));
-            RL.replyLines.push_back(std::move(repL));
+            RL.cardLines.push_back(lines);
+            RL.replyLines.push_back(exp ? cw.replies : std::vector<std::vector<std::string>>{});
 
             R rbtn{};
             if (exp) {
                 if (A.replyTargetId == m.id) {
-                    float boxY = cr.bottom() - 78.f;
-                    RL.replyInputR = R{cr.x + 14.f, boxY, innerW, 32.f};
+                    float boxY = cr.bottom() - 88.f;
+                    RL.replyInputR = R{cr.x + 14.f, boxY, innerW, 38.f};
                     gReplyInputR = RL.replyInputR;
-                    RL.replySendR = R{cr.right() - 14.f - 64.f, boxY + 38.f, 64.f, 26.f};
-                    RL.replyCancelR = R{RL.replySendR.x - 8.f - 64.f, boxY + 38.f, 64.f, 26.f};
+                    RL.replySendR = R{cr.right() - 14.f - 68.f, boxY + 44.f, 68.f, 34.f};
+                    RL.replyCancelR = R{RL.replySendR.x - 8.f - 68.f, boxY + 44.f, 68.f, 34.f};
                     addRightHitClip(RW_REPLY_INPUT, RL.replyInputR, RL.listR);
-                    addRightHitClip(RW_REPLY_SEND, RL.replySendR, RL.listR);
-                    addRightHitClip(RW_REPLY_CANCEL, RL.replyCancelR, RL.listR);
+                    addRightHitClip(RW_REPLY_SEND, {RL.replySendR.x, RL.replySendR.y - 4.f, RL.replySendR.w, 42.f}, RL.listR);
+                    addRightHitClip(RW_REPLY_CANCEL, {RL.replyCancelR.x, RL.replyCancelR.y - 4.f, RL.replyCancelR.w, 42.f}, RL.listR);
                 } else {
-                    float bw = 72.f;
-                    rbtn = R{cr.right() - 14.f - bw, cr.bottom() - 34.f, bw, 24.f};
-                    addRightHitClip(RW_REPLY_BTN_BASE + (int)i, rbtn, RL.listR);
+                    float bw = 76.f;
+                    rbtn = R{cr.right() - 14.f - bw, cr.bottom() - 38.f, bw, 30.f};
+                    addRightHitClip(RW_REPLY_BTN_BASE + (int)i, {rbtn.x - 4.f, rbtn.y - 6.f, rbtn.w + 8.f, 42.f}, RL.listR);
                 }
             }
             RL.replyBtnR.push_back(rbtn);
@@ -3539,7 +3661,7 @@ static void buildRightLayout(float W, float H) {
             chipX[i] = x; chipRow[i] = (float)(rows - 1); x += cw[i] + 8;
         }
         float chipY0 = y;
-        y += rows * 34 + (rows - 1) * 8 + 14;
+        y += rows * 38 + (rows - 1) * 8 + 14;
         L.yRateLabel = y; y += 20;
         float rateY = y; y += 84 + 14;
         L.yPhoneLabel = y; y += 20;
@@ -3573,10 +3695,10 @@ static void buildRightLayout(float W, float H) {
 
         float sp = A.fbSc.snapped(), by = L.body.y - sp;
         for (int i = 0; i < 3; i++) {
-            L.chip[i] = {L.body.x + chipX[i], by + chipY0 + chipRow[i] * 42, cw[i], 34};
+            L.chip[i] = {L.body.x + chipX[i], by + chipY0 + chipRow[i] * 46, cw[i], 38};
         }
         L.ratingBox = {L.body.x, by + rateY, L.innerW, 84};
-        for (int i = 0; i < 5; i++) L.star[i] = {L.ratingBox.cx() - 96 + i * 40, L.ratingBox.y + 10, 32, 36};
+        for (int i = 0; i < 5; i++) L.star[i] = {L.ratingBox.cx() - 96 + i * 40, L.ratingBox.y + 8, 36, 40};
         L.phoneRow = {L.body.x, by + phoneY, L.innerW, 44};
         float cbW = 10 * 2 + 28 + 6 + tw(F_SANS_B, 13.5f, kCountries[A.country].code) + 7 + 10;
         L.countryBtn = {L.phoneRow.x, L.phoneRow.y, cbW, 44};
@@ -3595,8 +3717,8 @@ static void buildRightLayout(float W, float H) {
                 addRightHitClip(RW_DD_LIST, L.ddList, isect(L.ddList, L.body));
             }
             addRightHitClip(RW_SUBMIT, L.submit, L.body);
-            for (int i = 0; i < 3; i++) addRightHitClip(RW_CAT0 + i, L.chip[i], L.body);
-            for (int i = 0; i < 5; i++) addRightHitClip(RW_STAR0 + i, L.star[i], L.body);
+            for (int i = 0; i < 3; i++) addRightHitClip(RW_CAT0 + i, {L.chip[i].x, L.chip[i].y - 3.f, L.chip[i].w, 44.f}, L.body);
+            for (int i = 0; i < 5; i++) addRightHitClip(RW_STAR0 + i, {L.star[i].x - 2.f, L.star[i].y - 2.f, 40.f, 44.f}, L.body);
             addRightHitClip(RW_COUNTRY, L.countryBtn, L.body);
             addRightHitClip(RW_PHONE, L.phoneInput, L.body);
             addRightHitClip(RW_FBTEXT, L.fbBox, L.body);
@@ -3615,7 +3737,7 @@ static void buildRightLayout(float W, float H) {
         RL.contentH = L.pvContent;
         RL.scrollMax = std::max(0.f, L.pvContent - RL.listR.h);
     } else if (A.rightPage == RP_BADGES) {
-        RL.bAll = evaluateBadges();
+        RL.bAll = evaluateBadgesCached();
         RL.bCountAll = kBadgeTotal; RL.bCountCont = 0; RL.bCountDone = 0;
         for (const auto& b : RL.bAll) { if (b.unlocked) RL.bCountDone++; else RL.bCountCont++; }
 
@@ -3626,14 +3748,20 @@ static void buildRightLayout(float W, float H) {
         float w0 = tw(F_SANS_B, 11.f, t0) + 18.f;
         float w1 = tw(F_SANS_B, 11.f, t1) + 18.f;
         float w2 = tw(F_SANS_B, 11.f, t2) + 18.f;
-        RL.tab[0] = {14.f, RL.filterY, w0, 26.f};
-        RL.tab[1] = {RL.tab[0].right() + 6.f, RL.filterY, w1, 26.f};
-        RL.tab[2] = {RL.tab[1].right() + 6.f, RL.filterY, w2, 26.f};
-        addRightHit(RW_TAB0, RL.tab[0]);
-        addRightHit(RW_TAB1, RL.tab[1]);
-        addRightHit(RW_TAB2, RL.tab[2]);
+        float maxRowW = W - 14.f;
+        RL.tab[0] = {14.f, RL.filterY, w0, 30.f};
+        RL.tab[1] = {RL.tab[0].right() + 6.f, RL.filterY, w1, 30.f};
+        if (RL.tab[1].right() + 6.f + w2 > maxRowW) {
+            RL.tab[2] = {14.f, RL.filterY + 36.f, w2, 30.f};
+            RL.listTop = RL.filterY + 66.f + 10.f;
+        } else {
+            RL.tab[2] = {RL.tab[1].right() + 6.f, RL.filterY, w2, 30.f};
+            RL.listTop = RL.filterY + 30.f + 10.f;
+        }
+        addRightHit(RW_TAB0, {RL.tab[0].x, RL.tab[0].y - 5.f, RL.tab[0].w, 40.f});
+        addRightHit(RW_TAB1, {RL.tab[1].x, RL.tab[1].y - 5.f, RL.tab[1].w, 40.f});
+        addRightHit(RW_TAB2, {RL.tab[2].x, RL.tab[2].y - 5.f, RL.tab[2].w, 40.f});
 
-        RL.listTop = RL.filterY + 26.f + 10.f;
         RL.listR = {0.f, RL.listTop, W, std::max(40.f, H - RL.listTop)};
 
         RL.bVisIdx.clear(); RL.bCardR.clear(); RL.bDescLines.clear();
@@ -3642,7 +3770,6 @@ static void buildRightLayout(float W, float H) {
             if (A.badgeFilter == 2 && !b.unlocked) continue;
             RL.bVisIdx.push_back(b.id);
         }
-        // In "All" mode, show Continue (nearest to completion) first or sort cleanly so in-progress stay visible up top!
         if (A.badgeFilter == 0) {
             std::stable_sort(RL.bVisIdx.begin(), RL.bVisIdx.end(), [&](int a, int b) {
                 if (RL.bAll[a].unlocked != RL.bAll[b].unlocked) return !RL.bAll[a].unlocked;
@@ -3662,6 +3789,15 @@ static void buildRightLayout(float W, float H) {
         RL.contentH = std::max(0.f, (y - startY) + 10.f);
         RL.scrollMax = std::max(0.f, RL.contentH - RL.listR.h);
     }
+}
+
+static void scrollToBadgeCard(int bIdx) {
+    buildRightLayout(gRightPxW / std::max(0.5f, gRightSc), gRightPxH / std::max(0.5f, gRightSc));
+    int visRow = 0;
+    for (size_t k = 0; k < RL.bVisIdx.size(); ++k) {
+        if (RL.bVisIdx[k] == bIdx) { visRow = (int)k; break; }
+    }
+    A.badgeSc.jumpTo(clampf(visRow * 76.f - 80.f, 0.f, RL.scrollMax));
 }
 
 static int rightHitTest(float x, float y) {
@@ -3888,7 +4024,9 @@ void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int
 
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN: handleKey(e.key); break;
-    case SDL_EVENT_TEXT_INPUT: if (Field* f = focusedField()) f->insert(e.text.text); break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (A.focus == FO_NAME) if (Field* f = focusedField()) f->insert(e.text.text);
+        break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: if (!A.ptrTouch) A.ptrActive = false; break;
     case SDL_EVENT_MOUSE_MOTION:
         if (e.motion.which == SDL_TOUCH_MOUSEID) break;
@@ -3918,15 +4056,20 @@ void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int
         break;
     case SDL_EVENT_FINGER_DOWN:
         if (!inside) { if (A.focus == FO_NAME) setFocus(FO_NONE); break; }
+        if (A.midTouchActive) break;
+        A.midTouchActive = true; A.midFingerId = e.tfinger.fingerID;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
         onDown();
         break;
     case SDL_EVENT_FINGER_MOTION:
+        if (A.midTouchActive && e.tfinger.fingerID != A.midFingerId) break;
         if (!inside && !A.down) break;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
         onMove();
         break;
     case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
+        if (A.midTouchActive && e.tfinger.fingerID != A.midFingerId) break;
+        A.midTouchActive = false;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
         if (e.type == SDL_EVENT_FINGER_CANCELED) A.pressId = -1;
         onUp();
@@ -3988,7 +4131,8 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
         }
         break;
     case SDL_EVENT_TEXT_INPUT:
-        if (Field* f = focusedField()) f->insert(e.text.text);
+        if (A.focus != FO_NONE && A.focus != FO_NAME)
+            if (Field* f = focusedField()) f->insert(e.text.text);
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: if (!A.rPtrTouch) A.rPtrActive = false; break;
     case SDL_EVENT_MOUSE_MOTION:
@@ -4019,15 +4163,20 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
         break;
     case SDL_EVENT_FINGER_DOWN:
         if (!inside) { if (A.focus != FO_NAME) setFocus(FO_NONE); break; }
+        if (A.rightTouchActive) break;
+        A.rightTouchActive = true; A.rightFingerId = e.tfinger.fingerID;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
         rDownFn();
         break;
     case SDL_EVENT_FINGER_MOTION:
+        if (A.rightTouchActive && e.tfinger.fingerID != A.rightFingerId) break;
         if (!inside && !A.rDown) break;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
         rMoveFn();
         break;
     case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
+        if (A.rightTouchActive && e.tfinger.fingerID != A.rightFingerId) break;
+        A.rightTouchActive = false;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
         if (e.type == SDL_EVENT_FINGER_CANCELED) A.rPress = -1;
         rUpFn();
@@ -4081,6 +4230,7 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
     float dt = clampf(rawDt, 0.0005f, 0.05f);
     A.rightOpenT = std::min(1.f, A.rightOpenT + dt / 0.30f);
     A.msgTime += dt;
+    gFrame++;
 
     gRightPxW = std::max(64, rw); gRightPxH = std::max(64, rh);
     gRightSc = msgFactor((float)gRightPxW, (float)gRightPxH);
@@ -4134,7 +4284,8 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
     const char* title = A.rightPage == RP_MESSAGES ? "Messages" :
                         A.rightPage == RP_FEEDBACK ? "Send Feedback" :
                         A.rightPage == RP_PRIVACY  ? "Privacy Policy" : "All Badges";
-    textSp(F_SANS_B, 15.5f, title, 16.f, 27.f, INK, 0.2f, 0);
+    float titleMax = (A.rightPage == RP_MESSAGES) ? std::max(60.f, RL.syncBtn.x - 24.f) : std::max(80.f, RL.closeBtn.x - 24.f);
+    text(F_SANS_B, 15.5f, ellipsize(F_SANS_B, 15.5f, title, titleMax), 16.f, 27.f, INK, 0);
     if (A.rightPage == RP_MESSAGES) {
         std::string sl = A.msgSyncNote.empty() ? "Sync" : A.msgSyncNote;
         fillRR(RL.syncBtn, 12.f, solid(rgba(7, 13, 30, 0.56f + 0.14f * A.rHv[RW_SYNC])));
@@ -4196,7 +4347,8 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
                     if (!A.lite) radialPx(PX(ix + 4.f), PY(row1), 8.f * G.sc, m.tint, 0.32f, 1.8f);
                     ix += 14.f;
                 }
-                text(F_SANS_B, 11.f, m.from, ix, row1, m.read ? MUTED : m.tint);
+                float twTime = tw(F_SANS, 10.5f, m.time);
+                text(F_SANS_B, 11.f, ellipsize(F_SANS_B, 11.f, m.from, std::max(40.f, rx - twTime - 10.f - ix)), ix, row1, m.read ? MUTED : m.tint);
                 text(F_SANS, 10.5f, m.time, rx, row1, MUTED, 2);
                 float row2 = row1 + 20.f;
                 text(F_SANS_B, 13.5f, ellipsize(F_SANS_B, 13.5f, m.title, q.w - 28.f), q.x + 14.f, row2, INK);
@@ -4316,11 +4468,11 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
             }
 
             float tx = q.x + 58.f, rx = q.right() - 14.f;
-            text(F_SANS_B, 13.f, bd.name, tx, q.y + 18.f, INK);
             std::string badgeTag = ev.unlocked ? "Unlocked" : ev.progLabel;
             Col tagCol = ev.unlocked ? GOLD_DK : pal.accent;
             float twTag = tw(F_SANS_B, 10.f, badgeTag) + 12.f;
             R tagR{rx - twTag, q.y + 9.f, twTag, 18.f};
+            text(F_SANS_B, 13.f, ellipsize(F_SANS_B, 13.f, bd.name, std::max(50.f, tagR.x - tx - 8.f)), tx, q.y + 18.f, INK);
             fillRR(tagR, 9.f, solid(withA(tagCol, 0.16f)));
             text(F_SANS_B, 10.f, badgeTag, tagR.cx(), tagR.cy(), tagCol, 1);
 
@@ -4337,6 +4489,7 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
 
     G.alpha = 1.f; G.ty = 0.f; G.snap = true;
     SDL_SetRenderClipRect(G.ren, nullptr);
+    if (gFrame % 240 == 0) flushTextCaches(false);
     return true;
 }
 

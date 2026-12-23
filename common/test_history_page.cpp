@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <functional>
+#include <list>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -28,6 +28,11 @@ float         g_dt = 0.016f;
 float         g_alpha = 1.f;
 
 bool  g_seenFinger = false;
+bool  g_fingerActive = false;
+SDL_FingerID g_fingerId = 0;
+uint64_t g_lastTouchTs = 0;
+float g_lastTouchY = 0.f;
+float g_touchVel = 0.f;
 bool  g_mouseDown = false;
 bool  g_dragging = false;
 bool  g_click = false;
@@ -35,16 +40,23 @@ bool  g_inputOn = true;
 float g_mx = -1.f, g_my = -1.f;
 float g_downX = 0.f, g_downY = 0.f;
 float g_clickX = 0.f, g_clickY = 0.f;
-float g_dragDY = 0.f;
+uint64_t g_lastMouseTs = 0;
+float g_lastMouseY = 0.f;
 float g_scrollY = 0.f;
 float g_scrollMax = 0.f;
 float g_scrollVel = 0.f;
 float g_clipTop = 0.f, g_clipBot = 9999.f;
 
 int   g_filterIdx = 0;
+uint64_t g_recordsRev = 1;
+uint64_t g_cachedRev = 0;
+int      g_cachedFilter = -1;
+std::vector<const Record*> g_cachedFiltered;
+int      g_cachedAvgWpm = 0;
+int      g_cachedAvgAcc = 0;
 uint64_t g_reviewSessionId = 0;
 std::string g_reviewReq;
-std::unordered_map<std::string, float> g_anim;
+float g_fltAnim[6] = {1.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
 // -----------------------------------------------------------------------------
 // Records Store (starts empty at 0; populated dynamically by TypingBackend)
@@ -74,39 +86,65 @@ SDL_FColor fc(SDL_Color c) {
     return SDL_FColor{c.r / 255.f, c.g / 255.f, c.b / 255.f, (c.a / 255.f) * g_alpha};
 }
 
-using ColorFn = std::function<SDL_Color(float, float)>;
-ColorFn solid(SDL_Color c) { return [c](float, float) { return c; }; }
-ColorFn vgrad(SDL_Color a, SDL_Color b, float y0, float y1) {
-    return [=](float, float y) { return lerpCol(a, b, (y - y0) / std::max(0.001f, y1 - y0)); };
+struct ColorPaint {
+    SDL_Color a{0, 0, 0, 0};
+    SDL_Color b{0, 0, 0, 0};
+    float y0 = 0.f;
+    float invSpan = 0.f;
+    bool isGrad = false;
+    SDL_Color operator()(float, float y) const {
+        return isGrad ? lerpCol(a, b, (y - y0) * invSpan) : a;
+    }
+};
+ColorPaint solid(SDL_Color c) { return ColorPaint{c, c, 0.f, 0.f, false}; }
+ColorPaint vgrad(SDL_Color a, SDL_Color b, float y0, float y1) {
+    return ColorPaint{a, b, y0, 1.f / std::max(0.001f, y1 - y0), true};
 }
 
-std::vector<SDL_FPoint> perimRR(float x, float y, float w, float h, float r) {
+std::vector<SDL_FPoint> g_polyA, g_polyB, g_polyC, g_polyD, g_polyE;
+std::vector<SDL_Vertex> g_verts;
+std::vector<int>        g_idxs;
+
+void buildPerimRR(float x, float y, float w, float h, float r, std::vector<SDL_FPoint>& p) {
     r = clampf(r, 0.f, std::max(0.f, std::min(w, h) * 0.5f));
     const int SEG = 9;
-    std::vector<SDL_FPoint> p;
-    p.reserve(4 * (SEG + 1));
-    auto arc = [&](float cx, float cy, float a0) {
-        for (int i = 0; i <= SEG; i++) {
-            float a = (a0 + 90.f * i / SEG) * PI_F / 180.f;
-            p.push_back({cx + r * std::cos(a), cy + r * std::sin(a)});
+    static float cosT[4][SEG + 1], sinT[4][SEG + 1];
+    static bool init = false;
+    if (!init) {
+        static const float a0s[4] = {180.f, 270.f, 0.f, 90.f};
+        for (int k = 0; k < 4; ++k) {
+            for (int i = 0; i <= SEG; ++i) {
+                float a = (a0s[k] + 90.f * i / SEG) * PI_F / 180.f;
+                cosT[k][i] = std::cos(a);
+                sinT[k][i] = std::sin(a);
+            }
         }
-    };
-    arc(x + r,     y + r,     180.f);
-    arc(x + w - r, y + r,     270.f);
-    arc(x + w - r, y + h - r, 0.f);
-    arc(x + r,     y + h - r, 90.f);
-    return p;
+        init = true;
+    }
+    p.clear();
+    if (p.capacity() < 4 * (SEG + 1)) p.reserve(4 * (SEG + 1));
+    const float cxs[4] = {x + r, x + w - r, x + w - r, x + r};
+    const float cys[4] = {y + r, y + r, y + h - r, y + h - r};
+    for (int k = 0; k < 4; ++k) {
+        for (int i = 0; i <= SEG; ++i) p.push_back({cxs[k] + r * cosT[k][i], cys[k] + r * sinT[k][i]});
+    }
 }
 
-std::vector<SDL_FPoint> perimCircle(float cx, float cy, float r) {
+void buildPerimCircle(float cx, float cy, float r, std::vector<SDL_FPoint>& p) {
     const int SEG = 28;
-    std::vector<SDL_FPoint> p;
-    p.reserve(SEG);
-    for (int i = 0; i < SEG; i++) {
-        float a = 2.f * PI_F * i / SEG;
-        p.push_back({cx + r * std::cos(a), cy + r * std::sin(a)});
+    static float cosT[SEG], sinT[SEG];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < SEG; ++i) {
+            float a = 2.f * PI_F * i / SEG;
+            cosT[i] = std::cos(a);
+            sinT[i] = std::sin(a);
+        }
+        init = true;
     }
-    return p;
+    p.clear();
+    if (p.capacity() < SEG) p.reserve(SEG);
+    for (int i = 0; i < SEG; ++i) p.push_back({cx + r * cosT[i], cy + r * sinT[i]});
 }
 
 float polyArea(const std::vector<SDL_FPoint>& p) {
@@ -118,10 +156,10 @@ float polyArea(const std::vector<SDL_FPoint>& p) {
     return (float)(a * 0.5);
 }
 
-std::vector<SDL_FPoint> offsetPoly(const std::vector<SDL_FPoint>& p, float d) {
+void buildOffsetPoly(const std::vector<SDL_FPoint>& p, float d, std::vector<SDL_FPoint>& o) {
     int n = (int)p.size();
     float sgn = polyArea(p) >= 0 ? 1.f : -1.f;
-    std::vector<SDL_FPoint> o(n);
+    o.resize(n);
     auto dist = [&](int a, int b) { return std::hypot(p[a].x - p[b].x, p[a].y - p[b].y); };
     for (int i = 0; i < n; i++) {
         int a = i, b = i;
@@ -136,7 +174,6 @@ std::vector<SDL_FPoint> offsetPoly(const std::vector<SDL_FPoint>& p, float d) {
         if (l > 1e-6f) { nx /= l; ny /= l; }
         o[i] = {p[i].x + sgn * nx * d, p[i].y + sgn * ny * d};
     }
-    return o;
 }
 
 void emit(const std::vector<SDL_Vertex>& v, const std::vector<int>& idx) {
@@ -144,90 +181,96 @@ void emit(const std::vector<SDL_Vertex>& v, const std::vector<int>& idx) {
     SDL_RenderGeometry(g_ren, nullptr, v.data(), (int)v.size(), idx.data(), (int)idx.size());
 }
 
-void fillPolyFn(const std::vector<SDL_FPoint>& p, const ColorFn& cf, bool aa = true) {
+void fillPolyFn(const std::vector<SDL_FPoint>& p, const ColorPaint& cf, bool aa = true) {
     int n = (int)p.size();
     if (n < 3) return;
     SDL_FPoint cen{0, 0};
     for (auto& q : p) { cen.x += q.x; cen.y += q.y; }
     cen.x /= n; cen.y /= n;
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
-    v.reserve(n * 2 + 1);
-    v.push_back({cen, fc(cf(cen.x, cen.y)), {0, 0}});
-    for (auto& q : p) v.push_back({q, fc(cf(q.x, q.y)), {0, 0}});
-    for (int i = 0; i < n; i++) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % n); }
+    g_verts.clear();
+    g_idxs.clear();
+    g_verts.push_back({cen, fc(cf(cen.x, cen.y)), {0, 0}});
+    for (auto& q : p) g_verts.push_back({q, fc(cf(q.x, q.y)), {0, 0}});
+    for (int i = 0; i < n; i++) { g_idxs.push_back(0); g_idxs.push_back(1 + i); g_idxs.push_back(1 + (i + 1) % n); }
     if (aa) {
-        auto o = offsetPoly(p, 1.0f);
+        buildOffsetPoly(p, 1.0f, g_polyE);
         for (int i = 0; i < n; i++) {
             SDL_Color c = cf(p[i].x, p[i].y);
             c.a = 0;
-            v.push_back({o[i], fc(c), {0, 0}});
+            g_verts.push_back({g_polyE[i], fc(c), {0, 0}});
         }
         for (int i = 0; i < n; i++) {
             int j = (i + 1) % n;
-            idx.push_back(1 + i); idx.push_back(1 + j); idx.push_back(1 + n + i);
-            idx.push_back(1 + j); idx.push_back(1 + n + j); idx.push_back(1 + n + i);
+            g_idxs.push_back(1 + i); g_idxs.push_back(1 + j); g_idxs.push_back(1 + n + i);
+            g_idxs.push_back(1 + j); g_idxs.push_back(1 + n + j); g_idxs.push_back(1 + n + i);
         }
     }
-    emit(v, idx);
+    emit(g_verts, g_idxs);
 }
 
 void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
     int n = (int)a.size();
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
-    v.reserve(n * 2);
-    idx.reserve(n * 6);
-    for (auto& q : a) v.push_back({q, fc(ca), {0, 0}});
-    for (auto& q : b) v.push_back({q, fc(cb), {0, 0}});
+    g_verts.clear();
+    g_idxs.clear();
+    SDL_FColor fca = fc(ca), fcb = fc(cb);
+    for (auto& q : a) g_verts.push_back({q, fca, {0, 0}});
+    for (auto& q : b) g_verts.push_back({q, fcb, {0, 0}});
     for (int i = 0; i < n; i++) {
         int j = (i + 1) % n;
-        idx.push_back(i); idx.push_back(j); idx.push_back(n + i);
-        idx.push_back(j); idx.push_back(n + j); idx.push_back(n + i);
+        g_idxs.push_back(i); g_idxs.push_back(j); g_idxs.push_back(n + i);
+        g_idxs.push_back(j); g_idxs.push_back(n + j); g_idxs.push_back(n + i);
     }
-    emit(v, idx);
+    emit(g_verts, g_idxs);
 }
 
 void fillRR(float x, float y, float w, float h, float r, SDL_Color c) {
     if (c.a == 0 || w <= 0.f || h <= 0.f) return;
-    fillPolyFn(perimRR(x, y, w, h, r), solid(c), true);
+    buildPerimRR(x, y, w, h, r, g_polyA);
+    fillPolyFn(g_polyA, solid(c), true);
 }
-void fillRRG(float x, float y, float w, float h, float r, const ColorFn& cf) {
+void fillRRG(float x, float y, float w, float h, float r, const ColorPaint& cf) {
     if (w <= 0.f || h <= 0.f) return;
-    fillPolyFn(perimRR(x, y, w, h, r), cf, true);
+    buildPerimRR(x, y, w, h, r, g_polyA);
+    fillPolyFn(g_polyA, cf, true);
 }
 void ringRR(float x, float y, float w, float h, float r, float bw, SDL_Color c) {
     if (c.a == 0 || w <= 2.f * bw || h <= 2.f * bw) return;
-    auto o = perimRR(x, y, w, h, r);
-    auto in = perimRR(x + bw, y + bw, w - 2.f * bw, h - 2.f * bw, std::max(0.f, r - bw));
+    buildPerimRR(x, y, w, h, r, g_polyA);
+    buildPerimRR(x + bw, y + bw, w - 2.f * bw, h - 2.f * bw, std::max(0.f, r - bw), g_polyB);
     SDL_Color c0 = c; c0.a = 0;
-    strip(o, in, c, c);
-    strip(o, offsetPoly(o, 1.f), c, c0);
-    strip(in, offsetPoly(in, -1.f), c, c0);
+    strip(g_polyA, g_polyB, c, c);
+    buildOffsetPoly(g_polyA, 1.f, g_polyC);
+    strip(g_polyA, g_polyC, c, c0);
+    buildOffsetPoly(g_polyB, -1.f, g_polyC);
+    strip(g_polyB, g_polyC, c, c0);
 }
 void shadowRR(float x, float y, float w, float h, float r, float blur, float alpha, float dy) {
     if (alpha <= 0.002f || w <= 0.f || h <= 0.f) return;
-    auto pIn = perimRR(x, y + dy, w, h, r);
-    auto p0 = offsetPoly(pIn, 0.25f * blur);
-    auto p1 = offsetPoly(pIn, 0.58f * blur);
-    auto p2 = offsetPoly(pIn, blur);
+    buildPerimRR(x, y + dy, w, h, r, g_polyA);
+    buildOffsetPoly(g_polyA, 0.25f * blur, g_polyB);
+    buildOffsetPoly(g_polyA, 0.58f * blur, g_polyC);
+    buildOffsetPoly(g_polyA, blur, g_polyD);
     SDL_Color cZ = rgba(0, 0, 0, 0.f), c0 = rgba(0, 0, 0, alpha * 0.85f), c1 = rgba(0, 0, 0, alpha * 0.32f);
-    strip(offsetPoly(pIn, -0.35f), p0, cZ, c0);
-    strip(p0, p1, c0, c1);
-    strip(p1, p2, c1, cZ);
+    buildOffsetPoly(g_polyA, -0.35f, g_polyE);
+    strip(g_polyE, g_polyB, cZ, c0);
+    strip(g_polyB, g_polyC, c0, c1);
+    strip(g_polyC, g_polyD, c1, cZ);
 }
 void fillCircle(float cx, float cy, float r, SDL_Color c) {
     if (c.a == 0 || r <= 0.f) return;
-    fillPolyFn(perimCircle(cx, cy, r), solid(c), true);
+    buildPerimCircle(cx, cy, r, g_polyA);
+    fillPolyFn(g_polyA, solid(c), true);
 }
 void ringCircle(float cx, float cy, float r, float bw, SDL_Color c) {
     if (c.a == 0 || r <= bw) return;
-    auto o = perimCircle(cx, cy, r);
-    auto in = perimCircle(cx, cy, std::max(0.5f, r - bw));
+    buildPerimCircle(cx, cy, r, g_polyA);
+    buildPerimCircle(cx, cy, std::max(0.5f, r - bw), g_polyB);
     SDL_Color c0 = c; c0.a = 0;
-    strip(o, in, c, c);
-    strip(o, offsetPoly(o, 1.f), c, c0);
-    strip(in, offsetPoly(in, -1.f), c, c0);
+    strip(g_polyA, g_polyB, c, c);
+    buildOffsetPoly(g_polyA, 1.f, g_polyC);
+    strip(g_polyA, g_polyC, c, c0);
+    buildOffsetPoly(g_polyB, -1.f, g_polyC);
+    strip(g_polyB, g_polyC, c, c0);
 }
 void fillRect(float x, float y, float w, float h, SDL_Color c) {
     if (!g_ren || c.a == 0) return;
@@ -236,7 +279,7 @@ void fillRect(float x, float y, float w, float h, SDL_Color c) {
     SDL_FRect r{x, y, w, h};
     SDL_RenderFillRect(g_ren, &r);
 }
-void fillRectG(float x, float y, float w, float h, const ColorFn& cf) {
+void fillRectG(float x, float y, float w, float h, const ColorPaint& cf) {
     if (!g_ren) return;
     SDL_FPoint a{x, y}, b{x + w, y}, c{x + w, y + h}, d{x, y + h};
     SDL_Vertex v[4] = {{a, fc(cf(a.x, a.y)), {0, 0}}, {b, fc(cf(b.x, b.y)), {0, 0}},
@@ -247,35 +290,52 @@ void fillRectG(float x, float y, float w, float h, const ColorFn& cf) {
 void radialGlow(float cx, float cy, float r, SDL_Color c) {
     if (c.a == 0 || r <= 1.f || !g_ren) return;
     const int SEG = 28;
-    std::vector<SDL_Vertex> v; std::vector<int> idx;
-    v.reserve(SEG + 1); idx.reserve(SEG * 3);
-    v.push_back({{cx, cy}, fc(c), {0, 0}});
+    g_verts.clear(); g_idxs.clear();
+    g_verts.push_back({{cx, cy}, fc(c), {0, 0}});
     SDL_Color c0 = c; c0.a = 0;
+    SDL_FColor fc0 = fc(c0);
     for (int i = 0; i < SEG; i++) {
         float a = 2.f * PI_F * i / SEG;
-        v.push_back({{cx + r * std::cos(a), cy + r * std::sin(a)}, fc(c0), {0, 0}});
-        idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % SEG);
+        g_verts.push_back({{cx + r * std::cos(a), cy + r * std::sin(a)}, fc0, {0, 0}});
+        g_idxs.push_back(0); g_idxs.push_back(1 + i); g_idxs.push_back(1 + (i + 1) % SEG);
     }
-    emit(v, idx);
+    emit(g_verts, g_idxs);
 }
 void thickLine(float x0, float y0, float x1, float y1, float lw, SDL_Color c) {
     float dx = x1 - x0, dy = y1 - y0, len = std::hypot(dx, dy);
     if (len < 1e-4f || c.a == 0) return;
     float nx = -dy / len * lw * 0.5f, ny = dx / len * lw * 0.5f;
-    fillPolyFn({{x0 + nx, y0 + ny}, {x1 + nx, y1 + ny}, {x1 - nx, y1 - ny}, {x0 - nx, y0 - ny}}, solid(c), true);
+    g_polyA.clear();
+    g_polyA.push_back({x0 + nx, y0 + ny});
+    g_polyA.push_back({x1 + nx, y1 + ny});
+    g_polyA.push_back({x1 - nx, y1 - ny});
+    g_polyA.push_back({x0 - nx, y0 - ny});
+    fillPolyFn(g_polyA, solid(c), true);
 }
 
 // -----------------------------------------------------------------------------
 // Font & Text Cache (Bundled Inter via LearnTypingFonts)
 // -----------------------------------------------------------------------------
-struct Tex { SDL_Texture* t = nullptr; float w = 0.f, h = 0.f; };
+struct Tex {
+    SDL_Texture* t = nullptr;
+    float w = 0.f, h = 0.f;
+    std::list<std::string>::iterator lruIt;
+};
+struct MeasEntry {
+    float w = 0.f;
+    std::list<std::string>::iterator lruIt;
+};
 struct FontStore {
     bool decoded[4] = {};
     std::vector<unsigned char> bytes[4];
     std::map<int, TTF_Font*> fonts;
     std::map<int, TTF_Font*> devaFonts;
+    std::list<std::string> texLru;
     std::unordered_map<std::string, Tex> texCache;
+    std::list<std::string> measLru;
+    std::unordered_map<std::string, MeasEntry> measCache;
     SDL_Renderer* boundRen = nullptr;
+    float boundS = 0.f;
 };
 FontStore& fstore() { static FontStore f; return f; }
 
@@ -307,6 +367,9 @@ void clearTextCaches() {
     FontStore& st = fstore();
     for (auto& kv : st.texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     st.texCache.clear();
+    st.texLru.clear();
+    st.measCache.clear();
+    st.measLru.clear();
 }
 void dropAssets() {
     clearTextCaches();
@@ -316,6 +379,7 @@ void dropAssets() {
     for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
     st.devaFonts.clear();
     st.boundRen = nullptr;
+    st.boundS = 0.f;
 }
 
 TTF_Font* fontWt(float pxF, int wt) {
@@ -325,6 +389,10 @@ TTF_Font* fontWt(float pxF, int wt) {
     FontStore& st = fstore();
     auto it = st.fonts.find(key);
     if (it != st.fonts.end()) return it->second;
+    if (st.fonts.size() >= 48) {
+        for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
+        st.fonts.clear();
+    }
     TTF_Font* f = nullptr;
     const auto& data = fontBytes(wt);
     if (!data.empty()) {
@@ -347,19 +415,50 @@ TTF_Font* devaFontWt(float pxF, int wt) {
     FontStore& st = fstore();
     auto it = st.devaFonts.find(key);
     if (it != st.devaFonts.end()) return it->second;
+    if (st.devaFonts.size() >= 24) {
+        for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+        st.devaFonts.clear();
+    }
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
     st.devaFonts[key] = df;
     return df;
 }
 
-float textW(const std::string& s, float px, int wt = 0) {
+std::string cacheKey(int px, int wt, const std::string& s) {
+    std::string k;
+    k.reserve(s.size() + 6);
+    k.push_back((char)('0' + wt));
+    k.append(reinterpret_cast<const char*>(&px), sizeof(int));
+    k.append(s);
+    return k;
+}
+
+float textW(const std::string& s, float pxF, int wt = 0) {
     if (s.empty()) return 0.f;
-    TTF_Font* f = fontWt(px, wt);
-    TTF_Font* df = devaFontWt(px, wt);
-    if (!f && !df) return s.size() * px * 0.5f;
-    int w = 0, h = 0;
-    TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
-    return (float)w;
+    FontStore& st = fstore();
+    int px = std::max(8, (int)std::lround(pxF));
+    std::string k = cacheKey(px, wt, s);
+    auto it = st.measCache.find(k);
+    if (it != st.measCache.end()) {
+        st.measLru.splice(st.measLru.end(), st.measLru, it->second.lruIt);
+        return it->second.w;
+    }
+    TTF_Font* f = fontWt((float)px, wt);
+    TTF_Font* df = devaFontWt((float)px, wt);
+    float res = 0.f;
+    if (!f && !df) res = s.size() * px * 0.5f;
+    else {
+        int w = 0, h = 0;
+        TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
+        res = (float)w;
+    }
+    while (st.measCache.size() >= 2048 && !st.measLru.empty()) {
+        st.measCache.erase(st.measLru.front());
+        st.measLru.pop_front();
+    }
+    auto lit = st.measLru.insert(st.measLru.end(), k);
+    st.measCache.emplace(std::move(k), MeasEntry{res, lit});
+    return res;
 }
 float textH(float px, int wt = 0) {
     TTF_Font* f = fontWt(px, wt);
@@ -368,12 +467,26 @@ float textH(float px, int wt = 0) {
 
 Tex makeTex(const std::string& s, float pxF, int wt) {
     FontStore& st = fstore();
-    if (st.boundRen != g_ren) { clearTextCaches(); st.boundRen = g_ren; }
-    if (st.texCache.size() > 1200) clearTextCaches();
+    if (st.boundRen != g_ren || std::fabs(st.boundS - g_s) > 1e-4f) {
+        clearTextCaches();
+        st.boundRen = g_ren;
+        st.boundS = g_s;
+    }
     int px = std::max(8, (int)std::lround(pxF));
-    std::string k = std::to_string(px) + ":" + std::to_string(wt) + ":" + s;
+    std::string k = cacheKey(px, wt, s);
     auto it = st.texCache.find(k);
-    if (it != st.texCache.end()) return it->second;
+    if (it != st.texCache.end()) {
+        st.texLru.splice(st.texLru.end(), st.texLru, it->second.lruIt);
+        return it->second;
+    }
+    while (st.texCache.size() >= 1024 && !st.texLru.empty()) {
+        auto oldIt = st.texCache.find(st.texLru.front());
+        if (oldIt != st.texCache.end()) {
+            if (oldIt->second.t) SDL_DestroyTexture(oldIt->second.t);
+            st.texCache.erase(oldIt);
+        }
+        st.texLru.pop_front();
+    }
     Tex tx;
     TTF_Font* f = fontWt((float)px, wt);
     TTF_Font* df = devaFontWt((float)px, wt);
@@ -390,7 +503,8 @@ Tex makeTex(const std::string& s, float pxF, int wt) {
             SDL_DestroySurface(sf);
         }
     }
-    st.texCache[k] = tx;
+    tx.lruIt = st.texLru.insert(st.texLru.end(), k);
+    st.texCache.emplace(std::move(k), tx);
     return tx;
 }
 
@@ -398,7 +512,11 @@ void drawText(const std::string& s, float x, float y, float px, SDL_Color c, int
     if (s.empty() || !g_ren || c.a == 0) return;
     std::string show = s;
     if (maxW > 12.f && textW(show, px, wt) > maxW) {
-        while (show.size() > 1 && textW(show + "...", px, wt) > maxW) show.pop_back();
+        while (!show.empty() && textW(show + "...", px, wt) > maxW) {
+            size_t i = show.size() - 1;
+            while (i > 0 && ((unsigned char)show[i] & 0xC0) == 0x80) --i;
+            show.resize(i);
+        }
         show += "...";
     }
     Tex tx = makeTex(show, px, wt);
@@ -408,8 +526,18 @@ void drawText(const std::string& s, float x, float y, float px, SDL_Color c, int
     SDL_FRect d{std::round(x), std::round(y), tx.w, tx.h};
     SDL_RenderTexture(g_ren, tx.t, nullptr, &d);
 }
-void drawTextCx(const std::string& s, float cx, float y, float px, SDL_Color c, int wt = 0) {
-    drawText(s, cx - textW(s, px, wt) * 0.5f, y, px, c, wt);
+void drawTextCx(const std::string& s, float cx, float y, float px, SDL_Color c, int wt = 0, float maxW = 0.f) {
+    if (s.empty() || !g_ren || c.a == 0) return;
+    std::string show = s;
+    if (maxW > 12.f && textW(show, px, wt) > maxW) {
+        while (!show.empty() && textW(show + "...", px, wt) > maxW) {
+            size_t i = show.size() - 1;
+            while (i > 0 && ((unsigned char)show[i] & 0xC0) == 0x80) --i;
+            show.resize(i);
+        }
+        show += "...";
+    }
+    drawText(show, cx - textW(show, px, wt) * 0.5f, y, px, c, wt);
 }
 
 // -----------------------------------------------------------------------------
@@ -426,11 +554,9 @@ bool pressedIn(float x, float y, float w, float h) {
     return g_mouseDown && !g_dragging && g_inputOn && inRect(x, y, w, h, g_mx, g_my) &&
            g_my >= g_clipTop && g_my <= g_clipBot;
 }
-float animTo(const std::string& key, float target, float speed = 14.f) {
-    auto it = g_anim.find(key);
-    if (it == g_anim.end()) { g_anim[key] = target; return target; }
-    it->second += (target - it->second) * (1.f - std::exp(-speed * g_dt));
-    return it->second;
+float animSlot(float& v, float target, float speed = 16.f) {
+    v += (target - v) * (1.f - std::exp(-speed * g_dt));
+    return v;
 }
 
 // -----------------------------------------------------------------------------
@@ -448,27 +574,33 @@ void renderFrame() {
     const auto& allRecs = recordStore();
     static const char* FILTERS[6] = {"All", "Raw", "Custom", "Exam", "Sprint", "Race"};
 
-    // Filter active list
-    std::vector<const Record*> filtered;
-    filtered.reserve(allRecs.size());
-    for (const auto& r : allRecs) {
-        if (g_filterIdx == 0 || r.tag == FILTERS[g_filterIdx]) filtered.push_back(&r);
-    }
-
-    int avgWpm = 0, avgAcc = 0;
-    if (!filtered.empty()) {
-        int sw = 0, sa = 0;
-        for (const auto* r : filtered) {
-            sw += std::atoi(r->wpm.c_str());
-            sa += r->acc;
+    if (g_cachedRev != g_recordsRev || g_cachedFilter != g_filterIdx) {
+        g_cachedRev = g_recordsRev;
+        g_cachedFilter = g_filterIdx;
+        g_cachedFiltered.clear();
+        g_cachedFiltered.reserve(allRecs.size());
+        for (const auto& r : allRecs) {
+            if (g_filterIdx == 0 || r.tag == FILTERS[g_filterIdx]) g_cachedFiltered.push_back(&r);
         }
-        avgWpm = (int)std::lround((double)sw / (double)filtered.size());
-        avgAcc = (int)std::lround((double)sa / (double)filtered.size());
+        g_cachedAvgWpm = 0;
+        g_cachedAvgAcc = 0;
+        if (!g_cachedFiltered.empty()) {
+            int sw = 0, sa = 0;
+            for (const auto* r : g_cachedFiltered) {
+                sw += std::atoi(r->wpm.c_str());
+                sa += r->acc;
+            }
+            g_cachedAvgWpm = (int)std::lround((double)sw / (double)g_cachedFiltered.size());
+            g_cachedAvgAcc = (int)std::lround((double)sa / (double)g_cachedFiltered.size());
+        }
     }
+    const auto& filtered = g_cachedFiltered;
+    const int avgWpm = g_cachedAvgWpm;
+    const int avgAcc = g_cachedAvgAcc;
 
     const float padX = 20.f * s;
     const float hdrH = 54.f * s;
-    const bool narrow = (W < 580.f * s);
+    const bool narrow = (W < 680.f * s);
 
     // ---- Header Bar ----
     g_inputOn = true;
@@ -486,12 +618,6 @@ void renderFrame() {
             return;
         }
 
-        float titleX = bx + btnD + 12.f * s;
-        float titleSz = (narrow ? 18.f : 19.f) * s;
-        float t1w = textW("All Test ", titleSz, 3);
-        drawText("All Test ", titleX, bcy - textH(titleSz, 3) * 0.5f, titleSz, hex(0xFFFFFF), 3);
-        drawText("History", titleX + t1w, bcy - textH(titleSz, 3) * 0.5f, titleSz, hex(0x93C5FD), 3);
-
         // Summary pill: right-aligned on wide screens, sub-row below title on narrow phone screens
         char sumTxt[96];
         std::snprintf(sumTxt, sizeof(sumTxt), "%zu Tests   |   Avg %d WPM   |   %d%% Acc",
@@ -501,32 +627,47 @@ void renderFrame() {
         float sh = 26.f * s;
         float sx = narrow ? padX : (W - padX - sw);
         float sy = narrow ? (hdrH + 2.f * s) : (bcy - sh * 0.5f);
+
+        float titleX = bx + btnD + 12.f * s;
+        float titleSz = (narrow ? 18.f : 19.f) * s;
+        float titleMaxW = std::max(40.f, (narrow ? (W - padX) : (sx - 12.f * s)) - titleX);
+        float t1w = textW("All Test ", titleSz, 3);
+        float t2w = textW("History", titleSz, 3);
+        float ty = bcy - textH(titleSz, 3) * 0.5f;
+        if (t1w + t2w <= titleMaxW) {
+            drawText("All Test ", titleX, ty, titleSz, hex(0xFFFFFF), 3);
+            drawText("History", titleX + t1w, ty, titleSz, hex(0x93C5FD), 3);
+        } else {
+            drawText("All Test History", titleX, ty, titleSz, hex(0xFFFFFF), 3, titleMaxW);
+        }
+
         fillRR(sx, sy, sw, sh, sh * 0.5f, hex(0x16263A, 0.90f));
         ringRR(sx, sy, sw, sh, sh * 0.5f, 1.f * s, hex(0x38BDF8, 0.35f));
-        drawTextCx(sumTxt, sx + sw * 0.5f, sy + (sh - textH(sSz, 2)) * 0.5f, sSz, hex(0xE0F2FE), 2);
+        drawTextCx(sumTxt, sx + sw * 0.5f, sy + (sh - textH(sSz, 2)) * 0.5f, sSz, hex(0xE0F2FE), 2, std::max(24.f, sw - 14.f * s));
     }
 
     // ---- Filter Chips Row (wraps cleanly on narrow screens) ----
-    float topArea = hdrH + (narrow ? 34.f * s : 4.f * s);
+    float topArea = hdrH + (narrow ? 36.f * s : 6.f * s);
     {
-        float cx = padX, cy = topArea, ch = 28.f * s;
+        float cx = padX, cy = topArea, ch = 32.f * s;
         float cSz = 11.5f * s;
         for (int i = 0; i < 6; ++i) {
             std::string lbl = FILTERS[i];
-            float cw = textW(lbl, cSz, 2) + 22.f * s;
+            float cw = textW(lbl, cSz, 2) + 24.f * s;
             if (cx > padX && cx + cw > W - padX) {
                 cx = padX;
-                cy += ch + 6.f * s;
+                cy += ch + 8.f * s;
             }
-            float t = animTo("flt:" + lbl, i == g_filterIdx ? 1.f : 0.f, 16.f);
-            bool pr = pressedIn(cx, cy, cw, ch);
+            float t = animSlot(g_fltAnim[i], i == g_filterIdx ? 1.f : 0.f, 16.f);
+            float hx = cx - 3.f * s, hy = cy - 3.f * s, hw = cw + 6.f * s, hh = ch + 6.f * s;
+            bool pr = pressedIn(hx, hy, hw, hh);
             SDL_Color bg = lerpCol(hex(0x132033, 0.85f), hex(0x0284C7, 0.92f), t);
             if (pr) bg = lerpCol(bg, hex(0xFFFFFF), 0.10f);
             fillRR(cx, cy, cw, ch, ch * 0.5f, bg);
             ringRR(cx, cy, cw, ch, ch * 0.5f, 1.f * s, lerpCol(hex(0x334155, 0.75f), hex(0x38BDF8, 0.85f), t));
             drawTextCx(lbl, cx + cw * 0.5f, cy + (ch - textH(cSz, 2)) * 0.5f, cSz,
                        lerpCol(hex(0xCBD5E1), hex(0xFFFFFF), t), i == g_filterIdx ? 3 : 2);
-            if (tapped(cx, cy, cw, ch)) {
+            if (tapped(hx, hy, hw, hh)) {
                 g_filterIdx = i;
                 g_scrollY = 0.f;
                 g_scrollVel = 0.f;
@@ -552,7 +693,7 @@ void renderFrame() {
 
     const int n = (int)filtered.size();
     const int rows = (n + cols - 1) / cols;
-    const float totalH = rows > 0 ? (rows * cardH + (rows - 1) * rowGap + 16.f * s) : cardH;
+    const float totalH = rows > 0 ? (10.f * s + rows * cardH + (rows - 1) * rowGap + 14.f * s) : cardH;
     g_scrollMax = std::max(0.f, totalH - listH);
     g_scrollY = clampf(g_scrollY, 0.f, g_scrollMax);
 
@@ -561,7 +702,7 @@ void renderFrame() {
         int r = i / cols;
         int c = i % cols;
         float x = padX + c * (cardW + colGap);
-        float y = listTop + 4.f * s + r * (cardH + rowGap) - g_scrollY;
+        float y = listTop + 10.f * s + r * (cardH + rowGap) - g_scrollY;
         if (y > listTop + listH + 8.f || y + cardH < listTop - 8.f) continue;
 
         bool cardPr = pressedIn(x, y, cardW, cardH);
@@ -632,8 +773,15 @@ void renderFrame() {
     }
 
     if (n == 0) {
-        drawTextCx("No tests recorded in this category yet.", W * 0.5f, listTop + listH * 0.42f,
-                   14.f * s, hex(0x94A3B8), 2);
+        float maxEW = std::max(80.f, W - 2.f * padX);
+        const char* msg = "No tests recorded in this category yet.";
+        float esz = 14.f * s;
+        if (textW(msg, esz, 2) <= maxEW) {
+            drawTextCx(msg, W * 0.5f, listTop + listH * 0.42f, esz, hex(0x94A3B8), 2);
+        } else {
+            drawTextCx("No tests recorded in", W * 0.5f, listTop + listH * 0.40f, esz, hex(0x94A3B8), 2, maxEW);
+            drawTextCx("this category yet.", W * 0.5f, listTop + listH * 0.40f + textH(esz, 2) + 4.f * s, esz, hex(0x94A3B8), 2, maxEW);
+        }
     }
 
     SDL_SetRenderClipRect(g_ren, nullptr);
@@ -646,6 +794,14 @@ void renderFrame() {
     }
 }
 
+void updateScale(int pw, int ph) {
+    if (pw > 0 && ph > 0) {
+        g_pw = pw; g_ph = ph;
+        const bool phoneNarrow = (pw < 700);
+        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
+    }
+}
+
 }  // namespace
 
 namespace Embed {
@@ -653,17 +809,15 @@ namespace Embed {
 void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph) {
     g_win = win;
     g_ren = ren;
-    if (pw > 0 && ph > 0) {
-        g_pw = pw; g_ph = ph;
-        const bool phoneNarrow = (pw < ph) || (pw < 760);
-        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
-    }
+    updateScale(pw, ph);
     g_open = true;
     g_mouseDown = false;
+    g_fingerActive = false;
     g_dragging = false;
     g_click = false;
     g_scrollY = 0.f;
     g_scrollVel = 0.f;
+    g_touchVel = 0.f;
     g_filterIdx = 0;
     g_reviewSessionId = 0;
     g_reviewReq.clear();
@@ -672,6 +826,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph) {
 void close() {
     g_open = false;
     g_mouseDown = false;
+    g_fingerActive = false;
     g_dragging = false;
     g_click = false;
 }
@@ -681,10 +836,17 @@ bool isOpen() { return g_open; }
 void addRecord(const Record& rec) {
     auto& vec = recordStore();
     vec.insert(vec.begin(), rec);
+    ++g_recordsRev;
+}
+
+void setRecords(std::vector<Record> recs) {
+    recordStore() = std::move(recs);
+    ++g_recordsRev;
 }
 
 void clearRecords() {
     recordStore().clear();
+    ++g_recordsRev;
 }
 
 const std::vector<Record>& records() {
@@ -705,11 +867,7 @@ std::string consumeReviewRequest() {
 
 void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph) {
     if (!g_open) return;
-    if (pw > 0 && ph > 0) {
-        g_pw = pw; g_ph = ph;
-        const bool phoneNarrow = (pw < ph) || (pw < 760);
-        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
-    }
+    updateScale(pw, ph);
     if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) {
         g_seenFinger = true;
     }
@@ -720,19 +878,32 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
     }
 
     switch (e.type) {
-        case SDL_EVENT_KEY_DOWN:
-            if (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK) close();
+        case SDL_EVENT_KEY_DOWN: {
+            SDL_Keycode k = e.key.key;
+            if (k == SDLK_ESCAPE || k == SDLK_AC_BACK) close();
+            else if (k == SDLK_UP) { g_scrollY = std::max(0.f, g_scrollY - 64.f * g_s); g_scrollVel = 0.f; }
+            else if (k == SDLK_DOWN) { g_scrollY = std::min(g_scrollMax, g_scrollY + 64.f * g_s); g_scrollVel = 0.f; }
+            else if (k == SDLK_PAGEUP) { g_scrollY = std::max(0.f, g_scrollY - std::max(120.f, (float)g_ph * 0.75f)); g_scrollVel = 0.f; }
+            else if (k == SDLK_PAGEDOWN) { g_scrollY = std::min(g_scrollMax, g_scrollY + std::max(120.f, (float)g_ph * 0.75f)); g_scrollVel = 0.f; }
+            else if (k == SDLK_HOME) { g_scrollY = 0.f; g_scrollVel = 0.f; }
+            else if (k == SDLK_END) { g_scrollY = g_scrollMax; g_scrollVel = 0.f; }
             break;
+        }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (e.button.button == SDL_BUTTON_LEFT && inside) {
-                g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_dragDY = 0.f;
-                g_mx = g_downX = lx; g_my = g_downY = ly;
+                g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_touchVel = 0.f;
+                g_mx = g_downX = lx;
+                g_my = g_downY = g_lastMouseY = ly;
+                g_lastMouseTs = e.button.timestamp;
             }
             break;
         case SDL_EVENT_FINGER_DOWN:
-            if (inside) {
-                g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_dragDY = 0.f;
-                g_mx = g_downX = lx; g_my = g_downY = ly;
+            if (!g_fingerActive && inside) {
+                g_fingerActive = true;
+                g_fingerId = e.tfinger.fingerID;
+                g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_touchVel = 0.f;
+                g_mx = g_downX = lx; g_my = g_downY = g_lastTouchY = ly;
+                g_lastTouchTs = e.tfinger.timestamp;
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -740,29 +911,56 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
                 g_mx = lx; g_my = ly;
                 if (g_mouseDown && !g_dragging && inside) {
                     g_click = true; g_clickX = lx; g_clickY = ly;
+                } else if (g_dragging) {
+                    g_scrollVel = clampf(g_touchVel, -4500.f * g_s, 4500.f * g_s);
                 }
                 g_mouseDown = false; g_dragging = false;
             }
             break;
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
+            if (!g_fingerActive || e.tfinger.fingerID != g_fingerId) break;
+            g_fingerActive = false;
             g_mx = lx; g_my = ly;
             if (e.type == SDL_EVENT_FINGER_UP && g_mouseDown && !g_dragging && inside) {
                 g_click = true; g_clickX = lx; g_clickY = ly;
+            } else if (g_dragging && e.type == SDL_EVENT_FINGER_UP) {
+                g_scrollVel = clampf(g_touchVel, -4500.f * g_s, 4500.f * g_s);
             }
             g_mouseDown = false; g_dragging = false;
             break;
-        case SDL_EVENT_MOUSE_MOTION:
-        case SDL_EVENT_FINGER_MOTION: {
-            float prevY = g_my;
+        case SDL_EVENT_MOUSE_MOTION: {
             g_mx = lx; g_my = ly;
-            if (g_mouseDown) {
+            if (g_mouseDown && !g_fingerActive) {
                 if (!g_dragging && std::hypot(lx - g_downX, ly - g_downY) > 7.f * g_s) g_dragging = true;
                 if (g_dragging) {
-                    float dy = ly - prevY;
+                    float dy = ly - g_lastMouseY;
                     g_scrollY -= dy;
-                    g_dragDY += dy;
+                    if (e.motion.timestamp > g_lastMouseTs) {
+                        double dts = std::max(1e-3, (double)(e.motion.timestamp - g_lastMouseTs) * 1e-9);
+                        g_touchVel = g_touchVel * 0.6f + (float)(-dy / dts) * 0.4f;
+                    }
                 }
+                g_lastMouseY = ly;
+                g_lastMouseTs = e.motion.timestamp;
+            }
+            break;
+        }
+        case SDL_EVENT_FINGER_MOTION: {
+            if (!g_fingerActive || e.tfinger.fingerID != g_fingerId) break;
+            g_mx = lx; g_my = ly;
+            if (g_mouseDown) {
+                if (!g_dragging && std::hypot(lx - g_downX, ly - g_downY) > 10.f * g_s) g_dragging = true;
+                if (g_dragging) {
+                    float dy = ly - g_lastTouchY;
+                    g_scrollY -= dy;
+                    if (e.tfinger.timestamp > g_lastTouchTs) {
+                        double dts = std::max(1e-3, (double)(e.tfinger.timestamp - g_lastTouchTs) * 1e-9);
+                        g_touchVel = g_touchVel * 0.6f + (float)(-dy / dts) * 0.4f;
+                    }
+                }
+                g_lastTouchY = ly;
+                g_lastTouchTs = e.tfinger.timestamp;
             }
             break;
         }
@@ -780,17 +978,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int pw, int ph) {
     if (!g_open || !ren) return false;
     g_ren = ren;
     g_dt = clampf(dt, 0.0005f, 0.05f);
-    if (pw > 0 && ph > 0) {
-        g_pw = pw; g_ph = ph;
-        const bool phoneNarrow = (pw < ph) || (pw < 760);
-        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
-    }
+    updateScale(pw, ph);
 
-    if (g_mouseDown && g_dragging) {
-        float v = -g_dragDY / std::max(g_dt, 0.004f);
-        g_scrollVel = g_scrollVel * 0.6f + v * 0.4f;
-        g_dragDY = 0.f;
-    } else if (!g_mouseDown) {
+    if (!g_mouseDown && std::fabs(g_scrollVel) > 0.f) {
         g_scrollY += g_scrollVel * g_dt;
         g_scrollVel *= std::exp(-5.0f * g_dt);
         if (std::fabs(g_scrollVel) < 6.f) g_scrollVel = 0.f;

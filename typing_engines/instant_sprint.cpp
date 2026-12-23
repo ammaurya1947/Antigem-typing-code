@@ -236,19 +236,43 @@ std::vector<std::string> fontCandidates(bool deva) {
 // =============================================================================
 // 4. Glyph rasterization (FreeType, by glyph ID) + GPU cache (SDL3)
 // =============================================================================
-struct GlyphEntry { SDL_Texture* tex = nullptr; int w = 0, h = 0, left = 0, top = 0; };
+struct GlyphEntry { SDL_Texture* tex = nullptr; int w = 0, h = 0, left = 0, top = 0; uint64_t lastUse = 0; };
 
 std::unordered_map<uint64_t, GlyphEntry> gGlyph;     // glyphTex: (face, px, gid) -> texture
+uint64_t                                 gGlyphTick = 0;
 std::unordered_map<int, SDL_Texture*>    gCircle;    // anti-aliased circle per radius
 std::unordered_map<uint64_t, SDL_Texture*> gRing;    // anti-aliased border ring per (radius, bw)
+
+void evictOldGlyphsIfFull() {
+    if (gGlyph.size() < 4096) return;
+    std::vector<std::pair<uint64_t, uint64_t>> ages;
+    ages.reserve(gGlyph.size());
+    for (const auto& kv : gGlyph) ages.emplace_back(kv.second.lastUse, kv.first);
+    size_t kill = std::min<size_t>(512, ages.size() / 4);
+    std::nth_element(ages.begin(), ages.begin() + (ptrdiff_t)kill, ages.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < kill; ++i) {
+        auto it = gGlyph.find(ages[i].second);
+        if (it != gGlyph.end()) {
+            if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+            gGlyph.erase(it);
+        }
+    }
+}
 
 GlyphEntry& getGlyph(int faceId, int px, uint32_t gid) {
     uint64_t key = ((uint64_t)faceId << 56) | ((uint64_t)(uint32_t)px << 32) | gid;
     auto it = gGlyph.find(key);
-    if (it != gGlyph.end() && (it->second.tex || it->second.w == 0)) return it->second;
+    if (it != gGlyph.end() && (it->second.tex || it->second.w == 0)) {
+        it->second.lastUse = ++gGlyphTick;
+        return it->second;
+    }
+
+    evictOldGlyphsIfFull();
 
     FontFace& f = gFace[faceId];
     GlyphEntry e;
+    e.lastUse = ++gGlyphTick;
     if (f.ok) {
         f.setSize(px);
         // Always rasterize by glyph ID coming from HarfBuzz, never by character code.
@@ -284,8 +308,13 @@ GlyphEntry& getGlyph(int faceId, int px, uint32_t gid) {
 }
 
 SDL_Texture* circleTex(int r) {
+    r = std::clamp(r, 1, 256);
     auto it = gCircle.find(r);
     if (it != gCircle.end()) return it->second;
+    if (gCircle.size() >= 128) {
+        for (auto& kv : gCircle) if (kv.second) SDL_DestroyTexture(kv.second);
+        gCircle.clear();
+    }
     int d = 2 * r;
     SDL_Surface* sf = SDL_CreateSurface(d, d, SDL_PIXELFORMAT_RGBA32);
     if (!sf) return nullptr;
@@ -315,9 +344,15 @@ void invalidateTextures() {
 }
 
 SDL_Texture* ringTex(int r, int bw) {
+    r = std::clamp(r, 1, 256);
+    bw = std::clamp(bw, 1, r);
     uint64_t key = ((uint64_t)(uint32_t)r << 16) | (uint32_t)bw;
     auto it = gRing.find(key);
     if (it != gRing.end()) return it->second;
+    if (gRing.size() >= 128) {
+        for (auto& kv : gRing) if (kv.second) SDL_DestroyTexture(kv.second);
+        gRing.clear();
+    }
     int d = 2 * r;
     SDL_Surface* sf = SDL_CreateSurface(d, d, SDL_PIXELFORMAT_RGBA32);
     if (!sf) return nullptr;
@@ -352,6 +387,11 @@ struct ShapedGlyph {
 };
 struct Shaped { std::vector<ShapedGlyph> g; int width = 0; int n = 0; };
 
+hb_buffer_t* gHbBuf = nullptr;
+void destroyHbBuf() {
+    if (gHbBuf) { hb_buffer_destroy(gHbBuf); gHbBuf = nullptr; }
+}
+
 Shaped shapeRaw(int faceId, int px, const std::string& utf8) {
     Shaped out;
     FontFace& f = gFace[faceId];
@@ -360,8 +400,11 @@ Shaped shapeRaw(int faceId, int px, const std::string& utf8) {
     if (u.empty() || !f.ok) return out;
     f.setSize(px);
 
-    std::vector<uint32_t> text(u.begin(), u.end());
-    hb_buffer_t* buf = hb_buffer_create();
+    static std::vector<uint32_t> text;
+    text.assign(u.begin(), u.end());
+    if (!gHbBuf) gHbBuf = hb_buffer_create();
+    else hb_buffer_reset(gHbBuf);
+    hb_buffer_t* buf = gHbBuf;
     hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_CHARACTERS);
     hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
     const bool deva = (faceId == FACE_DEVA);
@@ -374,13 +417,15 @@ Shaped shapeRaw(int faceId, int px, const std::string& utf8) {
     hb_glyph_info_t*     gi = hb_buffer_get_glyph_infos(buf, &n);
     hb_glyph_position_t* gp = hb_buffer_get_glyph_positions(buf, &n);
 
-    std::vector<uint32_t> clusters;
+    static std::vector<uint32_t> clusters;
+    clusters.clear();
     clusters.reserve(n);
     for (unsigned i = 0; i < n; ++i) clusters.push_back(gi[i].cluster);
     std::sort(clusters.begin(), clusters.end());
     clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
 
     int pen = 0;
+    out.g.reserve(n);
     for (unsigned i = 0; i < n; ++i) {
         ShapedGlyph g;
         g.gid  = gi[i].codepoint;
@@ -399,7 +444,6 @@ Shaped shapeRaw(int faceId, int px, const std::string& utf8) {
         out.g.push_back(g);
     }
     out.width = (pen + 32) >> 6;
-    hb_buffer_destroy(buf);
     return out;
 }
 
@@ -597,9 +641,10 @@ std::mt19937& rng() {
 
 // minutes * 200 words, shuffled; a word is never repeated until the whole bank was used.
 std::vector<std::string> makePassage(int lang, int minutes) {
-    static const std::vector<std::string> en = splitWordBank(EnglishWords::englishWordsString());
-    static const std::vector<std::string> hi = splitWordBank(HindiWords::hindiWordsString());
-    const auto& bank = lang == 1 ? hi : en;
+    static std::vector<std::string> en, hi;
+    const auto& bank = (lang == 1)
+        ? (hi.empty() ? (hi = splitWordBank(HindiWords::hindiWordsString())) : hi)
+        : (en.empty() ? (en = splitWordBank(EnglishWords::englishWordsString())) : en);
     const size_t need = (size_t)minutes * 200;
     std::vector<int> order(bank.size());
     std::iota(order.begin(), order.end(), 0);
@@ -659,6 +704,7 @@ float gScroll = 0;
 float gLiveRaw = 0, gLiveNet = 0, gLiveAcc = 100, gKnobT = 0;
 
 void buildTokens(const std::vector<std::string>& words) {
+    if (gShapeCache.size() >= 8192) gShapeCache.clear();
     gTokens.clear(); gTarget.clear(); gTokenOf.clear();
     gTokens.reserve(words.size() * 2);
     for (size_t i = 0; i < words.size(); ++i) {
@@ -684,7 +730,7 @@ void buildTokens(const std::vector<std::string>& words) {
 
 // Wrap strictly by whole shaped-word width.
 void relayout(int px, int maxW) {
-    if (gShapeCache.size() > 20000) gShapeCache.clear();
+    if (gShapeCache.size() >= 8192) gShapeCache.clear();
     int x = 0, line = 0;
     for (auto& t : gTokens) {
         t.sh = &shapeWord(gTestFace, px, t.text);
@@ -867,7 +913,7 @@ void onText(const char* utf8) {
 // 9. Buttons, pointer handling (mouse + touch, High-DPI aware)
 // =============================================================================
 enum BtnId { B_EN, B_HI, B_START, B_MINUS, B_PLUS, B_QUIT, B_SUBMIT, B_COUNT };
-struct Btn { Rect r; float hov = 0, prs = 0; bool vis = false, disabled = false; };
+struct Btn { Rect r; Rect hit; float hov = 0, prs = 0; bool vis = false, disabled = false; };
 Btn gBtn[B_COUNT];
 
 float gPx = -1e6f, gPy = -1e6f;
@@ -878,14 +924,17 @@ Rect  gSliderTrack, gSliderHit, gArena;
 bool  gFingerActive = false;
 SDL_FingerID gFingerId = 0;
 
-// Registers a button for this frame (hit area + hover / press animation).
-void setBtn(int id, const SDL_Rect& rc, bool disabled = false) {
+// Registers a button for this frame (visual rect + >=44px touch hit area + hover / press animation).
+void setBtn(int id, const SDL_Rect& rc, bool disabled = false, int minHitW = 42, int minHitH = 44) {
     Btn& b = gBtn[id];
     b.r = Rect{(float)rc.x, (float)rc.y, (float)rc.w, (float)rc.h};
+    float hw = std::max(b.r.w, (float)minHitW);
+    float hh = std::max(b.r.h, (float)minHitH);
+    b.hit = Rect{b.r.x - (hw - b.r.w) * 0.5f, b.r.y - (hh - b.r.h) * 0.5f, hw, hh};
     b.vis = true; b.disabled = disabled;
     bool blocked = (gScreen == S_TYPING && gPhase == P_DONE);   // result modal is open
-    bool hov = gPresent && !disabled && !blocked && inRect(b.r, gPx, gPy);
-    bool prs = gPressed == id && !disabled && inRect(b.r, gPx, gPy);
+    bool hov = gPresent && !disabled && !blocked && inRect(b.hit, gPx, gPy);
+    bool prs = gPressed == id && !disabled && inRect(b.hit, gPx, gPy);
     b.hov = approach(b.hov, hov ? 1.f : 0.f, 16.f, gDt);
     b.prs = approach(b.prs, prs ? 1.f : 0.f, 28.f, gDt);
 }
@@ -932,6 +981,7 @@ int arenaLineH(int px) {
     FontFace& f = gFace[face];
     f.setSize(px);
     int lh = f.asc + f.desc + S(10);
+    if (gLineHCache.size() >= 64) gLineHCache.clear();
     gLineHCache[key] = lh;
     return lh;
 }
@@ -978,7 +1028,7 @@ void activate(int id) {
 void ptrDown(float x, float y) {
     gPx = x; gPy = y; gPresent = true;
     for (int i = 0; i < B_COUNT; ++i)
-        if (gBtn[i].vis && !gBtn[i].disabled && inRect(gBtn[i].r, x, y)) { gPressed = i; return; }
+        if (gBtn[i].vis && !gBtn[i].disabled && inRect(gBtn[i].hit, x, y)) { gPressed = i; return; }
     if (gScreen == S_SETUP && inRect(gSliderHit, x, y)) { gDragSlider = true; setSliderFromX(x); return; }
     if (gScreen == S_TYPING && inRect(gArena, x, y)) startTextInput();   // re-open soft keyboard
 }
@@ -991,7 +1041,7 @@ void ptrUp(float x, float y, bool touch) {
     if (gPressed >= 0) {
         int id = gPressed;
         gPressed = -1;
-        if (gBtn[id].vis && !gBtn[id].disabled && inRect(gBtn[id].r, x, y)) activate(id);
+        if (gBtn[id].vis && !gBtn[id].disabled && inRect(gBtn[id].hit, x, y)) activate(id);
     }
     gDragSlider = false;
     if (touch) { gPresent = false; gPx = gPy = -1e6f; }
@@ -1014,7 +1064,7 @@ SDL_Color accuracyColor(int acc) {
 // Setup block shown INSIDE the arena (language, time slider, start).
 void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     const float s = gS;
-    const int blockW = std::min(S(520), arenaW - S(80));
+    const int blockW = std::min(S(520), std::max(S(240), arenaW - S(40)));
     const int blockH = S(250);
     const int bx = arenaX + (arenaW - blockW) / 2;
     const int by = arenaY + std::max(S(10), (textAreaH - blockH) / 2);
@@ -1024,8 +1074,9 @@ void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     drawTextTL(F_LABEL, "LANGUAGE", bx, by, labelCol);
     const bool hindiOk = gFace[FACE_DEVA].ok;
     const int langW = (blockW - S(12)) / 2;
-    setBtn(B_EN, SDL_Rect{bx, by + S(22), langW, S(40)});
-    setBtn(B_HI, SDL_Rect{bx + langW + S(12), by + S(22), langW, S(40)}, !hindiOk);
+    const int langBtnH = std::max(34, S(40));
+    setBtn(B_EN, SDL_Rect{bx, by + S(22), langW, langBtnH});
+    setBtn(B_HI, SDL_Rect{bx + langW + S(12), by + S(22), langW, langBtnH}, !hindiOk);
     for (int i = 0; i < 2; ++i) {
         const bool selected = (gLang == i);
         drawButton(i == 0 ? B_EN : B_HI, i == 0 ? "ENGLISH" : "HINDI",
@@ -1034,12 +1085,14 @@ void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     }
     if (!hindiOk)
         drawTextTL(F_LABEL, "Hindi font missing",
-                   bx + langW + S(12), by + S(66), U_PINK);
+                   bx + langW + S(12), by + S(22) + langBtnH + S(4), U_PINK);
 
     // ----- time (slider: unchanged typing-test slider) -----
     const std::string minutesText = std::to_string(gMinutes) + (gMinutes == 1 ? " MINUTE" : " MINUTES");
+    const int minTextW = textW(F_VALUE, minutesText);
+    const int timeLblW = textW(F_LABEL, "TIME");
     drawTextTL(F_LABEL, "TIME", bx, by + S(96), labelCol);
-    drawTextTL(F_VALUE, minutesText, bx + blockW - textW(F_VALUE, minutesText), by + S(84), U_ACCENT);
+    drawTextTL(F_VALUE, minutesText, std::max(bx + timeLblW + S(10), bx + blockW - minTextW), by + S(84), U_ACCENT);
 
     const float sx = (float)(bx + S(14)), sw = (float)(blockW - S(28));
     const float ty = (float)(by + S(134)), th = 8 * s;
@@ -1064,7 +1117,7 @@ void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     fillRound(kx - kr + 4 * s, ty - kr + 4 * s, 2 * kr - 8 * s, 2 * kr - 8 * s, kr, C_YELLOW);
 
     // ----- start -----
-    setBtn(B_START, SDL_Rect{bx + (blockW - S(220)) / 2, by + S(196), S(220), S(46)});
+    setBtn(B_START, SDL_Rect{bx + (blockW - S(220)) / 2, by + S(196), S(220), std::max(38, S(46))});
     drawButton(B_START, "START", rgb(48, 112, 76), rgb(255, 255, 255));
 }
 
@@ -1177,8 +1230,8 @@ void drawUI() {
 
         struct GInfo { SDL_Color col; };
         struct Box { int x0, y0, x1, y1; SDL_Color c; };
-        std::vector<GInfo> gi;
-        std::vector<Box> boxes, merged;
+        static std::vector<GInfo> gi;
+        static std::vector<Box> boxes, merged;
 
         const int scrollPx = (int)std::lround(gScroll);
         const int firstLine = (int)std::floor(gScroll / (float)lineH);
@@ -1258,22 +1311,40 @@ void drawUI() {
         const int fh = textH(F_SMALL);
         const int textY = footerY + (footerH - fh) / 2;
         const int dotY = footerY + (footerH - S(10)) / 2;
-        int legendX = arenaX + S(30);
-
-        struct LegendItem { const char* label; SDL_Color color; };
-        const LegendItem items[] = {{"CORRECT", U_GREEN}, {"WRONG", U_RED}, {"SKIPPED", U_PINK}};
-        for (const LegendItem& item : items) {
-            roundI(SDL_Rect{legendX, dotY, S(10), S(10)}, S(3), item.color);
-            drawTextTL(F_SMALL, item.label, legendX + S(16), textY, rgb(133, 141, 151));
-            legendX += S(16) + textW(F_SMALL, item.label) + S(26);
-        }
 
         const bool typedEmpty = gTyped.empty();
         std::string hint = setup ? "ENTER = START     ESC = QUIT"
                          : typedEmpty ? "START TYPING"
                          : "ENTER = SUBMIT     ESC = BACK";
+        int hintW = textW(F_SMALL, hint);
+        int itemGap = S(26);
+
+        struct LegendItem { const char* label; SDL_Color color; };
+        const LegendItem items[] = {{"CORRECT", U_GREEN}, {"WRONG", U_RED}, {"SKIPPED", U_PINK}};
+        int legendNeed = 0;
+        for (int idx = 0; idx < 3; ++idx)
+            legendNeed += S(16) + textW(F_SMALL, items[idx].label) + (idx < 2 ? itemGap : 0);
+
+        if (legendNeed + S(18) + hintW > arenaW - S(48)) {
+            itemGap = S(12);
+            hint = setup ? "ENTER START · ESC QUIT"
+                 : typedEmpty ? "TYPE TO START"
+                 : "ENTER SUBMIT · ESC BACK";
+            hintW = textW(F_SMALL, hint);
+        }
+
+        int legendX = arenaX + S(24);
+        const int maxLegendX = arenaX + arenaW - S(24) - hintW - S(12);
+        for (const LegendItem& item : items) {
+            const int iw = S(16) + textW(F_SMALL, item.label);
+            if (legendX + iw > maxLegendX) break;
+            roundI(SDL_Rect{legendX, dotY, S(10), S(10)}, S(3), item.color);
+            drawTextTL(F_SMALL, item.label, legendX + S(16), textY, rgb(133, 141, 151));
+            legendX += iw + itemGap;
+        }
+
         const float hintPulse = (!setup && typedEmpty) ? 0.65f + 0.35f * std::sin(now * 3.f) : 1.f;
-        drawTextTL(F_SMALL, hint, arenaX + arenaW - S(30) - textW(F_SMALL, hint), textY,
+        drawTextTL(F_SMALL, hint, arenaX + arenaW - S(24) - hintW, textY,
                    scaleA(rgb(133, 141, 151), hintPulse));
     }
 
@@ -1284,15 +1355,29 @@ void drawUI() {
         shadowI(dash, S(14));
         panelI(dash, S(14), rgb(26, 29, 34), rgb(63, 69, 78), std::max(1, S(1)));
 
-        const int buttonsWidth = S(288);
-        int statX = dash.x + S(24);
-        const int statWidth = std::max(S(96), std::min(S(150), (dash.w - buttonsWidth - S(60)) / 4));
+        const int gapB = std::max(4, S(6));
+        int fontBW = std::max(38, S(44));
+        int quitBW = std::max(S(68), textW(F_BUTTON, "QUIT") + S(22));
+        int subBW  = std::max(S(76), textW(F_BUTTON, "SUBMIT") + S(22));
+        int buttonsWidth = fontBW * 2 + quitBW + subBW + gapB * 3;
+        const int minStatsTotal = S(264);
+        if (buttonsWidth + minStatsTotal + S(48) > dash.w) {
+            int availB = std::max(S(180), dash.w - minStatsTotal - S(48));
+            float k = (float)availB / (float)std::max(1, buttonsWidth);
+            fontBW = std::max(34, (int)std::lround(fontBW * k));
+            quitBW = std::max(S(54), (int)std::lround(quitBW * k));
+            subBW  = std::max(S(60), (int)std::lround(subBW * k));
+            buttonsWidth = fontBW * 2 + quitBW + subBW + gapB * 3;
+        }
+
+        int statX = dash.x + S(20);
+        const int statWidth = std::max(S(64), std::min(S(150), (dash.w - buttonsWidth - S(52)) / 4));
 
         auto stat = [&](const char* label, const std::string& value, SDL_Color valueColor, bool divider) {
             drawTextTL(F_LABEL, label, statX, dash.y + S(14), rgb(132, 140, 150));
             drawTextTL(F_VALUE, value, statX, dash.y + S(37), valueColor);
             statX += statWidth;
-            if (divider) fillI(SDL_Rect{statX - S(14), dash.y + S(20), 1, dash.h - S(40)}, rgb(48, 53, 61));
+            if (divider) fillI(SDL_Rect{statX - S(12), dash.y + S(20), 1, dash.h - S(40)}, rgb(48, 53, 61));
         };
 
         const int accInt = (int)std::lround(gLiveAcc);
@@ -1302,12 +1387,24 @@ void drawUI() {
         stat("ACCURACY", std::to_string(accInt) + "%", accuracyColor(accInt), true);
         stat("TIME LEFT", formatTime((int)std::ceil(left - 1e-6)), rgb(245, 247, 249), false);
 
+        static int s_cFs = -1, s_cFace = -1;
+        static float s_cAvail = -1.f, s_cScale = -1.f;
+        static bool s_canMinus = true, s_canPlus = true;
+        const int curFace = activeFace();
+        if (s_cFs != gFontLogical || s_cFace != curFace ||
+            std::fabs(s_cAvail - gViewAvailH) > 0.5f || std::fabs(s_cScale - gS) > 0.001f) {
+            s_cFs = gFontLogical; s_cFace = curFace; s_cAvail = gViewAvailH; s_cScale = gS;
+            s_canMinus = (nextFontSize(-1) != gFontLogical);
+            s_canPlus  = (nextFontSize(+1) != gFontLogical);
+        }
+
         const int buttonX = dash.x + dash.w - buttonsWidth - S(16);
-        const int buttonY = dash.y + S(27);
-        setBtn(B_MINUS,  SDL_Rect{buttonX, buttonY, S(44), S(40)}, nextFontSize(-1) == gFontLogical);
-        setBtn(B_PLUS,   SDL_Rect{buttonX + S(50), buttonY, S(44), S(40)}, nextFontSize(+1) == gFontLogical);
-        setBtn(B_QUIT,   SDL_Rect{buttonX + S(100), buttonY, S(86), S(40)});
-        setBtn(B_SUBMIT, SDL_Rect{buttonX + S(192), buttonY, S(92), S(40)}, setup || gPhase != P_RUN);
+        const int btnH = std::max(34, std::min(dashH - S(16), S(42)));
+        const int buttonY = dash.y + (dashH - btnH) / 2;
+        setBtn(B_MINUS,  SDL_Rect{buttonX, buttonY, fontBW, btnH}, !s_canMinus, std::max(36, fontBW), 44);
+        setBtn(B_PLUS,   SDL_Rect{buttonX + fontBW + gapB, buttonY, fontBW, btnH}, !s_canPlus, std::max(36, fontBW), 44);
+        setBtn(B_QUIT,   SDL_Rect{buttonX + (fontBW + gapB) * 2, buttonY, quitBW, btnH}, false, quitBW, 44);
+        setBtn(B_SUBMIT, SDL_Rect{buttonX + (fontBW + gapB) * 2 + quitBW + gapB, buttonY, subBW, btnH}, setup || gPhase != P_RUN, subBW, 44);
 
         drawButton(B_MINUS, "-", rgb(51, 56, 64), rgb(245, 247, 249));
         drawButton(B_PLUS, "+", rgb(51, 56, 64), rgb(245, 247, 249));
@@ -1460,6 +1557,7 @@ void close() {
     gSt.clear();
     gTokenOf.clear();
     for (auto& f : gFace) f.destroy();
+    destroyHbBuf();
     if (gFT) { FT_Done_FreeType(gFT); gFT = nullptr; }
     gQuitApp = false;
     sRunning = false;

@@ -79,6 +79,7 @@ struct RoomInfo {
     int joinedCount = 0;
 
     // Client-derived lobby/session metadata (not persisted to RTDB)
+    bool isCreator = false;
     bool iJoined = false;
     bool iCompleted = false;
     bool effectiveCompleted = false;

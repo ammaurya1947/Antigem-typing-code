@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace TypingBackend {
@@ -19,6 +20,7 @@ namespace {
 
 constexpr uint32_t ARCHIVE_MAGIC = 0x544D5332u; // "TMS2"
 constexpr int MAX_SAVED_SESSIONS = 120;
+constexpr size_t MAX_PRACTICE_LOGS = 2000;
 
 std::vector<SessionResult> g_sessions;
 struct PracticeRec {
@@ -30,40 +32,94 @@ struct PracticeRec {
     int wrong = 0;
 };
 std::vector<PracticeRec> g_practiceLogs;
+std::unordered_map<int64_t, std::string> g_dayKeyCache;
 bool g_loaded = false;
 uint64_t g_nextSessionId = 1;
 RetryCallback g_retryCb;
 
-std::string storeDir() {
-    char* pref = SDL_GetPrefPath("TypingMaestro", "Telemetry");
-    if (!pref) return {};
-    std::string d(pref);
-    SDL_free(pref);
+const std::string& storeDir() {
+    static const std::string d = []() -> std::string {
+        char* pref = SDL_GetPrefPath("TypingMaestro", "Telemetry");
+        if (!pref) return {};
+        std::string res(pref);
+        SDL_free(pref);
+        return res;
+    }();
     return d;
 }
 
-std::string sessionsPath() {
-    std::string d = storeDir();
-    return d.empty() ? std::string() : (d + "sessions_v2.bin");
+const std::string& sessionsPath() {
+    static const std::string p = storeDir().empty() ? std::string() : (storeDir() + "sessions_v2.bin");
+    return p;
 }
 
-std::string practiceLogPath() {
-    std::string d = storeDir();
-    return d.empty() ? std::string() : (d + "practice_log.dat");
+const std::string& practiceLogPath() {
+    static const std::string p = storeDir().empty() ? std::string() : (storeDir() + "practice_log.dat");
+    return p;
+}
+
+bool saveFileAtomic(const std::string& path, const void* data, size_t size) {
+    if (path.empty()) return false;
+    std::string tmp = path + ".tmp";
+    if (!SDL_SaveFile(tmp.c_str(), data, size)) return false;
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void decodeUtf8Into(const std::string& s, std::u32string& out) {
+    out.clear();
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    size_t n = s.size(), i = 0;
+    if (out.capacity() < n) out.reserve(n);
+    while (i < n) {
+        unsigned char c = p[i];
+        uint32_t cp = 0;
+        if (c < 0x80) { cp = c; i++; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+            cp = ((c & 0x1F) << 6) | (p[i + 1] & 0x3F); i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+            cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F); i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+            cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F); i += 4;
+        } else { i++; continue; }
+        out.push_back((char32_t)cp);
+    }
 }
 
 std::u32string utf8ToU32(const std::string& s) {
-    std::vector<uint32_t> cps = HindiKeymap::utf8Decode(s);
     std::u32string out;
-    out.reserve(cps.size());
-    for (uint32_t c : cps) out.push_back((char32_t)c);
+    decodeUtf8Into(s, out);
     return out;
+}
+
+std::string cpToUtf8(char32_t cp) {
+    char buf[4];
+    size_t len = 0;
+    if (cp < 0x80) {
+        buf[len++] = (char)cp;
+    } else if (cp < 0x800) {
+        buf[len++] = (char)(0xC0 | (cp >> 6));
+        buf[len++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        buf[len++] = (char)(0xE0 | (cp >> 12));
+        buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[len++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+        buf[len++] = (char)(0xF0 | (cp >> 18));
+        buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[len++] = (char)(0x80 | (cp & 0x3F));
+    }
+    return std::string(buf, len);
 }
 
 std::string u32ToUtf8(const std::u32string& s) {
     std::string out;
     out.reserve(s.size() * 3);
-    for (char32_t c : s) out += HindiKeymap::utf8Encode((uint32_t)c);
+    for (char32_t c : s) out += cpToUtf8(c);
     return out;
 }
 
@@ -74,7 +130,10 @@ void popLastUtf8(std::string& s) {
     s.resize(i);
 }
 
-std::string dayKey(int64_t epoch) {
+const std::string& dayKey(int64_t epoch) {
+    auto it = g_dayKeyCache.find(epoch);
+    if (it != g_dayKeyCache.end()) return it->second;
+    if (g_dayKeyCache.size() > 1024) g_dayKeyCache.clear();
     std::time_t tt = (std::time_t)epoch;
     std::tm tm{};
 #if defined(_WIN32)
@@ -84,7 +143,70 @@ std::string dayKey(int64_t epoch) {
 #endif
     char b[24];
     std::snprintf(b, sizeof(b), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-    return b;
+    return g_dayKeyCache.emplace(epoch, std::string(b)).first->second;
+}
+
+void compactPracticeLogs() {
+    if (g_practiceLogs.size() <= 512) return;
+    std::unordered_map<std::string, size_t> bucket;
+    bucket.reserve(g_practiceLogs.size());
+    std::vector<PracticeRec> merged;
+    merged.reserve(std::min(g_practiceLogs.size(), MAX_PRACTICE_LOGS));
+    for (const PracticeRec& r : g_practiceLogs) {
+        std::string key = dayKey(r.epoch);
+        key.push_back(r.hindi ? '1' : '0');
+        auto it = bucket.find(key);
+        if (it == bucket.end()) {
+            bucket.emplace(std::move(key), merged.size());
+            merged.push_back(r);
+        } else {
+            PracticeRec& dst = merged[it->second];
+            dst.epoch = std::max(dst.epoch, r.epoch);
+            dst.durationSec += std::max(0, r.durationSec);
+            dst.keys += std::max(0, r.keys);
+            dst.correct += std::max(0, r.correct);
+            dst.wrong += std::max(0, r.wrong);
+        }
+    }
+    if (merged.size() > MAX_PRACTICE_LOGS) {
+        std::sort(merged.begin(), merged.end(), [](const PracticeRec& a, const PracticeRec& b) {
+            return a.epoch < b.epoch;
+        });
+        merged.erase(merged.begin(), merged.begin() + (ptrdiff_t)(merged.size() - MAX_PRACTICE_LOGS));
+    }
+    g_practiceLogs = std::move(merged);
+}
+
+struct WordContrib {
+    int okWithSpace = 0;
+    int bad = 0;
+    int extra = 0;
+    int missed = 0;
+    bool correctWord = false;
+};
+
+struct AttemptPrefixCache {
+    size_t wordsSize = 0;
+    size_t prefixEnd = 0;
+    std::string firstWord, firstEntered;
+    std::string lastWord, lastEntered;
+    int ok = 0, bad = 0, extra = 0, missed = 0, correctWords = 0, wrongWords = 0;
+    std::vector<WordContrib> hist;
+    void clear() {
+        wordsSize = 0;
+        prefixEnd = 0;
+        firstWord.clear(); firstEntered.clear();
+        lastWord.clear(); lastEntered.clear();
+        ok = bad = extra = missed = correctWords = wrongWords = 0;
+        hist.clear();
+    }
+};
+
+std::unordered_map<const Attempt*, AttemptPrefixCache> g_attemptCaches;
+
+AttemptPrefixCache& attemptCacheFor(const Attempt* a) {
+    if (g_attemptCaches.size() > 16) g_attemptCaches.clear();
+    return g_attemptCaches[a];
 }
 
 std::string formatDateStamp(int64_t epoch) {
@@ -320,18 +442,19 @@ bool readSession(BinIn& b, SessionResult& s) {
 }
 
 void saveSessions() {
-    std::string p = sessionsPath();
+    const std::string& p = sessionsPath();
     if (p.empty()) return;
     BinOut b;
     b.pod(ARCHIVE_MAGIC);
     uint32_t cnt = (uint32_t)std::min<size_t>(g_sessions.size(), MAX_SAVED_SESSIONS);
     b.pod(cnt);
     for (uint32_t i = 0; i < cnt; ++i) writeSession(b, g_sessions[i]);
-    SDL_SaveFile(p.c_str(), b.buf.data(), b.buf.size());
+    saveFileAtomic(p, b.buf.data(), b.buf.size());
 }
 
 void savePracticeLog() {
-    std::string p = practiceLogPath();
+    compactPracticeLogs();
+    const std::string& p = practiceLogPath();
     if (p.empty()) return;
     std::ostringstream oss;
     oss << "# TM Practice Log v1\n";
@@ -340,14 +463,13 @@ void savePracticeLog() {
             << r.keys << ' ' << r.correct << ' ' << r.wrong << '\n';
     }
     std::string txt = oss.str();
-    SDL_SaveFile(p.c_str(), txt.data(), txt.size());
+    saveFileAtomic(p, txt.data(), txt.size());
 }
 
 void pushToTestHistoryUI() {
-    TestHistoryPage::Embed::clearRecords();
-    // g_sessions is stored newest-first; addRecord prepends, so iterate reverse to keep newest at index 0.
-    for (int i = (int)g_sessions.size() - 1; i >= 0; --i) {
-        const SessionResult& s = g_sessions[(size_t)i];
+    std::vector<TestHistoryPage::Record> recs;
+    recs.reserve(g_sessions.size());
+    for (const SessionResult& s : g_sessions) {
         TestHistoryPage::Record rec;
         rec.sessionId = s.id;
         rec.mode = s.modeTitle;
@@ -357,8 +479,9 @@ void pushToTestHistoryUI() {
         rec.date = s.dateLabel;
         rec.lang = s.langCode;
         rec.tag  = s.tag;
-        TestHistoryPage::Embed::addRecord(rec);
+        recs.push_back(std::move(rec));
     }
+    TestHistoryPage::Embed::setRecords(std::move(recs));
 }
 
 void syncProfileTotals() {
@@ -430,6 +553,7 @@ void Attempt::reset() {
     rightHits_ = rightErr_ = 0;
     leftTime_ = rightTime_ = 0.0;
 
+    attemptCacheFor(this).clear();
     ++version_;
     recompute();
 }
@@ -514,28 +638,29 @@ bool Attempt::typeToken(const std::string& utf8Tok, double now) {
     std::u32string uTgt = utf8ToU32(target);
     std::u32string uTok = utf8ToU32(utf8Tok);
     if (uTok.empty()) return false;
+    std::u32string uCur = utf8ToU32(entered_[cur_]);
 
     const size_t maxOverflow = 12;
     bool changed = false;
+    size_t pos = uCur.size();
     for (char32_t cp : uTok) {
         if (cp < 32 || cp == 127) continue;
-        std::u32string uCur = utf8ToU32(entered_[cur_]);
-        if (uCur.size() >= uTgt.size() + maxOverflow) break;
+        if (pos >= uTgt.size() + maxOverflow) break;
         beginIfNeeded(now);
-        size_t pos = uCur.size();
-        std::string chU8 = u32ToUtf8(std::u32string(1, cp));
-        std::string expU8 = (pos < uTgt.size()) ? u32ToUtf8(std::u32string(1, uTgt[pos])) : std::string();
+        std::string chU8 = cpToUtf8(cp);
+        std::string expU8 = (pos < uTgt.size()) ? cpToUtf8(uTgt[pos]) : std::string();
 
         entered_[cur_] += chU8;
+        pos++;
         keysTotal_++;
-        bool ok = (pos < uTgt.size() && uTgt[pos] == cp);
+        bool ok = (pos - 1 < uTgt.size() && uTgt[pos - 1] == cp);
         if (ok) {
             keysCorrect_++;
         } else {
             keysError_++;
-            if (pos >= uTgt.size() && extraDetails_.size() < 6) {
+            if (pos - 1 >= uTgt.size() && extraDetails_.size() < 6) {
                 extraDetails_.push_back(entered_[cur_] + " (+" + chU8 + ")");
-            } else if (pos < uTgt.size() && missedDetails_.size() < 6 && entered_[cur_].size() <= target.size()) {
+            } else if (pos - 1 < uTgt.size() && missedDetails_.size() < 6 && entered_[cur_].size() <= target.size()) {
                 // Capture char substitution detail if helpful
             }
         }
@@ -550,7 +675,7 @@ bool Attempt::typeToken(const std::string& utf8Tok, double now) {
                        correctChars_ + wrongChars_ + extraChars_, correctChars_, keysError_});
 
     if (cfg_.finishOnExactLastWord && !cfg_.loopWords && cur_ + 1 == words_.size() &&
-        utf8ToU32(entered_[cur_]).size() >= uTgt.size()) {
+        pos >= uTgt.size()) {
         if (entered_[cur_] == target || cfg_.charStreamSkipMode) {
             finish(now, false);
         }
@@ -659,41 +784,106 @@ void Attempt::finish(double now, bool timedOut) {
 
 void Attempt::recompute() {
     const size_t n = words_.size();
-    wordState_.assign(n, 0);
-    correctChars_ = wrongChars_ = extraChars_ = missedChars_ = 0;
-    correctWords_ = wrongWords_ = 0;
+    if (wordState_.size() != n) wordState_.resize(n, 0);
     liveError_ = false;
 
-    for (size_t i = 0; i < n && i <= cur_; ++i) {
-        std::u32string ut = utf8ToU32(words_[i]);
-        std::u32string ue = utf8ToU32(entered_[i]);
+    AttemptPrefixCache& cache = attemptCacheFor(this);
+    const size_t targetPrefix = std::min(cur_, n);
+    bool cacheValid = (cache.prefixEnd <= targetPrefix) &&
+                      (cache.prefixEnd == 0 ||
+                       (cache.wordsSize <= n &&
+                        !words_.empty() &&
+                        words_[0] == cache.firstWord &&
+                        entered_[0] == cache.firstEntered &&
+                        words_[cache.prefixEnd - 1] == cache.lastWord &&
+                        entered_[cache.prefixEnd - 1] == cache.lastEntered));
+
+    if (!cacheValid) {
+        cache.clear();
+        wordState_.assign(n, 0);
+    }
+
+    while (cache.prefixEnd > targetPrefix && !cache.hist.empty()) {
+        const WordContrib& wc = cache.hist.back();
+        cache.ok -= wc.okWithSpace;
+        cache.bad -= wc.bad;
+        cache.extra -= wc.extra;
+        cache.missed -= wc.missed;
+        if (wc.correctWord) cache.correctWords--;
+        else cache.wrongWords--;
+        cache.hist.pop_back();
+        cache.prefixEnd--;
+        wordState_[cache.prefixEnd] = 0;
+    }
+
+    if (cache.prefixEnd > 0 &&
+        (words_[cache.prefixEnd - 1] != cache.lastWord || entered_[cache.prefixEnd - 1] != cache.lastEntered)) {
+        cache.clear();
+        wordState_.assign(n, 0);
+    }
+
+    thread_local std::u32string ut, ue;
+    auto evalWord = [&](size_t i, int& ok, int& bad, int& extra, bool& exact) {
+        decodeUtf8Into(words_[i], ut);
+        decodeUtf8Into(entered_[i], ue);
         size_t m = std::min(ut.size(), ue.size());
-        int ok = 0, bad = 0;
+        ok = 0; bad = 0;
         for (size_t k = 0; k < m; ++k) {
             if (ut[k] == ue[k]) ++ok;
             else ++bad;
         }
-        int extra = ue.size() > ut.size() ? (int)(ue.size() - ut.size()) : 0;
-        bool committed = (i < cur_) || (finished_ && (endedBySpace_ || !entered_[i].empty()));
+        extra = ue.size() > ut.size() ? (int)(ue.size() - ut.size()) : 0;
+        exact = (ue == ut);
+    };
 
+    while (cache.prefixEnd < targetPrefix) {
+        size_t i = cache.prefixEnd;
+        int ok = 0, bad = 0, extra = 0; bool exact = false;
+        evalWord(i, ok, bad, extra, exact);
+        int spaceOk = (!entered_[i].empty() && i + 1 < n) ? 1 : 0;
+        int missed = (ue.size() < ut.size()) ? (int)(ut.size() - ue.size()) : 0;
+        WordContrib wc{ok + spaceOk, bad, extra, missed, exact};
+        cache.ok += wc.okWithSpace;
+        cache.bad += wc.bad;
+        cache.extra += wc.extra;
+        cache.missed += wc.missed;
+        if (exact) { wordState_[i] = 1; cache.correctWords++; }
+        else { wordState_[i] = 2; cache.wrongWords++; }
+        cache.hist.push_back(wc);
+        cache.prefixEnd++;
+        if (i == 0) { cache.firstWord = words_[0]; cache.firstEntered = entered_[0]; }
+    }
+    cache.wordsSize = n;
+    if (cache.prefixEnd > 0) {
+        cache.lastWord = words_[cache.prefixEnd - 1];
+        cache.lastEntered = entered_[cache.prefixEnd - 1];
+    }
+
+    correctChars_ = cache.ok;
+    wrongChars_ = cache.bad;
+    extraChars_ = cache.extra;
+    missedChars_ = cache.missed;
+    correctWords_ = cache.correctWords;
+    wrongWords_ = cache.wrongWords;
+
+    if (cur_ < n) {
+        int ok = 0, bad = 0, extra = 0; bool exact = false;
+        evalWord(cur_, ok, bad, extra, exact);
+        bool committed = finished_ && (endedBySpace_ || !entered_[cur_].empty());
         if (committed) {
-            int spaceOk = (!entered_[i].empty() && i + 1 < n) ? 1 : 0;
+            int spaceOk = (!entered_[cur_].empty() && cur_ + 1 < n) ? 1 : 0;
             correctChars_ += ok + spaceOk;
             wrongChars_ += bad;
             extraChars_ += extra;
             if (ue.size() < ut.size()) missedChars_ += (int)(ut.size() - ue.size());
-            if (ue == ut) {
-                wordState_[i] = 1;
-                correctWords_++;
-            } else {
-                wordState_[i] = 2;
-                wrongWords_++;
-            }
+            if (exact) { wordState_[cur_] = 1; correctWords_++; }
+            else { wordState_[cur_] = 2; wrongWords_++; }
         } else {
+            wordState_[cur_] = 0;
             correctChars_ += ok;
             wrongChars_ += bad;
             extraChars_ += extra;
-            if (i == cur_) liveError_ = !ue.empty() && (bad > 0 || extra > 0);
+            liveError_ = !ue.empty() && (bad > 0 || extra > 0);
         }
     }
 }
@@ -742,8 +932,52 @@ int Attempt::netWpm(double now) const {
 }
 
 int Attempt::peakWpm(double now) const {
-    SessionResult r = buildResult(now, false);
-    return (int)std::lround(r.peakWpm);
+    double el = elapsedSec(now);
+    double mins = std::max(el, 1.0) / 60.0;
+    int allTypedChars = correctChars_ + wrongChars_ + extraChars_;
+    float maxRaw = (allTypedChars > 0 && el >= 0.4) ? (float)((allTypedChars / 5.0) / mins) : 0.f;
+    float maxNet = (correctChars_ > 0 && el >= 0.4) ? (float)((correctChars_ / 5.0) / mins) : 0.f;
+
+    if (!events_.empty() && el > 0.4) {
+        double totalT = std::max(5.0, el);
+        int bins = 6;
+        double stepSec = 5.0;
+        if (totalT <= 30.0) { stepSec = 5.0; bins = std::max(2, (int)std::ceil(totalT / stepSec)); }
+        else if (totalT <= 70.0) { stepSec = 10.0; bins = std::max(3, (int)std::ceil(totalT / stepSec)); }
+        else if (totalT <= 180.0) { stepSec = 15.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+        else if (totalT <= 360.0) { stepSec = 30.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+        else { stepSec = 60.0; bins = std::max(4, (int)std::ceil(totalT / stepSec)); }
+        if (bins > 14) { bins = 14; stepSec = totalT / bins; }
+
+        int prevEndOk = 0, prevEndAll = 0;
+        float prevBNet = 0.f, prevBRaw = 0.f;
+        size_t evIdx = 0;
+        for (int b = 0; b < bins; ++b) {
+            double bEnd = (b == bins - 1) ? totalT : (b + 1) * stepSec;
+            double bStart = b * stepSec;
+            double bDurMin = std::max(1.0, bEnd - bStart) / 60.0;
+            while (evIdx < events_.size() && (events_[evIdx].tSec <= bEnd + 1e-4 || b == bins - 1)) {
+                evIdx++;
+            }
+            int endOk = (evIdx > 0) ? events_[evIdx - 1].cumOk : prevEndOk;
+            int endAll = (evIdx > 0) ? events_[evIdx - 1].cumTyped : prevEndAll;
+            int dOk = std::max(0, endOk - prevEndOk);
+            int dAll = std::max(0, endAll - prevEndAll);
+            prevEndOk = endOk; prevEndAll = endAll;
+
+            float bNet = (float)((dOk / 5.0) / bDurMin);
+            float bRaw = (float)((dAll / 5.0) / bDurMin);
+            if (b == bins - 1 && (bEnd - bStart) < stepSec * 0.45 && bins > 1) {
+                bNet = 0.5f * bNet + 0.5f * prevBNet;
+                bRaw = 0.5f * bRaw + 0.5f * prevBRaw;
+            }
+            bRaw = std::max(bRaw, bNet);
+            prevBNet = bNet; prevBRaw = bRaw;
+            maxNet = std::max(maxNet, bNet);
+            maxRaw = std::max(maxRaw, bRaw);
+        }
+    }
+    return (int)std::lround(std::max(maxRaw, maxNet));
 }
 
 int Attempt::accuracyPct() const {
@@ -990,10 +1224,11 @@ void loadAllPersistent() {
     KeymapHeatmap::loadPersistent();
     g_sessions.clear();
     g_practiceLogs.clear();
+    g_dayKeyCache.clear();
     g_nextSessionId = 1;
     g_loaded = true;
 
-    std::string sp = sessionsPath();
+    const std::string& sp = sessionsPath();
     if (!sp.empty()) {
         size_t sz = 0;
         if (void* raw = SDL_LoadFile(sp.c_str(), &sz)) {
@@ -1013,7 +1248,7 @@ void loadAllPersistent() {
         }
     }
 
-    std::string pp = practiceLogPath();
+    const std::string& pp = practiceLogPath();
     if (!pp.empty()) {
         size_t sz = 0;
         if (void* raw = SDL_LoadFile(pp.c_str(), &sz)) {
@@ -1038,6 +1273,7 @@ void loadAllPersistent() {
 void resetAllPersistent() {
     g_sessions.clear();
     g_practiceLogs.clear();
+    g_dayKeyCache.clear();
     g_nextSessionId = 1;
     g_loaded = true;
     KeymapHeatmap::resetPersistent();
@@ -1231,19 +1467,23 @@ std::vector<std::string> splitWordsUtf8(const std::string& text) {
 }
 
 std::string normalizeParagraphText(const std::string& in) {
-    static const struct { const char* from; const char* to; } map[] = {
-        {"\xE2\x80\x9C", "\""}, {"\xE2\x80\x9D", "\""}, {"\xE2\x80\x98", "'"}, {"\xE2\x80\x99", "'"},
-        {"\xE2\x80\x93", "-"},  {"\xE2\x80\x94", "-"},  {"\xE2\x80\xA6", "..."}, {"\xC2\xA0", " "}
+    static const struct { const char* from; size_t len; const char* to; } map[] = {
+        {"\xE2\x80\x9C", 3, "\""}, {"\xE2\x80\x9D", 3, "\""}, {"\xE2\x80\x98", 3, "'"}, {"\xE2\x80\x99", 3, "'"},
+        {"\xE2\x80\x93", 3, "-"},  {"\xE2\x80\x94", 3, "-"},  {"\xE2\x80\xA6", 3, "..."}, {"\xC2\xA0", 2, " "}
     };
     std::string out;
     out.reserve(in.size());
     for (size_t i = 0; i < in.size();) {
+        unsigned char c = (unsigned char)in[i];
+        if (c < 0xC2) {
+            out.push_back(in[i++]);
+            continue;
+        }
         bool replaced = false;
         for (const auto& m : map) {
-            size_t n = std::strlen(m.from);
-            if (in.compare(i, n, m.from) == 0) {
+            if (in.compare(i, m.len, m.from, m.len) == 0) {
                 out += m.to;
-                i += n;
+                i += m.len;
                 replaced = true;
                 break;
             }

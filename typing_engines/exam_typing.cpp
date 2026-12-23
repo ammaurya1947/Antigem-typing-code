@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -92,21 +93,32 @@ struct Font {
 struct GlyphTex {
     SDL_Texture* tex = nullptr;
     int left = 0, top = 0, w = 0, h = 0;
+    std::list<uint64_t>::iterator lruIt;
 };
 
+static constexpr size_t kMaxGlyphCache = 1024;
 std::unordered_map<uint64_t, GlyphTex> g_glyphCache;
+std::list<uint64_t> g_glyphLru;
+hb_buffer_t* g_hbBuf = nullptr;
+
+hb_buffer_t* ensureHbBuf() {
+    if (!g_hbBuf) g_hbBuf = hb_buffer_create();
+    return g_hbBuf;
+}
 
 void invalidateGlyphCache() {
     for (auto& kv : g_glyphCache) {
         if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     }
     g_glyphCache.clear();
+    g_glyphLru.clear();
 }
 
 void dropGlyphsOf(int fontId) {
     for (auto it = g_glyphCache.begin(); it != g_glyphCache.end();) {
         if ((int)(it->first >> 40) == fontId) {
             if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+            g_glyphLru.erase(it->second.lruIt);
             it = g_glyphCache.erase(it);
         } else {
             ++it;
@@ -163,7 +175,9 @@ long boldStrength(const Font* f) {
 }
 
 bool shapeChar(Font* f, uint32_t ch, uint32_t& gid, int& adv26) {
-    hb_buffer_t* buf = hb_buffer_create();
+    hb_buffer_t* buf = ensureHbBuf();
+    if (!buf) return false;
+    hb_buffer_reset(buf);
     hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
     hb_buffer_set_script(buf, HB_SCRIPT_LATIN);
     hb_buffer_set_language(buf, hb_language_from_string("en", -1));
@@ -178,7 +192,6 @@ bool shapeChar(Font* f, uint32_t ch, uint32_t& gid, int& adv26) {
         gid = gi[0].codepoint;
         adv26 = gp[0].x_advance + (f->bold ? (int)boldStrength(f) : 0);
     }
-    hb_buffer_destroy(buf);
     return ok;
 }
 
@@ -241,7 +254,9 @@ Shaped shape(Font* f, const std::u32string& u, bool deva) {
     Shaped out;
     if (!f || u.empty()) return out;
 
-    hb_buffer_t* buf = hb_buffer_create();
+    hb_buffer_t* buf = ensureHbBuf();
+    if (!buf) return out;
+    hb_buffer_reset(buf);
     hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
     hb_buffer_set_script(buf, deva ? HB_SCRIPT_DEVANAGARI : HB_SCRIPT_LATIN);
     hb_buffer_set_language(buf, hb_language_from_string(deva ? "hi" : "en", -1));
@@ -265,16 +280,30 @@ Shaped shape(Font* f, const std::u32string& u, bool deva) {
         pen += s.adv;
     }
     out.width = (pen + 32) >> 6;
-    hb_buffer_destroy(buf);
     return out;
 }
 
 GlyphTex& glyphTex(SDL_Renderer* rd, Font* f, uint32_t gid) {
     const uint64_t key = ((uint64_t)(uint32_t)f->id << 40) | gid;
     auto it = g_glyphCache.find(key);
-    if (it != g_glyphCache.end()) return it->second;
+    if (it != g_glyphCache.end()) {
+        g_glyphLru.splice(g_glyphLru.begin(), g_glyphLru, it->second.lruIt);
+        return it->second;
+    }
 
+    if (g_glyphCache.size() >= kMaxGlyphCache && !g_glyphLru.empty()) {
+        uint64_t oldKey = g_glyphLru.back();
+        g_glyphLru.pop_back();
+        auto oit = g_glyphCache.find(oldKey);
+        if (oit != g_glyphCache.end()) {
+            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+            g_glyphCache.erase(oit);
+        }
+    }
+
+    g_glyphLru.push_front(key);
     GlyphTex& e = g_glyphCache[key];
+    e.lruIt = g_glyphLru.begin();
     FT_Int32 flags = FT_LOAD_NO_BITMAP | (f->light ? FT_LOAD_TARGET_LIGHT : FT_LOAD_DEFAULT);
     if (FT_Load_Glyph(f->ft, gid, flags) != 0) return e;
     FT_GlyphSlot slot = f->ft->glyph;
@@ -303,7 +332,10 @@ GlyphTex& glyphTex(SDL_Renderer* rd, Font* f, uint32_t gid) {
     }
     e.tex = SDL_CreateTextureFromSurface(rd, sf);
     SDL_DestroySurface(sf);
-    if (e.tex) SDL_SetTextureBlendMode(e.tex, SDL_BLENDMODE_BLEND);
+    if (e.tex) {
+        SDL_SetTextureBlendMode(e.tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+    }
     return e;
 }
 
@@ -1167,33 +1199,54 @@ struct ExamSoundPlayer {
         return {};
     }
 
+    struct CachedWav {
+        bool attempted = false;
+        bool ok = false;
+        SDL_AudioSpec spec{};
+        Uint8* pcmRaw = nullptr;
+        size_t sampleCount = 0;
+    };
+    static CachedWav& sharedWav() {
+        static CachedWav w;
+        return w;
+    }
+
     bool start(bool on) {
         shutdown();
-        std::string path = findSoundPath();
-        if (path.empty()) return false;
-
-        Uint32 lenBytes = 0;
-        SDL_AudioSpec wavSpec{};
-        if (!SDL_LoadWAV(path.c_str(), &wavSpec, &pcmRaw, &lenBytes) || !pcmRaw || lenBytes < sizeof(Sint16)) {
-            if (pcmRaw) { SDL_free(pcmRaw); pcmRaw = nullptr; }
-            return false;
+        CachedWav& cw = sharedWav();
+        if (!cw.attempted) {
+            cw.attempted = true;
+            std::string path = findSoundPath();
+            if (!path.empty()) {
+                Uint32 lenBytes = 0;
+                SDL_AudioSpec wavSpec{};
+                Uint8* raw = nullptr;
+                if (SDL_LoadWAV(path.c_str(), &wavSpec, &raw, &lenBytes) && raw && lenBytes >= sizeof(Sint16)) {
+                    if (wavSpec.format == SDL_AUDIO_S16) {
+                        cw.spec = wavSpec;
+                        cw.pcmRaw = raw;
+                        cw.sampleCount = (size_t)lenBytes / sizeof(Sint16);
+                        cw.ok = true;
+                    } else {
+                        SDL_free(raw);
+                    }
+                } else if (raw) {
+                    SDL_free(raw);
+                }
+            }
         }
-        if (wavSpec.format != SDL_AUDIO_S16) {
-            SDL_free(pcmRaw);
-            pcmRaw = nullptr;
-            return false;
-        }
+        if (!cw.ok || !cw.pcmRaw || cw.sampleCount == 0) return false;
 
-        spec = wavSpec;
-        samples = reinterpret_cast<const Sint16*>(pcmRaw);
-        sampleCount = (size_t)lenBytes / sizeof(Sint16);
+        spec = cw.spec;
+        pcmRaw = cw.pcmRaw;
+        samples = reinterpret_cast<const Sint16*>(cw.pcmRaw);
+        sampleCount = cw.sampleCount;
         cursor = 0;
         gain = on ? 1.0f : 0.0f;
         active.store(on, std::memory_order_relaxed);
 
         stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &ExamSoundPlayer::callback, this);
         if (!stream) {
-            SDL_free(pcmRaw);
             pcmRaw = nullptr;
             samples = nullptr;
             sampleCount = 0;
@@ -1213,10 +1266,7 @@ struct ExamSoundPlayer {
             SDL_DestroyAudioStream(stream);
             stream = nullptr;
         }
-        if (pcmRaw) {
-            SDL_free(pcmRaw);
-            pcmRaw = nullptr;
-        }
+        pcmRaw = nullptr;
         samples = nullptr;
         sampleCount = 0;
         cursor = 0;
@@ -1236,8 +1286,14 @@ struct Session {
     SDL_Renderer* rd = nullptr;
     ExamTyping::Config cfg;
 
-    int W = 1280, H = 720, builtH = -1;
-    float S = 1.f;
+    int W = 1280, H = 720, builtH = -1, builtVpBucket = -1;
+    float S = 1.f, builtS = -1.f;
+    SDL_Renderer* builtRd = nullptr;
+    int laidW = -1, laidH = -1, laidStep = -1;
+    bool narrowLayout = false;
+    bool seenFinger = false, hasFinger = false;
+    SDL_FingerID activeFinger = 0;
+    bool softKbActive = false;
     double now = 0.0;
 
     Gfx gfx;
@@ -1286,6 +1342,7 @@ struct Session {
     int lastRemain = -1, lastWpm = -1, lastAcc = -1;
     float onlineSyncT = 0.f;
     int onlineLastWpm = -1, onlineLastAcc = -1, onlineLastKeys = -1, onlineLastErr = -1;
+    unsigned onlineLastVer = ~0u;
     std::string onlineLastTyped;
 
     // Spectator (read-only live view) state
@@ -1310,24 +1367,58 @@ struct Session {
 
     int U(float v) const { return (int)std::lround(v * S); }
 
-    int boxHeightFor(int h, float s) const {
-        int mainTop = (int)std::lround(118.f * s), mainBottom = h - (int)std::lround(12.f * s);
-        return std::max((int)std::lround(80.f * s), (mainBottom - mainTop - (int)std::lround(16.f * s)) / 2);
+    void startTextInputPlain() {
+        if (!win || spectator) return;
+        softKbActive = true;
+        SDL_PropertiesID p = SDL_CreateProperties();
+        if (!p) { SDL_StartTextInput(win); return; }
+        const bool android = SDL_strcmp(SDL_GetPlatform(), "Android") == 0;
+        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
+                              android ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE : SDL_TEXTINPUT_TYPE_TEXT);
+        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+        SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+        SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
+        SDL_StartTextInputWithProperties(win, p);
+        SDL_DestroyProperties(p);
+    }
+
+    void stopTextInputPlain() {
+        softKbActive = false;
+        if (win) SDL_StopTextInput(win);
+    }
+
+    int boxHeightFor(int h, float s, bool narrow) const {
+        int mainTop = narrow ? (int)std::lround(112.f * s) : (int)std::lround(118.f * s);
+        int bottomReserve = narrow ? (int)std::lround(60.f * s) : (int)std::lround(12.f * s);
+        int mainBottom = h - bottomReserve;
+        return std::max((int)std::lround(72.f * s), (mainBottom - mainTop - (int)std::lround(14.f * s)) / 2);
     }
 
     bool ensureAssets() {
-        if (H == builtH) return true;
-        S = (float)H / REF_H;
+        bool narrow = (W < (int)std::lround(640.f * std::clamp(std::min((float)W / 440.f, (float)H / 680.f), 0.72f, 2.5f)));
+        float targetS = (W < H)
+            ? std::clamp(std::min((float)W / 440.f, (float)H / 680.f), 0.72f, 2.5f)
+            : std::clamp(std::min((float)W / 1000.f, (float)H / REF_H), 0.68f, 2.5f);
+        float qS = std::round(targetS * 20.f) / 20.f;
+        int passVp = boxHeightFor(H, qS, narrow) - (int)std::lround(34.f * qS);
+        int vpBucket = passVp / 20;
+        if (builtH >= 0 && builtRd == rd && std::fabs(qS - builtS) < 0.001f && vpBucket == builtVpBucket) {
+            return true;
+        }
+        S = qS;
         gfx.rd = rd;
         fonts.rd = rd;
         gfx.reset();
-        int passVp = boxHeightFor(H, S) - U(35);
-        if (!fonts.build(S, passVp)) return false;
+        if (!fonts.build(S, std::max(40, passVp))) return false;
         icons.build(gfx, S);
         stepIdx = fonts.nearestDp(curDp > 0.f ? curDp : START_FONT_DP, S);
         curDp = fonts.step(stepIdx).px / S;
         lines = fonts.step(stepIdx).lines;
         builtH = H;
+        builtS = qS;
+        builtVpBucket = vpBucket;
+        builtRd = rd;
+        laidW = laidH = laidStep = -1;
         cPassAtlas = cInAtlas = -1;
         cVersion = ~0u;
         fadeT = 1.f;
@@ -1336,53 +1427,98 @@ struct Session {
     }
 
     void buildLayout() {
+        if (laidW == W && laidH == H && laidStep == stepIdx) return;
+        laidW = W;
+        laidH = H;
+        laidStep = stepIdx;
+
         Layout& l = L;
-        const Atlas& lab = fonts.ui(UF_LABEL);
         const FontStep& st = fonts.step(stepIdx);
         lines = st.lines;
 
-        l.cx = U(22);
-        l.cw = W - 2 * l.cx;
+        narrowLayout = (W < U(640));
+        l.cx = U(narrowLayout ? 12 : 22);
+        l.cw = std::max(U(120), W - 2 * l.cx);
 
-        const int pillH = U(42), btn = U(32);
-        l.pill = SDL_Rect{l.cx, U(16), 0, pillH};
-        int bx = l.cx + U(10), by = l.pill.y + (pillH - btn) / 2;
+        const int pillH = U(40), btn = U(narrowLayout ? 30 : 32);
+        l.pill = SDL_Rect{l.cx, U(narrowLayout ? 10 : 16), 0, pillH};
+        int bx = l.cx + U(narrowLayout ? 6 : 10), by = l.pill.y + (pillH - btn) / 2;
         l.rSpeaker = SDL_Rect{bx, by, btn, btn};
-        l.div1X = bx + btn + U(8);
-        int fx = l.div1X + U(9);
+        l.div1X = bx + btn + U(narrowLayout ? 4 : 8);
+        int fx = l.div1X + U(narrowLayout ? 5 : 9);
         l.rMinus = SDL_Rect{fx, by, btn, btn};
-        l.rPlus = SDL_Rect{fx + btn + U(3), by, btn, btn};
-        l.div2X = l.rPlus.x + btn + U(8);
-        int cb = U(20), cbX = l.div2X + U(9);
+        l.rPlus = SDL_Rect{fx + btn + U(2), by, btn, btn};
+        l.div2X = l.rPlus.x + btn + U(narrowLayout ? 4 : 8);
+        int cb = U(18), cbX = l.div2X + U(narrowLayout ? 5 : 9);
         l.rCheckBox = SDL_Rect{cbX, l.pill.y + (pillH - cb) / 2, cb, cb};
-        l.labelX = cbX + cb + U(8);
-        int lw = fonts.uiWidth(UF_LABEL, "Auto Scroll");
-        l.rCheckHit = SDL_Rect{cbX - U(4), l.pill.y, cb + U(8) + lw + U(8), pillH};
-        l.pill.w = l.labelX + lw + U(12) - l.pill.x;
+        l.labelX = cbX + cb + U(6);
+        const char* autoLbl = narrowLayout ? "Auto" : "Auto Scroll";
+        int lw = fonts.uiWidth(UF_LABEL, autoLbl);
+        l.rCheckHit = SDL_Rect{cbX - U(4), l.pill.y, cb + U(6) + lw + U(8), pillH};
+        l.pill.w = std::min(l.cw - (narrowLayout ? U(52) : U(120)), l.labelX + lw + U(10) - l.pill.x);
 
-        l.headerMidY = U(37);
-        int av = U(92);
-        l.avatar = SDL_Rect{l.cx + l.cw - av, U(6), av, av};
-        l.timerRight = l.avatar.x - U(16);
-        l.headerLineY = U(68);
-        l.blueBar = SDL_Rect{0, U(70), W, U(36)};
+        l.headerMidY = l.pill.y + pillH / 2;
+        int av = narrowLayout ? U(44) : U(92);
+        l.avatar = SDL_Rect{l.cx + l.cw - av, U(narrowLayout ? 8 : 6), av, av};
+        l.timerRight = l.avatar.x - U(12);
+        l.headerLineY = narrowLayout ? U(58) : U(68);
+        l.blueBar = SDL_Rect{0, narrowLayout ? U(60) : U(70), W, U(36)};
         l.chromeBottom = l.blueBar.y + l.blueBar.h;
 
-        int mainTop = U(118), mainBottom = H - U(12);
-        int boxH = boxHeightFor(H, S);
-        int rightW = U(114);
-        int leftW = l.cw - rightW - U(20);
+        int mainTop = l.chromeBottom + U(12);
+        int bottomReserve = narrowLayout ? U(58) : U(12);
+        int mainBottom = H - bottomReserve;
+        int boxGap = U(14);
+        int boxH = std::max(U(72), (mainBottom - mainTop - boxGap) / 2);
         l.sbW = Icons::barWidth(S);
 
-        l.passBox = SDL_Rect{l.cx, mainTop, leftW, boxH};
-        l.passVp = SDL_Rect{l.passBox.x + 2, l.passBox.y + U(18), l.passBox.w - 4, boxH - U(34)};
-        l.passX = l.passBox.x + U(16);
-        l.passW = l.passBox.w - U(32) - l.sbW;
+        if (narrowLayout) {
+            int leftW = l.cw;
+            l.passBox = SDL_Rect{l.cx, mainTop, leftW, boxH};
+            l.passVp = SDL_Rect{l.passBox.x + 2, l.passBox.y + U(14), l.passBox.w - 4, std::max(U(30), boxH - U(28))};
+            l.passX = l.passBox.x + U(12);
+            l.passW = std::max(U(40), l.passBox.w - U(24) - l.sbW);
 
-        l.inBox = SDL_Rect{l.cx, mainTop + boxH + U(16), leftW, boxH};
-        l.inVp = SDL_Rect{l.inBox.x + 2, l.inBox.y + U(18), l.inBox.w - 4, boxH - U(34)};
-        l.inX = l.inBox.x + U(16);
-        l.inW = l.inBox.w - U(32);
+            l.inBox = SDL_Rect{l.cx, mainTop + boxH + boxGap, leftW, boxH};
+            l.inVp = SDL_Rect{l.inBox.x + 2, l.inBox.y + U(14), l.inBox.w - 4, std::max(U(30), boxH - U(28))};
+            l.inX = l.inBox.x + U(12);
+            l.inW = std::max(U(40), l.inBox.w - U(24));
+
+            int bh = U(40), g = U(6);
+            int sy = H - bh - U(9);
+            int sw = U(40);
+            int rem = l.cw - sw - g * 4;
+            int pw = std::max(U(40), rem / 4);
+            int x0 = l.cx;
+            l.rSwitch = SDL_Rect{x0, sy, sw, bh}; x0 += sw + g;
+            l.rWpm = SDL_Rect{x0, sy, pw, bh}; x0 += pw + g;
+            l.rAcc = SDL_Rect{x0, sy, pw, bh}; x0 += pw + g;
+            l.rQuit = SDL_Rect{x0, sy, pw, bh}; x0 += pw + g;
+            l.rSubmit = SDL_Rect{x0, sy, l.cx + l.cw - x0, bh};
+        } else {
+            int rightW = U(114);
+            int leftW = std::max(U(120), l.cw - rightW - U(20));
+
+            l.passBox = SDL_Rect{l.cx, mainTop, leftW, boxH};
+            l.passVp = SDL_Rect{l.passBox.x + 2, l.passBox.y + U(18), l.passBox.w - 4, std::max(U(30), boxH - U(34))};
+            l.passX = l.passBox.x + U(16);
+            l.passW = std::max(U(40), l.passBox.w - U(32) - l.sbW);
+
+            l.inBox = SDL_Rect{l.cx, mainTop + boxH + boxGap, leftW, boxH};
+            l.inVp = SDL_Rect{l.inBox.x + 2, l.inBox.y + U(18), l.inBox.w - 4, std::max(U(30), boxH - U(34))};
+            l.inX = l.inBox.x + U(16);
+            l.inW = std::max(U(40), l.inBox.w - U(32));
+
+            int bh = U(38), gv = U(14), sw = U(44);
+            int stackH = bh * 4 + sw + gv * 4;
+            int sy = mainBottom - stackH;
+            int sx = l.cx + leftW + U(20);
+            l.rSwitch = SDL_Rect{sx + (rightW - sw) / 2, sy, sw, sw};
+            l.rWpm = SDL_Rect{sx, sy + sw + gv, rightW, bh};
+            l.rAcc = SDL_Rect{sx, sy + sw + gv + (bh + gv), rightW, bh};
+            l.rQuit = SDL_Rect{sx, sy + sw + gv + (bh + gv) * 2, rightW, bh};
+            l.rSubmit = SDL_Rect{sx, sy + sw + gv + (bh + gv) * 3, rightW, bh};
+        }
 
         l.passLH = l.inLH = st.lh;
         l.passPad = std::max(0.f, std::floor((l.passVp.h - lines * st.lh) * 0.5f));
@@ -1391,18 +1527,7 @@ struct Session {
         l.sidebar = SDL_Rect{l.passBox.x + l.passBox.w - l.sbW - 2, l.passBox.y + 2, l.sbW, boxH - 4};
         l.rUp = SDL_Rect{l.sidebar.x, l.sidebar.y, l.sbW, l.sbW};
         l.rDown = SDL_Rect{l.sidebar.x, l.sidebar.y + l.sidebar.h - l.sbW, l.sbW, l.sbW};
-        l.trackR = SDL_Rect{l.sidebar.x, l.sidebar.y + l.sbW, l.sbW, l.sidebar.h - 2 * l.sbW};
-
-        int bh = U(38), gv = U(14), sw = U(44);
-        int stackH = bh * 4 + sw + gv * 4;
-        int sy = mainBottom - stackH;
-        int sx = l.cx + leftW + U(20);
-        l.rSwitch = SDL_Rect{sx + (rightW - sw) / 2, sy, sw, sw};
-        l.rWpm = SDL_Rect{sx, sy + sw + gv, rightW, bh};
-        l.rAcc = SDL_Rect{sx, sy + sw + gv + (bh + gv), rightW, bh};
-        l.rQuit = SDL_Rect{sx, sy + sw + gv + (bh + gv) * 2, rightW, bh};
-        l.rSubmit = SDL_Rect{sx, sy + sw + gv + (bh + gv) * 3, rightW, bh};
-        (void)lab;
+        l.trackR = SDL_Rect{l.sidebar.x, l.sidebar.y + l.sbW, l.sbW, std::max(0, l.sidebar.h - 2 * l.sbW)};
     }
 
     const SDL_Rect* rectOf(int id) const {
@@ -1452,6 +1577,7 @@ struct Session {
         lastAcc = -1;
         onlineSyncT = 0.f;
         onlineLastWpm = onlineLastAcc = onlineLastKeys = onlineLastErr = -1;
+        onlineLastVer = ~0u;
         onlineLastTyped.clear();
     }
 
@@ -1462,6 +1588,7 @@ struct Session {
 
     void openUnifiedReview(bool timedOut, const std::string& reason = "") {
         if (!open || spectator) return;
+        stopTextInputPlain();
         g_examSound.shutdown();
         att.finish(now, timedOut);
         TypingBackend::SessionResult sr = TypingBackend::commitSessionResult(att, now, timedOut);
@@ -1521,6 +1648,7 @@ struct Session {
             case B_UP:      if (!autoScroll) nudgeScroll(-L.passLH); break;
             case B_DOWN:    if (!autoScroll) nudgeScroll(+L.passLH); break;
             case B_QUIT:
+                stopTextInputPlain();
                 g_examSound.shutdown();
                 open = false;
                 spectatorUserQuit = spectator;
@@ -1549,6 +1677,7 @@ struct Session {
         SDL_Keycode sym = k.key;
         bool repeat = k.repeat != 0;
         if (sym == SDLK_ESCAPE || sym == SDLK_AC_BACK) {
+            stopTextInputPlain();
             g_examSound.shutdown();
             open = false;
             spectatorUserQuit = spectator;
@@ -1593,7 +1722,7 @@ struct Session {
             if (!repeat) submit();
             return;
         }
-        if (!USE_TEXT_INPUT && !repeat) {
+        if (!USE_TEXT_INPUT && !softKbActive && !repeat) {
             char c = keyToChar(sym, k.mod);
             if (c) {
                 if (cfg.language == "hi") {
@@ -1639,16 +1768,19 @@ struct Session {
     }
 
     void pointerUp(int x, int y) {
-        if (pressed >= 0 && pressed != B_UP && pressed != B_DOWN && hitButton(x, y) == pressed) activate(pressed);
+        if (pressed >= 0 && pressed != B_UP && pressed != B_DOWN && hitButton(x, y) == pressed) {
+            activate(pressed);
+        } else if (pressed < 0 && !dragging && !thumbDrag && trackDir == 0 && !spectator && inRect(L.inBox, x, y)) {
+            startTextInputPlain();
+        }
         pressed = -1; dragging = false; thumbDrag = false; trackDir = 0;
     }
 
     void handleEvent(const SDL_Event& e) {
-        static bool seenFinger = false;
         switch (e.type) {
             case SDL_EVENT_KEY_DOWN: onKey(e.key); break;
             case SDL_EVENT_TEXT_INPUT:
-                if (e.text.text && (USE_TEXT_INPUT || (cfg.language == "hi" && TTS::Utils::hasNonAscii(e.text.text)))) {
+                if (e.text.text && (USE_TEXT_INPUT || softKbActive || (cfg.language == "hi" && TTS::Utils::hasNonAscii(e.text.text)))) {
                     TTS::Utils::dispatchTextInputTokens(e.text.text, [&](const std::string& tok) { onToken(tok); });
                 }
                 break;
@@ -1678,12 +1810,16 @@ struct Session {
                 break;
             case SDL_EVENT_FINGER_DOWN: {
                 seenFinger = true;
+                if (hasFinger) break;
+                hasFinger = true;
+                activeFinger = e.tfinger.fingerID;
                 mouseX = mouseY = -1;
                 pointerDown((int)std::lround(e.tfinger.x), (int)std::lround(e.tfinger.y), true);
                 break;
             }
             case SDL_EVENT_FINGER_MOTION: {
                 seenFinger = true;
+                if (!hasFinger || e.tfinger.fingerID != activeFinger) break;
                 float fy = e.tfinger.y;
                 if (thumbDrag) dragThumbTo((int)std::lround(fy));
                 else if (trackDir != 0) trackY = (int)std::lround(fy);
@@ -1701,11 +1837,20 @@ struct Session {
             }
             case SDL_EVENT_FINGER_UP:
                 seenFinger = true;
+                if (!hasFinger || e.tfinger.fingerID != activeFinger) break;
+                hasFinger = false;
                 if (dragging && !autoScroll) {
                     if (e.tfinger.timestamp - lastMoveTs > 90000000ull) dragVel = 0.f;
                     if (std::fabs(dragVel) > 220.f) flingV = -dragVel;
                 }
                 pointerUp((int)std::lround(e.tfinger.x), (int)std::lround(e.tfinger.y));
+                break;
+            case SDL_EVENT_FINGER_CANCELED:
+                seenFinger = true;
+                if (!hasFinger || e.tfinger.fingerID != activeFinger) break;
+                hasFinger = false;
+                pressed = -1; dragging = false; thumbDrag = false; trackDir = 0;
+                dragVel = 0.f; flingV = 0.f;
                 break;
             default: break;
         }
@@ -1897,31 +2042,34 @@ struct Session {
             onlineSyncT += dt;
             int keysT = att.keystrokes();
             int errT  = att.keysError();
-            std::string liveTyped;
-            {
+            unsigned ver = att.version();
+            bool metaChanged = (wpm != onlineLastWpm || acc != onlineLastAcc || keysT != onlineLastKeys ||
+                                errT != onlineLastErr || ver != onlineLastVer);
+            if ((onlineSyncT >= 2.0f && metaChanged) || onlineSyncT >= 5.0f) {
+                std::string liveTyped;
                 size_t cw = att.curWord();
                 size_t nw = att.wordCount();
-                for (size_t i = 0; i < cw && i < nw; ++i) {
+                liveTyped.reserve(std::min<size_t>(6000, cw * 7 + 32));
+                for (size_t i = 0; i < cw && i < nw && liveTyped.size() < 6000; ++i) {
                     liveTyped += att.enteredWord(i);
                     liveTyped.push_back(' ');
                 }
-                if (cw < nw) liveTyped += att.enteredWord(cw);
-                else if (nw > 0) liveTyped += att.enteredWord(nw - 1);
+                if (liveTyped.size() < 6000) {
+                    if (cw < nw) liveTyped += att.enteredWord(cw);
+                    else if (nw > 0) liveTyped += att.enteredWord(nw - 1);
+                }
                 size_t cap = 6000;
                 if (liveTyped.size() > cap) {
                     size_t cut = cap;
                     while (cut > 0 && ((unsigned char)liveTyped[cut] & 0xC0) == 0x80) --cut;
                     liveTyped.resize(cut);
                 }
-            }
-            bool changed = (wpm != onlineLastWpm || acc != onlineLastAcc || keysT != onlineLastKeys ||
-                            errT != onlineLastErr || liveTyped != onlineLastTyped);
-            if ((onlineSyncT >= 2.0f && changed) || onlineSyncT >= 5.0f) {
                 onlineSyncT = 0.f;
                 onlineLastWpm = wpm;
                 onlineLastAcc = acc;
                 onlineLastKeys = keysT;
                 onlineLastErr = errT;
+                onlineLastVer = ver;
                 onlineLastTyped = liveTyped;
                 float pct = clampf((float)keysT / (float)totalChars, 0.f, 1.f);
                 cfg.onOnlineProgress(wpm, acc, pct, keysT, errT, att.correctWords(), liveTyped);
@@ -1980,7 +2128,7 @@ struct Session {
                                         brd.r, brd.g, brd.b, brd.a);
             drawIcon(icons.check, L.rCheckBox, scaleAlpha(WHITE, checkT * 1.5f));
         }
-        fonts.drawUi(UF_LABEL, "Auto Scroll", (float)L.labelX, (float)(L.rCheckBox.y + (L.rCheckBox.h - lab.height) * 0.5f), INK);
+        fonts.drawUi(UF_LABEL, narrowLayout ? "Auto" : "Auto Scroll", (float)L.labelX, (float)(L.rCheckBox.y + (L.rCheckBox.h - lab.height) * 0.5f), INK);
 
         const Atlas& tm = fonts.ui(UF_TIMER);
         bool urgent = att.started() && !att.finished() && lastRemain <= 30;
@@ -1989,23 +2137,38 @@ struct Session {
             float pulse = 0.5f + 0.5f * std::cos((float)(now * 6.2831853 * 1.5));
             timerCol = mixCol(RED, rgba(255, 165, 165), pulse * 0.65f);
         }
-        int tw = fonts.uiWidth(UF_TIMER, timerStr);
-        fonts.drawUi(UF_TIMER, timerStr, (float)(L.timerRight - tw), (float)(L.headerMidY - tm.height * 0.5f), timerCol);
-
         gfx.fill(SDL_Rect{L.cx, L.headerLineY, L.cw, (int)bw}, LINE_DDD);
         gfx.fill(L.blueBar, SKY_BLUE);
 
-        std::string kLayout = (cfg.language == "hi") ? "Keyboard Layout: Hindi INSCRIPT" : "Keyboard Layout: QWERTY";
-        fonts.drawUi(UF_LABEL, kLayout, (float)L.cx, (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), WHITE);
+        if (narrowLayout) {
+            std::string shortTimer = timerStr.size() > 11 ? timerStr.substr(11) : timerStr;
+            int stw = fonts.uiWidth(UF_BUTTON, shortTimer);
+            int rightEdge = L.cx + L.cw;
+            fonts.drawUi(UF_BUTTON, shortTimer, (float)(rightEdge - stw), (float)(L.blueBar.y + (L.blueBar.h - fonts.ui(UF_BUTTON).height) * 0.5f), WHITE);
+            std::string kLayout = (cfg.language == "hi") ? "Hindi INSCRIPT" : "QWERTY";
+            float maxKL = (float)std::max(U(40), (rightEdge - stw - U(12)) - L.cx);
+            kLayout = fonts.ellipsizeUi(UF_LABEL, kLayout, maxKL);
+            fonts.drawUi(UF_LABEL, kLayout, (float)L.cx, (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), WHITE);
+        } else {
+            int maxTimerW = std::max(U(40), L.timerRight - (L.pill.x + L.pill.w + U(12)));
+            std::string dispTimer = fonts.ellipsizeUi(UF_TIMER, timerStr, (float)maxTimerW);
+            int tw = fonts.uiWidth(UF_TIMER, dispTimer);
+            fonts.drawUi(UF_TIMER, dispTimer, (float)(L.timerRight - tw), (float)(L.headerMidY - tm.height * 0.5f), timerCol);
 
-        int kLayW = fonts.uiWidth(UF_LABEL, kLayout);
-        int maxInfoW = L.avatar.x - U(24) - (L.cx + kLayW + U(16));
-        if (maxInfoW > U(60)) {
-            std::string shownInfo = fonts.ellipsizeUi(UF_LABEL, examBarInfo, (float)maxInfoW);
-            int infoW = fonts.uiWidth(UF_LABEL, shownInfo);
-            int infoX = L.avatar.x - U(24) - infoW;
-            fonts.drawUi(UF_LABEL, shownInfo, (float)infoX,
-                         (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), rgba(255, 255, 255, 235));
+            std::string kLayout = (cfg.language == "hi") ? "Keyboard Layout: Hindi INSCRIPT" : "Keyboard Layout: QWERTY";
+            float maxKL = (float)std::max(U(80), L.avatar.x - U(24) - L.cx);
+            kLayout = fonts.ellipsizeUi(UF_LABEL, kLayout, maxKL);
+            fonts.drawUi(UF_LABEL, kLayout, (float)L.cx, (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), WHITE);
+
+            int kLayW = fonts.uiWidth(UF_LABEL, kLayout);
+            int maxInfoW = L.avatar.x - U(24) - (L.cx + kLayW + U(16));
+            if (maxInfoW > U(60)) {
+                std::string shownInfo = fonts.ellipsizeUi(UF_LABEL, examBarInfo, (float)maxInfoW);
+                int infoW = fonts.uiWidth(UF_LABEL, shownInfo);
+                int infoX = L.avatar.x - U(24) - infoW;
+                fonts.drawUi(UF_LABEL, shownInfo, (float)infoX,
+                             (float)(L.blueBar.y + (L.blueBar.h - lab.height) * 0.5f), rgba(255, 255, 255, 235));
+            }
         }
 
         {
@@ -2226,6 +2389,13 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg)
     s.H = std::max(64, fh);
     s.cfg = cfg;
     s.builtH = -1;
+    s.builtS = -1.f;
+    s.builtVpBucket = -1;
+    s.builtRd = nullptr;
+    s.laidW = s.laidH = s.laidStep = -1;
+    s.seenFinger = false;
+    s.hasFinger = false;
+    s.softKbActive = false;
     s.spectator = g_openSpectator;
     s.embedded = false;
     s.spectatorUserQuit = false;
@@ -2317,6 +2487,7 @@ void closeSpectator() { if (sess().open && sess().spectator) close(); }
 
 void close() {
     Session& s = sess();
+    s.stopTextInputPlain();
     g_examSound.shutdown();
     if (!s.open) return;
     s.open = false;
@@ -2325,6 +2496,10 @@ void close() {
     s.icons.destroy();
     s.gfx.reset();
     s.builtH = -1;
+    s.builtS = -1.f;
+    s.builtVpBucket = -1;
+    s.builtRd = nullptr;
+    s.laidW = s.laidH = s.laidStep = -1;
 }
 
 bool isOpen() { return sess().open; }
@@ -2365,6 +2540,8 @@ void resetAssets() {
     if (!s.open) return;
     fthb::invalidateGlyphCache();
     s.builtH = -1;
+    s.builtS = -1.f;
+    s.builtRd = nullptr;
 }
 
 }  // namespace Embed

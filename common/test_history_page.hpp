@@ -26,6 +26,7 @@ bool isOpen();
 
 // Prepend a new completed session record (kept at top of history & Recent Tests).
 void addRecord(const Record& rec);
+void setRecords(std::vector<Record> recs);
 void clearRecords();
 const std::vector<Record>& records();
 

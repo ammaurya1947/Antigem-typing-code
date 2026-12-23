@@ -134,8 +134,10 @@ static int   gPhoneTab = TAB_HOME;
 static float gPhoneTabAnim = 0.f;
 static float gPhoneScrollY[3] = {}, gPhoneScrollMax[3] = {}, gPhoneScrollVel[3] = {};
 static bool  gPhoneDragging = false, gPhoneDragMoved = false;
-static float gPhoneDownX = 0.f, gPhoneDownY = 0.f, gPhoneLastY = 0.f, gPhoneDragDY = 0.f;
-static bool  gCardSkipCache = false;
+static float gPhoneDownX = 0.f, gPhoneDownY = 0.f, gPhoneLastY = 0.f, gPhoneDragVel = 0.f;
+static Uint64 gPhoneLastMoveNs = 0;
+static SDL_FingerID gPhoneFingerId = 0;
+static uint64_t gFrameNo = 1;
 static int   gLastOrientMode = -1;          // -1 = unset, 0 = portrait, 1 = landscape
 static float gDeviceDpi = 0.f;
 static bool  gDeviceIsTabletProp = false;
@@ -334,13 +336,14 @@ static void setupFonts(int argc, char** argv) {
     if (deva.empty()) SDL_Log("WARNING: no Devanagari font found - Hindi keys will show boxes. Use --deva or put NotoSansDevanagari-*.ttf in ./fonts");
 }
 
-struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; bool dbg = false; };
+struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; bool dbg = false; uint64_t lastUsed = 0; };
 static std::unordered_map<std::string, TextTex> tcache;
 static TextTex& tex(int fam, int px, const std::string& s) {
     static std::string key; key.clear(); key += (char)('0' + fam); key += '|'; key += std::to_string(px); key += '|'; key += s;   // reused buffer: no allocation per lookup
     auto it = tcache.find(key);
-    if (it != tcache.end()) return it->second;
+    if (it != tcache.end()) { it->second.lastUsed = gFrameNo; return it->second; }
     TextTex tt;
+    tt.lastUsed = gFrameNo;
     TTF_Font* f = FF[fam].get(px);
     TTF_Font* df = FF[fam].getDeva(px);
     if ((f || df) && !s.empty()) {
@@ -828,7 +831,7 @@ static void drawCardLive(const Shape& sh, const CardStyle& st, float hv, float s
 // A card at rest (no hover, no sheen) is identical every frame, so its shadow + glass + gloss + border are rendered ONCE
 // into a texture and blitted with a single draw call (instead of ~600 triangles per card per frame). Hovered / animating
 // cards still use the live path, so interaction looks exactly the same.
-struct CardTex { SDL_Texture* t = nullptr; int ox = 0, oy = 0, w = 0, h = 0; bool premul = false; };
+struct CardTex { SDL_Texture* t = nullptr; int pad = 0, w = 0, h = 0; bool premul = false; uint64_t lastUsed = 0; };
 static std::unordered_map<uint64_t, CardTex> gCardCache; static float gCardCacheSC = 0; static bool gCardCacheOK = true;
 static void hashF(uint64_t& k, float v) { k ^= (uint32_t)(int32_t)std::lround(v * 8.f); k *= 1099511628211ULL; }
 static void hashC(uint64_t& k, const Col& c) { hashF(k, c.r); hashF(k, c.g); hashF(k, c.b); hashF(k, c.a * 100.f); }
@@ -838,31 +841,51 @@ static void shapeShift(Shape& s, float dx, float dy) {
     s.hx0 += dx; s.hx1 += dx; s.hy0 += dy; s.hy1 += dy; s.vx0 += dx; s.vx1 += dx; s.vy0 += dy; s.vy1 += dy;
 }
 static void cardCacheClear() { for (auto& p : gCardCache) if (p.second.t) SDL_DestroyTexture(p.second.t); gCardCache.clear(); }
+static void cardCacheEvictOldest(size_t maxEntries, size_t dropCount) {
+    if (gCardCache.size() <= maxEntries) return;
+    std::vector<std::pair<uint64_t, uint64_t>> age;
+    age.reserve(gCardCache.size());
+    for (const auto& p : gCardCache) age.push_back({p.second.lastUsed, p.first});
+    size_t n = std::min(dropCount, age.size());
+    std::partial_sort(age.begin(), age.begin() + (ptrdiff_t)n, age.end());
+    for (size_t i = 0; i < n; i++) {
+        auto it = gCardCache.find(age[i].second);
+        if (it != gCardCache.end()) {
+            if (it->second.t) SDL_DestroyTexture(it->second.t);
+            gCardCache.erase(it);
+        }
+    }
+}
 static void drawCard(const Shape& sh, const CardStyle& st, float hv, float sheenP) {
-    if (!gCardCacheOK || gCardSkipCache || hv > .004f || sheenP > 0.f || gClip) { drawCardLive(sh, st, hv, sheenP); return; }
+    if (gA < .003f) return;
+    if (!gCardCacheOK || hv > .004f || sheenP > 0.f || gClip) { drawCardLive(sh, st, hv, sheenP); return; }
     if (gCardCacheSC != SC) { cardCacheClear(); gCardCacheSC = SC; }
-    uint64_t k = 1469598103934665603ULL; hashF(k, (float)sh.cnt);
-    for (int i = 0; i < sh.cnt; i++) { hashF(k, sh.p[i].x); hashF(k, sh.p[i].y); }
+    // Key by shape coordinates relative to (bx0, by0) so scrolling hits the cache instead of re-rasterising.
+    const float sw = sh.bx1 - sh.bx0, shh = sh.by1 - sh.by0;
+    uint64_t k = 1469598103934665603ULL; hashF(k, (float)sh.cnt); hashF(k, sw); hashF(k, shh);
+    for (int i = 0; i < sh.cnt; i++) { hashF(k, sh.p[i].x - sh.bx0); hashF(k, sh.p[i].y - sh.by0); }
     hashC(k, st.top); hashC(k, st.bot); hashC(k, st.border); hashC(k, st.hot); hashC(k, st.ambient); hashC(k, st.strip);
     hashF(k, st.ambK * 100.f); hashF(k, st.bw * 100.f); hashF(k, st.gloss * 1000.f); k ^= (st.flatBorder ? 1u : 0u) | (st.hairline ? 2u : 0u); k *= 1099511628211ULL;
     auto it = gCardCache.find(k);
     if (it == gCardCache.end()) {
-        if (gCardCache.size() > 160) cardCacheClear();
-        CardTex ct; float m = std::ceil(32.f * SC);
-        ct.ox = (int)std::floor(sh.bx0 - m); ct.oy = (int)std::floor(sh.by0 - m); ct.w = (int)std::ceil(sh.bx1 + m) - ct.ox; ct.h = (int)std::ceil(sh.by1 + m) - ct.oy;
+        cardCacheEvictOldest(192, 32);
+        CardTex ct; ct.pad = (int)std::ceil(32.f * SC);
+        ct.w = (int)std::ceil(sw) + 2 * ct.pad; ct.h = (int)std::ceil(shh) + 2 * ct.pad;
+        ct.lastUsed = gFrameNo;
         if (ct.w > 4096 || ct.h > 4096 || !(ct.t = SDL_CreateTexture(REN, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, ct.w, ct.h))) { gCardCacheOK = ct.w <= 4096 && ct.h <= 4096 ? false : gCardCacheOK; drawCardLive(sh, st, hv, sheenP); return; }
         ct.premul = SDL_SetTextureBlendMode(ct.t, SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD, SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD));
         if (!ct.premul) SDL_SetTextureBlendMode(ct.t, SDL_BLENDMODE_BLEND);
         SDL_SetTextureScaleMode(ct.t, SDL_SCALEMODE_NEAREST);
         flushGeom(); SDL_SetRenderTarget(REN, ct.t); SDL_SetRenderDrawColor(REN, 0, 0, 0, 0); SDL_RenderClear(REN);
-        Shape ts = sh; shapeShift(ts, (float)-ct.ox, (float)-ct.oy); float oldA = gA; gA = 1.f;
+        Shape ts = sh; shapeShift(ts, (float)ct.pad - sh.bx0, (float)ct.pad - sh.by0); float oldA = gA; gA = 1.f;
         drawCardLive(ts, st, 0.f, 0.f); flushGeom(); gA = oldA; SDL_SetRenderTarget(REN, nullptr);
         it = gCardCache.emplace(k, ct).first;
     }
-    const CardTex& c = it->second; if (gA < .003f) return;
+    CardTex& c = it->second; c.lastUsed = gFrameNo;
     flushGeom(); Uint8 a = (Uint8)(clampf(gA, 0, 1) * 255.f + .5f);
     SDL_SetTextureAlphaMod(c.t, a); SDL_SetTextureColorMod(c.t, c.premul ? a : 255, c.premul ? a : 255, c.premul ? a : 255);
-    SDL_FRect d{(float)c.ox, (float)c.oy, (float)c.w, (float)c.h}; SDL_RenderTexture(REN, c.t, nullptr, &d);
+    SDL_FRect d{std::roundf(sh.bx0 - (float)c.pad), std::roundf(sh.by0 - (float)c.pad), (float)c.w, (float)c.h};
+    SDL_RenderTexture(REN, c.t, nullptr, &d);
 }
 [[maybe_unused]] static void fancyCard(float x, float y, float w, float h, float r, Col top, Col bot, Col border, Col glow, float glowK, float sheenP) {
     const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st; st.top = top; st.bot = bot; st.border = border; st.hot = mixc(border, WHITE, .4f);
@@ -1241,6 +1264,10 @@ static Stats cur;
 static float curY[8] = {88,88,88,88,88,88,88,88};
 static float accCurveY[8] = {88,88,88,88,88,88,88,88};
 static TypingBackend::HomeStats gLiveHS;
+static bool  gLiveHSDirty = true, gWasFullscreen = false;
+static int   gLiveHSLang = -1, gLiveHSRange = -1;
+static size_t gLiveHSRecCount = (size_t)-1;
+static float gLiveHSTimer = 0.f;
 static float barAnimClock = 0, curveClock = 0;
 static int   inspId = ID_KEY + 2 * 20 + 4;
 static float iAcc = 0, iWpm = 0, iErr = 0;
@@ -1364,6 +1391,8 @@ static void openReviewById(uint64_t sid) {
 static void activate(int id) {
     if (id >= ID_NAV_TAB && id < ID_NAV_TAB + 3) {
         gPhoneTab = id - ID_NAV_TAB;
+        gPhoneScrollVel[gPhoneTab] = 0.f;
+        gPhoneDragging = false; gPhoneDragMoved = false;
         calOpenT = false;
         return;
     }
@@ -1411,6 +1440,7 @@ static void activate(int id) {
         modeClick[1] = 1.5f;
         if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
         if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
         if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
         if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
         if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
@@ -1439,6 +1469,7 @@ static void activate(int id) {
     else if (id == ID_MODE + 2) {
         modeClick[2] = 1.5f;
         if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
         if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
         if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
         if (TypingTestSetup::isOpen()) TypingTestSetup::close();
@@ -1463,6 +1494,7 @@ static void activate(int id) {
         modeClick[3] = 1.5f;
         if (TypingArcade::Embed::isOpen()) TypingArcade::Embed::close();
         if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
         if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
         if (TypingTestSetup::isConfigOpen()) TypingTestSetup::close();
         if (CustomTypingConfig::isOpen()) CustomTypingConfig::close();
@@ -1510,6 +1542,7 @@ static void activate(int id) {
     else if (id == ID_MODE + 5) {
         modeClick[5] = 1.5f;
         if (LearnTyping::Embed::isOpen()) LearnTyping::Embed::close();
+        if (TestHistoryPage::Embed::isOpen()) TestHistoryPage::Embed::close();
         if (ProfilePage::Embed::isOpen()) ProfilePage::Embed::close();
         if (ExamConfig::Embed::isOpen()) ExamConfig::Embed::close();
         if (TypingTestSetup::isOpen()) TypingTestSetup::close();
@@ -1550,8 +1583,8 @@ static void activate(int id) {
         TypingRace::Embed::open(WIN, REN, fw, fh, ProfilePage::Embed::userName());
         showToast("Typing Race Arena opened");
     }
-    else if (id == ID_LANG || id == ID_LANG + 1) { lang = id - ID_LANG; resetInspect(); showToast(lang == 0 ? "Language: English" : "Language: Hindi"); }
-    else if (id >= ID_RANGE && id < ID_RANGE + 3) { range = id - ID_RANGE; static const char* n[3] = {"7D", "30D", "ALL"}; showToast(std::string("Telemetry range: ") + n[range]); }
+    else if (id == ID_LANG || id == ID_LANG + 1) { lang = id - ID_LANG; gLiveHSDirty = true; resetInspect(); showToast(lang == 0 ? "Language: English" : "Language: Hindi"); }
+    else if (id >= ID_RANGE && id < ID_RANGE + 3) { range = id - ID_RANGE; gLiveHSDirty = true; static const char* n[3] = {"7D", "30D", "ALL"}; showToast(std::string("Telemetry range: ") + n[range]); }
     else if (id == ID_SHIFTBTN) { shiftOn = !shiftOn; resetInspect(); showToast(shiftOn ? "Shift active" : "Shift off"); }
     else if (id >= ID_KEY && id < ID_KEY + 100) {
         int row = (id - ID_KEY) / 20, col = (id - ID_KEY) % 20;
@@ -1806,6 +1839,7 @@ static float drawPart2HeaderAndFilter(float x, float y, float w, float t, float 
     static const std::vector<std::string> ln = {"English", "Hindi"}, rn = {"7D", "30D", "ALL"};
     float tpx = F(10), gh = 28 * s;
     if (segWidth(ln, tpx) + segWidth(rn, tpx) + 24 * s > w) tpx = F(8.6f);
+    if (segWidth(ln, tpx) + segWidth(rn, tpx) + 22 * s > w) tpx = F(7.4f);
     segDraw(x + 8 * s, y + (ch - gh) / 2, ln, langPos, hx(0x7C3AED), ID_LANG, tpx);
     float rw = segWidth(rn, tpx);
     segDraw(x + w - 8 * s - rw, y + (ch - gh) / 2, rn, rangePos, hx(0x0284C7), ID_RANGE, tpx);
@@ -1959,8 +1993,8 @@ static float drawPart2KeymapDeck(float x, float y, float w, float keyH, float dt
             brd = mixc(brd, WHITE, hvv * .8f);
             fillRR(kx, fy + 2.f * s, kw, faceH, 5 * s, hx(0x03040C, .9f));
             if (hvv > .02f) glowRR(kx, fy, kw, faceH, 5 * s, brd, 5 * s, .30f * hvv);
-            fillRR(kx, fy, kw, faceH, 5 * s, brd);
-            fillRR(kx + 1.1f * s, fy + 1.1f * s, kw - 2.2f * s, faceH - 2.2f * s, 4 * s, fill);
+            fillRR(kx, fy, kw, faceH, 5 * s, fill);
+            strokeRR(kx, fy, kw, faceH, 5 * s, 1.1f * s, brd);
             text(k.label, kx + kw / 2, fy + faceH / 2, std::min(F(10), keyH * .5f), tc, 1, 1, kw - 3 * s);
             if (k.homing) { Col hc = tc; hc.a = .9f; fillRR(kx + kw / 2 - 4 * s, fy + faceH - 4.5f * s, 8 * s, 1.6f * s, .8f * s, hc); }
             addHit(id, kx, ky, kw, keyH);
@@ -2047,7 +2081,8 @@ static void drawPart3ProgressGraph(float x3, float y, float w3, float chartH3, f
             if (wv == 0) fillRR(bx, by, bw, bh, bw / 2, hx(0xFFFFFF, .10f));
             else fillRRGrad(bx, by, bw, bh, 2.5f * s, mixc(hx(0xCBD5E1), hx(0x38BDF8), hvv), mixc(hx(0x94A3B8), hx(0x0284C7), hvv));
         }
-        text(fmt("%d", wv), cx + colW / 2, wBot - 5 * s, (wv >= 100) ? F(6.8f) : F(8.4f), wv ? hx(0xCBD5E1) : hx(0x94A3B8, .6f), 1, 1);
+        bool showLbl = (colW >= 18 * s) || (i % 2 == 0) || (i == 19) || (hoverId == ID_BAR + i);
+        if (showLbl) text(fmt("%d", wv), cx + colW / 2, wBot - 5 * s, (wv >= 100) ? F(6.8f) : F(8.0f), wv ? hx(0xCBD5E1) : hx(0x94A3B8, .6f), 1, 1, colW * (colW >= 18 * s ? 1.f : 1.9f));
         addHit(ID_BAR + i, cx, wTop, colW, wBot - wTop); if (hoverId == ID_BAR + i) hoverBar = i;
     }
     if (hoverBar >= 0) {
@@ -2217,6 +2252,7 @@ static void drawCalendarPopup(float anchorX, float anchorTop, float pw, float ma
 //  One full frame
 // ============================================================================
 static void frame(float t, float dt) {
+    gFrameNo++;
     if (gReviewEmbedded && !ReviewPage::Embed::isOpen()) gReviewEmbedded = false;
     int ow = 0, oh = 0; SDL_GetRenderOutputSize(REN, &ow, &oh); W = (float)ow; H = (float)oh;
     const bool phoneUi = isPhoneUi();
@@ -2225,25 +2261,147 @@ static void frame(float t, float dt) {
     SC = phoneUi
         ? clampf(std::min(W / 390.f, H / 760.f), 0.70f, 3.2f)
         : clampf(std::min(W / 1280.f, H / 720.f), 0.45f, 4.f);
-    gPhoneTabAnim = smoothTo(gPhoneTabAnim, (float)gPhoneTab, 22.f, dt);
     const float s = SC; gT = t; shapeCacheTick();
     auto F = [&](float px) { return FS(px); };
-    // Incremental text-cache eviction: drop a few textures per frame instead of purging all (stutter).
-    for (int i = 0; i < 8 && tcache.size() > 1024; i++) {
-        auto it = tcache.begin();
-        if (it == tcache.end() || !it->second.t) break;
-        SDL_DestroyTexture(it->second.t);
-        tcache.erase(it);
+
+    // Incremental text-cache eviction: drop unused textures without stopping on null/debug entries.
+    if (tcache.size() > 1024) {
+        int dropped = 0;
+        for (auto it = tcache.begin(); it != tcache.end() && dropped < 16; ) {
+            if (gFrameNo - it->second.lastUsed > 180 || tcache.size() > 1536) {
+                if (it->second.t) SDL_DestroyTexture(it->second.t);
+                it = tcache.erase(it);
+                dropped++;
+            } else {
+                ++it;
+            }
+        }
     }
+
+    // Fullscreen engines/games/review run before Home telemetry & animation updates.
+    if (InstantSprint::Embed::isOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        InstantSprint::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (InstantSprint::Embed::isOpen()) return;
+    }
+
+    if (TypingRace::Embed::isOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        TypingRace::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        std::string editedRaceName;
+        if (TypingRace::Embed::consumeNameEdited(editedRaceName)) {
+            ProfilePage::Embed::setUserName(editedRaceName);
+        }
+        if (TypingRace::Embed::isOpen()) return;
+    }
+
+    if (TypingTestSession::isOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        TypingTestSession::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (TypingTestSession::isOpen()) return;
+    }
+
+    if (NotebookSession::Embed::isOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        NotebookSession::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (NotebookSession::Embed::isOpen()) return;
+    }
+
+    if (OnlineTestHub::isFullscreenOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        OnlineTestHub::stepAndDrawFullscreen(REN, dt, (int)W, (int)H);
+        if (OnlineTestHub::isFullscreenOpen()) return;
+    }
+
+    if (ExamTyping::Embed::isOpen()) {
+        gWasFullscreen = true;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        ExamTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (ExamTyping::Embed::isOpen()) return;
+    }
+
+    if (ReviewPage::Embed::isOpen() && !gReviewEmbedded) {
+        gWasFullscreen = true;
+        updateOrientationHint();
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        bool keep = ReviewPage::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        if (!keep) {
+            ReviewPage::CloseAction act = ReviewPage::Embed::consumeCloseAction();
+            TypingBackend::AttemptConfig retryCfg = ReviewPage::Embed::session().replayConfig;
+            ReviewPage::Embed::close();
+            DAYS = TypingBackend::buildCalendar50();
+            gLiveHSDirty = true;
+            if (act == ReviewPage::CloseAction::Retry) {
+                TypingBackend::triggerRetry(retryCfg);
+            } else {
+                closeActivePanel();
+                showToast("Returned to Home");
+            }
+        }
+        return;
+    }
+
+    if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) {
+        gWasFullscreen = true;
+        bool isArcade = TypingArcade::Embed::inFullscreenGame();
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        if (isArcade) TypingArcade::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        else LearnTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) return;
+    }
+
+    if (gWasFullscreen) {
+        gWasFullscreen = false;
+        gLiveHSDirty = true;
+        DAYS = TypingBackend::buildCalendar50();
+        mouseDown = false; pressedId = -1; gPhoneDragging = false; gPhoneDragMoved = false;
+    }
+
+    gPhoneTabAnim = smoothTo(gPhoneTabAnim, (float)gPhoneTab, 22.f, dt);
 
     hoverId = topHit(mx, my);
     if (hoverId != prevHover) { if (hoverId >= ID_KEY && hoverId < ID_KEY + 100) inspId = hoverId; prevHover = hoverId; }
-    hovA[hoverId];
-    for (auto& p : hovA) p.second = smoothTo(p.second, p.first == hoverId ? 1.f : 0.f, 32.f, dt);
+    if (hoverId >= 0) hovA[hoverId];
+    for (auto it = hovA.begin(); it != hovA.end(); ) {
+        it->second = smoothTo(it->second, it->first == hoverId ? 1.f : 0.f, 32.f, dt);
+        if (it->first != hoverId && it->second < 0.002f) it = hovA.erase(it);
+        else ++it;
+    }
     hits.clear();
 
-    // ---- live animated state (starts at 0 until real tests/drills complete) ----
-    gLiveHS = TypingBackend::computeHomeStats(lang, (TypingBackend::TimeRange)range);
+    // ---- live animated state (cached and refreshed only when dirty or periodically) ----
+    size_t recCount = TestHistoryPage::Embed::records().size();
+    gLiveHSTimer += dt;
+    if (gLiveHSDirty || gLiveHSLang != lang || gLiveHSRange != range || gLiveHSRecCount != recCount || gLiveHSTimer >= 0.5f) {
+        gLiveHS = TypingBackend::computeHomeStats(lang, (TypingBackend::TimeRange)range);
+        gLiveHSDirty = false;
+        gLiveHSLang = lang; gLiveHSRange = range; gLiveHSRecCount = recCount;
+        gLiveHSTimer = 0.f;
+    }
     Stats tg;
     tg.wpm   = gLiveHS.avgWpm;
     tg.peak  = gLiveHS.peakWpm;
@@ -2274,92 +2432,6 @@ static void frame(float t, float dt) {
     barAnimClock += dt; curveClock += dt;
     toastTimer -= dt; toastShow = smoothTo(toastShow, toastTimer > 0 ? 1.f : 0.f, 14.f, dt);
     { std::string ttToast; if (TypingTestSetup::consumeNotification(ttToast)) showToast(ttToast); }
-
-    if (InstantSprint::Embed::isOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        InstantSprint::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        if (InstantSprint::Embed::isOpen()) return;
-    }
-
-    if (TypingRace::Embed::isOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        TypingRace::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        std::string editedRaceName;
-        if (TypingRace::Embed::consumeNameEdited(editedRaceName)) {
-            ProfilePage::Embed::setUserName(editedRaceName);
-        }
-        if (TypingRace::Embed::isOpen()) return;
-    }
-
-    if (TypingTestSession::isOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        TypingTestSession::stepAndDraw(REN, dt, (int)W, (int)H);
-        if (TypingTestSession::isOpen()) return;
-    }
-
-    if (NotebookSession::Embed::isOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        NotebookSession::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        if (NotebookSession::Embed::isOpen()) return;
-    }
-
-    if (OnlineTestHub::isFullscreenOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        SDL_SetRenderScale(REN, 1.f, 1.f);
-        OnlineTestHub::stepAndDrawFullscreen(REN, dt, (int)W, (int)H);
-        if (OnlineTestHub::isFullscreenOpen()) return;
-    }
-
-    if (ExamTyping::Embed::isOpen()) {
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        ExamTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        if (ExamTyping::Embed::isOpen()) return;
-    }
-
-    if (ReviewPage::Embed::isOpen() && !gReviewEmbedded) {
-        updateOrientationHint();
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        bool keep = ReviewPage::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        if (!keep) {
-            ReviewPage::CloseAction act = ReviewPage::Embed::consumeCloseAction();
-            TypingBackend::AttemptConfig retryCfg = ReviewPage::Embed::session().replayConfig;
-            ReviewPage::Embed::close();
-            DAYS = TypingBackend::buildCalendar50();
-            if (act == ReviewPage::CloseAction::Retry) {
-                TypingBackend::triggerRetry(retryCfg);
-            } else {
-                closeActivePanel();
-                showToast("Returned to Home");
-            }
-        }
-        return;
-    }
-
-    if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) {
-        bool isArcade = TypingArcade::Embed::inFullscreenGame();
-        SDL_SetRenderTarget(REN, nullptr);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderClipRect(REN, nullptr);
-        SDL_SetRenderScale(REN, 1.f, 1.f);
-        if (isArcade) TypingArcade::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        else LearnTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
-        SDL_SetRenderClipRect(REN, nullptr);
-        SDL_SetRenderScale(REN, 1.f, 1.f);
-        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
-        if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) return;
-    }
 
     SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN);
     gA = 1.f;
@@ -2447,7 +2519,6 @@ static void frame(float t, float dt) {
         }
         gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab], 0.f, gPhoneScrollMax[gPhoneTab]);
 
-        gCardSkipCache = gPhoneDragging || std::fabs(gPhoneScrollVel[gPhoneTab]) > 2.f;
         gHitClipTop = contentTop; gHitClipBot = contentBot;
         clipOn(0.f, contentTop, W, viewH);
 
@@ -2495,7 +2566,6 @@ static void frame(float t, float dt) {
 
         clipOff();
         gHitClipTop = -1e9f; gHitClipBot = 1e9f;
-        gCardSkipCache = false;
         gA = 1.f;
 
         drawPhoneBottomNav(navX, navY, navW, navH, s);
@@ -2505,9 +2575,10 @@ static void frame(float t, float dt) {
         }
         if (toastShow > .01f) {
             gA = toastShow;
-            float tw = textW(toastMsg, F(11.5f)) + 32 * s, th = 30 * s, tx = (W - tw) / 2, ty = navY - 10 * s - th + (1 - toastShow) * 80 * s;
+            float maxTw = std::max(80 * s, W - 24 * s);
+            float tw = std::min(textW(toastMsg, F(11.5f)) + 32 * s, maxTw), th = 30 * s, tx = (W - tw) / 2, ty = navY - 10 * s - th + (1 - toastShow) * 80 * s;
             glowRR(tx, ty, tw, th, th / 2, CYAN, 12 * s, .5f); card(tx, ty, tw, th, th / 2, hx(0x0F0E1F), hx(0x00F2FE, .5f), 1);
-            text(toastMsg, W / 2, ty + th / 2, F(11.5f), WHITE, 0, 1); gA = 1;
+            text(toastMsg, W / 2, ty + th / 2, F(11.5f), WHITE, 0, 1, tw - 20 * s); gA = 1;
         }
         flushGeom();
         return;
@@ -2675,9 +2746,10 @@ static void frame(float t, float dt) {
     // ---- toast ----
     if (toastShow > .01f) {
         gA = toastShow;
-        float tw = textW(toastMsg, F(12)) + 36 * s, th = 32 * s, tx = (W - tw) / 2, ty = H - 14 * s - th + (1 - toastShow) * 80 * s;
+        float maxTw = std::max(80 * s, W - 24 * s);
+        float tw = std::min(textW(toastMsg, F(12)) + 36 * s, maxTw), th = 32 * s, tx = (W - tw) / 2, ty = H - 14 * s - th + (1 - toastShow) * 80 * s;
         glowRR(tx, ty, tw, th, th / 2, CYAN, 12 * s, .5f); card(tx, ty, tw, th, th / 2, hx(0x0F0E1F), hx(0x00F2FE, .5f), 1);
-        text(toastMsg, W / 2, ty + th / 2, F(12), WHITE, 0, 1); gA = 1;
+        text(toastMsg, W / 2, ty + th / 2, F(12), WHITE, 0, 1, tw - 22 * s); gA = 1;
     }
     flushGeom();
 }
@@ -3082,6 +3154,8 @@ int main(int argc, char** argv) {
                     ExamConfig::Embed::resetAssets();
                     CustomTypingConfig::resetAssets();
                     OnlineTestHub::resetAssets();
+                    TestHistoryPage::Embed::resetAssets();
+                    TypingTestSetup::resetAssets();
                     ProfilePage::Embed::resetAssets();
                     for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
                     tcache.clear();
@@ -3188,6 +3262,9 @@ int main(int argc, char** argv) {
                 }
             }
             if ((gamePanelOpen() || ProfilePage::Embed::isOpen() || TypingTestSetup::isConfigOpen() || ExamConfig::Embed::isOpen() || CustomTypingConfig::isOpen()) && !calOpenT) {
+                const bool isTouchMouseEv = (e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||
+                                            ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which == SDL_TOUCH_MOUSEID);
+                if (hudSeenFinger && isTouchMouseEv) continue;
                 const bool phoneEv = isPhoneUi();
                 auto coordsFor = [&](const SDL_FRect& pr, int& pw, int& ph, float& lx, float& ly, bool& inside) {
                     float gx = phoneEv ? 0.f : (pr.x + 2 * SC);
@@ -3280,15 +3357,19 @@ int main(int argc, char** argv) {
                     }
                     if (gPhoneDragMoved) {
                         float dy = my - gPhoneLastY;
+                        Uint64 ns = SDL_GetTicksNS();
+                        float mdt = gPhoneLastMoveNs ? clampf((float)(ns - gPhoneLastMoveNs) / 1e9f, 0.004f, 0.1f) : 0.016f;
+                        gPhoneDragVel = lerpf(gPhoneDragVel, clampf(-dy / mdt, -2400.f, 2400.f), 0.45f);
+                        gPhoneLastMoveNs = ns;
                         gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab] - dy, 0.f, gPhoneScrollMax[gPhoneTab]);
-                        gPhoneDragDY += dy;
                     }
                     gPhoneLastY = my;
                 }
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
                 if (phoneScrollable && gPhoneScrollMax[gPhoneTab] > 1.f) {
-                    gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab] - e.wheel.y * 48.f * SC, 0.f, gPhoneScrollMax[gPhoneTab]);
+                    float wy = (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -e.wheel.y : e.wheel.y;
+                    gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab] - wy * 48.f * SC, 0.f, gPhoneScrollMax[gPhoneTab]);
                     gPhoneScrollVel[gPhoneTab] = 0.f;
                 }
                 break;
@@ -3319,8 +3400,8 @@ int main(int argc, char** argv) {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     mx = e.button.x; my = e.button.y; mouseDown = true; pressedId = topHit(mx, my);
                     if (phoneScrollable && my < H - 72.f * SC) {
-                        gPhoneDragging = true; gPhoneDragMoved = false;
-                        gPhoneDownX = mx; gPhoneDownY = gPhoneLastY = my; gPhoneDragDY = 0.f;
+                        gPhoneDragging = true; gPhoneDragMoved = false; gPhoneFingerId = 0;
+                        gPhoneDownX = mx; gPhoneDownY = gPhoneLastY = my; gPhoneDragVel = 0.f; gPhoneLastMoveNs = SDL_GetTicksNS();
                         gPhoneScrollVel[gPhoneTab] = 0.f;
                     }
                 }
@@ -3332,22 +3413,28 @@ int main(int argc, char** argv) {
                     int id = topHit(mx, my);
                     bool match = !gPhoneDragMoved && (id >= 0 && (id == pressedId || ((id == ID_PROFILE || id == ID_PROFILE_BTN) && (pressedId == ID_PROFILE || pressedId == ID_PROFILE_BTN))));
                     if (match) activate(id);
-                    if (gPhoneDragMoved) gPhoneScrollVel[gPhoneTab] = clampf(-gPhoneDragDY * 4.5f, -1800.f, 1800.f);
-                    gPhoneDragging = false; gPhoneDragMoved = false; pressedId = -1;
+                    if (gPhoneDragMoved) {
+                        bool stale = (SDL_GetTicksNS() - gPhoneLastMoveNs) > 80000000ULL;
+                        gPhoneScrollVel[gPhoneTab] = stale ? 0.f : clampf(gPhoneDragVel, -1800.f, 1800.f);
+                    }
+                    gPhoneDragging = false; gPhoneDragMoved = false; gPhoneDragVel = 0.f; pressedId = -1;
                 }
                 break;
             }
             case SDL_EVENT_FINGER_DOWN:
                 hudSeenFinger = true;
+                if (gPhoneDragging) break;
+                gPhoneFingerId = e.tfinger.fingerID;
                 mx = e.tfinger.x; my = e.tfinger.y; mouseDown = true; pressedId = topHit(mx, my);
                 if (phoneScrollable && my < H - 72.f * SC) {
                     gPhoneDragging = true; gPhoneDragMoved = false;
-                    gPhoneDownX = mx; gPhoneDownY = gPhoneLastY = my; gPhoneDragDY = 0.f;
+                    gPhoneDownX = mx; gPhoneDownY = gPhoneLastY = my; gPhoneDragVel = 0.f; gPhoneLastMoveNs = SDL_GetTicksNS();
                     gPhoneScrollVel[gPhoneTab] = 0.f;
                 }
                 break;
             case SDL_EVENT_FINGER_MOTION:
                 hudSeenFinger = true;
+                if (gPhoneDragging && e.tfinger.fingerID != gPhoneFingerId) break;
                 mx = e.tfinger.x; my = e.tfinger.y;
                 if (gPhoneDragging && phoneScrollable) {
                     if (!gPhoneDragMoved && std::hypot(mx - gPhoneDownX, my - gPhoneDownY) > 8.f * SC) {
@@ -3355,22 +3442,30 @@ int main(int argc, char** argv) {
                     }
                     if (gPhoneDragMoved) {
                         float dy = my - gPhoneLastY;
+                        Uint64 ns = SDL_GetTicksNS();
+                        float mdt = gPhoneLastMoveNs ? clampf((float)(ns - gPhoneLastMoveNs) / 1e9f, 0.004f, 0.1f) : 0.016f;
+                        gPhoneDragVel = lerpf(gPhoneDragVel, clampf(-dy / mdt, -2400.f, 2400.f), 0.45f);
+                        gPhoneLastMoveNs = ns;
                         gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab] - dy, 0.f, gPhoneScrollMax[gPhoneTab]);
-                        gPhoneDragDY += dy;
                     }
                     gPhoneLastY = my;
                 }
                 break;
             case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
                 hudSeenFinger = true;
+                if (gPhoneDragging && e.tfinger.fingerID != gPhoneFingerId) break;
                 mx = e.tfinger.x; my = e.tfinger.y; mouseDown = false;
                 if (e.type == SDL_EVENT_FINGER_UP) {
                     int id = topHit(mx, my);
                     bool match = !gPhoneDragMoved && (id >= 0 && (id == pressedId || ((id == ID_PROFILE || id == ID_PROFILE_BTN) && (pressedId == ID_PROFILE || pressedId == ID_PROFILE_BTN))));
                     if (match) activate(id);
-                    if (gPhoneDragMoved) gPhoneScrollVel[gPhoneTab] = clampf(-gPhoneDragDY * 4.5f, -1800.f, 1800.f);
+                    if (gPhoneDragMoved) {
+                        bool stale = (SDL_GetTicksNS() - gPhoneLastMoveNs) > 80000000ULL;
+                        gPhoneScrollVel[gPhoneTab] = stale ? 0.f : clampf(gPhoneDragVel, -1800.f, 1800.f);
+                    }
                 }
-                gPhoneDragging = false; gPhoneDragMoved = false; pressedId = -1;
+                mx = my = -9999; // clear sticky hover after touch release
+                gPhoneDragging = false; gPhoneDragMoved = false; gPhoneDragVel = 0.f; pressedId = -1;
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (!e.key.repeat) {

@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <vector>
 
 namespace ExamLogos {
 namespace {
@@ -3353,23 +3352,25 @@ SDL_Texture* ensureTexture(SDL_Renderer* ren, int idx) {
         g_ren = ren;
     }
     if (g_tex[idx]) return g_tex[idx];
-    std::vector<uint32_t> px(LOGO_SIZE * LOGO_SIZE, 0);
+    static uint32_t px[LOGO_SIZE * LOGO_SIZE];
+    std::fill(std::begin(px), std::end(px), 0u);
+    const size_t pxCount = (size_t)LOGO_SIZE * (size_t)LOGO_SIZE;
     const uint32_t off = kSlices[idx].off, end = off + kSlices[idx].len;
     size_t outIdx = 0;
-    for (uint32_t p = off; p < end && outIdx < px.size();) {
+    for (uint32_t p = off; p < end && outIdx < pxCount;) {
         uint32_t tag = kStream[p++];
         if (tag & 0x80000000u) {
             uint32_t cnt = tag & 0x7FFFFFFFu;
-            for (uint32_t i = 0; i < cnt && p < end && outIdx < px.size(); ++i)
+            for (uint32_t i = 0; i < cnt && p < end && outIdx < pxCount; ++i)
                 px[outIdx++] = kStream[p++];
         } else {
             uint32_t cnt = tag;
             uint32_t v = (p < end) ? kStream[p++] : 0;
-            for (uint32_t i = 0; i < cnt && outIdx < px.size(); ++i)
+            for (uint32_t i = 0; i < cnt && outIdx < pxCount; ++i)
                 px[outIdx++] = v;
         }
     }
-    SDL_Surface* sf = SDL_CreateSurfaceFrom(LOGO_SIZE, LOGO_SIZE, SDL_PIXELFORMAT_ABGR8888, px.data(), LOGO_SIZE * 4);
+    SDL_Surface* sf = SDL_CreateSurfaceFrom(LOGO_SIZE, LOGO_SIZE, SDL_PIXELFORMAT_ABGR8888, px, LOGO_SIZE * 4);
     if (!sf) return nullptr;
     SDL_Texture* tx = SDL_CreateTextureFromSurface(ren, sf);
     SDL_DestroySurface(sf);
@@ -3387,7 +3388,6 @@ bool draw(SDL_Renderer* ren, int idx, float cx, float cy, float radius, float al
     SDL_Texture* tx = ensureTexture(ren, idx);
     if (!tx) return false;
     Uint8 amod = (Uint8)(std::clamp(alpha, 0.f, 1.f) * 255.f + 0.5f);
-    SDL_SetTextureColorMod(tx, 255, 255, 255);
     SDL_SetTextureAlphaMod(tx, amod);
     SDL_FRect dst{cx - radius, cy - radius, radius * 2.f, radius * 2.f};
     SDL_RenderTexture(ren, tx, nullptr, &dst);

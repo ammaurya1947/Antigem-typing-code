@@ -57,10 +57,19 @@ namespace fthb {
 static const int STYLE_BOLD = 1;
 
 typedef std::vector<unsigned char> Bytes;
-static FT_Library g_lib = nullptr;
+static FT_Library   g_lib   = nullptr;
+static hb_buffer_t* g_hbBuf = nullptr;
 
 static bool init() { return g_lib != nullptr || FT_Init_FreeType(&g_lib) == 0; }
-static void quit() { if (g_lib) { FT_Done_FreeType(g_lib); g_lib = nullptr; } }
+static void quit() {
+    if (g_hbBuf) { hb_buffer_destroy(g_hbBuf); g_hbBuf = nullptr; }
+    if (g_lib) { FT_Done_FreeType(g_lib); g_lib = nullptr; }
+}
+static hb_buffer_t* getHbBuf() {
+    if (!g_hbBuf) g_hbBuf = hb_buffer_create();
+    else hb_buffer_reset(g_hbBuf);
+    return g_hbBuf;
+}
 
 // file bytes are cached per path: every size/style of a font shares one buffer
 static std::shared_ptr<Bytes> loadBytes(const char* path) {
@@ -152,7 +161,7 @@ static long boldStrength(const Font* f) {
 
 // HarfBuzz: one code point -> glyph ID + x advance (26.6)
 static bool shapeChar(Font* f, uint32_t ch, uint32_t& gid, int& adv26) {
-    hb_buffer_t* buf = hb_buffer_create();
+    hb_buffer_t* buf = getHbBuf();
     hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
     hb_buffer_set_script(buf, HB_SCRIPT_LATIN);
     hb_buffer_set_language(buf, hb_language_from_string("en", -1));
@@ -167,7 +176,6 @@ static bool shapeChar(Font* f, uint32_t ch, uint32_t& gid, int& adv26) {
         gid   = gi[0].codepoint;
         adv26 = gp[0].x_advance + (f->bold ? static_cast<int>(boldStrength(f)) : 0);
     }
-    hb_buffer_destroy(buf);
     return ok;
 }
 
@@ -298,26 +306,30 @@ static Shaped shape(Font* f, const std::u32string& u) {
     out.n = static_cast<int>(u.size());
     if (!f || u.empty()) return out;
 
-    hb_buffer_t* buf = hb_buffer_create();
+    hb_buffer_t* buf = getHbBuf();
     hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_CHARACTERS);
     hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
     hb_buffer_set_script(buf, f->deva ? HB_SCRIPT_DEVANAGARI : HB_SCRIPT_LATIN);
     hb_buffer_set_language(buf, hb_language_from_string(f->deva ? "hi" : "en", -1));
-    std::vector<uint32_t> text(u.begin(), u.end());
-    hb_buffer_add_utf32(buf, text.data(), static_cast<int>(text.size()), 0, static_cast<int>(text.size()));
+    static std::vector<uint32_t> textBuf;
+    textBuf.assign(u.begin(), u.end());
+    hb_buffer_add_utf32(buf, textBuf.data(), static_cast<int>(textBuf.size()), 0, static_cast<int>(textBuf.size()));
     hb_shape(f->hbFont, buf, nullptr, 0);
 
     unsigned n = 0;
     hb_glyph_info_t*     gi = hb_buffer_get_glyph_infos(buf, &n);
     hb_glyph_position_t* gp = hb_buffer_get_glyph_positions(buf, &n);
 
-    std::vector<uint32_t> clusters;
+    static std::vector<uint32_t> clusters;
+    clusters.clear();
+    clusters.reserve(n);
     for (unsigned i = 0; i < n; ++i) clusters.push_back(gi[i].cluster);
     std::sort(clusters.begin(), clusters.end());
     clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
 
     const int boldExtra = f->bold ? static_cast<int>(boldStrength(f)) : 0;
     int pen = 0;
+    out.g.reserve(n);
     for (unsigned i = 0; i < n; ++i) {
         ShapedGlyph g;
         g.gid  = gi[i].codepoint;
@@ -333,7 +345,6 @@ static Shaped shape(Font* f, const std::u32string& u) {
         out.g.push_back(g);
     }
     out.width = (pen + 32) >> 6;
-    hb_buffer_destroy(buf);
     return out;
 }
 
@@ -351,16 +362,40 @@ static int caretX(const Shaped& s, int cpIndex) {
 }
 
 // ---- glyph-ID texture cache (CPU shaping data survives a GPU reset, textures do not) ----
-struct GlyphTex { SDL_Texture* tex = nullptr; int w = 0, h = 0, left = 0, top = 0; };
+struct GlyphTex { SDL_Texture* tex = nullptr; int w = 0, h = 0, left = 0, top = 0; uint64_t lastUse = 0; };
 static std::unordered_map<uint64_t, GlyphTex> g_glyphCache;
+static uint64_t g_glyphTick = 0;
+
+static void evictOldGlyphsIfFull() {
+    if (g_glyphCache.size() < 4096) return;
+    std::vector<std::pair<uint64_t, uint64_t>> ages;
+    ages.reserve(g_glyphCache.size());
+    for (const auto& kv : g_glyphCache) ages.emplace_back(kv.second.lastUse, kv.first);
+    size_t kill = std::min<size_t>(512, ages.size() / 4);
+    std::nth_element(ages.begin(), ages.begin() + static_cast<ptrdiff_t>(kill), ages.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < kill; ++i) {
+        auto it = g_glyphCache.find(ages[i].second);
+        if (it != g_glyphCache.end()) {
+            if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+            g_glyphCache.erase(it);
+        }
+    }
+}
 
 static GlyphTex& glyphTex(SDL_Renderer* rd, Font* f, uint32_t gid) {
     const uint64_t key = (static_cast<uint64_t>(f->id) << 40) | (static_cast<uint64_t>(f->bold) << 39) |
                          (static_cast<uint64_t>(static_cast<uint32_t>(f->px) & 0x7FFF) << 24) | (gid & 0xFFFFFFu);
     auto it = g_glyphCache.find(key);
-    if (it != g_glyphCache.end()) return it->second;
+    if (it != g_glyphCache.end()) {
+        it->second.lastUse = ++g_glyphTick;
+        return it->second;
+    }
+
+    evictOldGlyphsIfFull();
 
     GlyphTex e;
+    e.lastUse = ++g_glyphTick;
     const FT_Int32 flags = FT_LOAD_NO_BITMAP | (f->light ? FT_LOAD_TARGET_LIGHT : FT_LOAD_NO_HINTING);
     if (FT_Load_Glyph(f->ft, gid, flags) == 0) {
         FT_GlyphSlot slot = f->ft->glyph;
@@ -602,51 +637,17 @@ static void fill(const SDL_Rect& r, Color c) {
 }
 
 static void fillGradientV(const SDL_Rect& rc, Color top, Color bottom) {
-    if (rc.w <= 0 || rc.h <= 0) return;
-
-    int steps = std::max(1, std::min(rc.h, 48));    // plain backgrounds only - rounded pills use fillRoundGrad below
-
-    for (int i = 0; i < steps; ++i) {
-        int y0 = rc.y + rc.h * i / steps;
-        int y1 = rc.y + rc.h * (i + 1) / steps;
-        float t = steps > 1 ? static_cast<float>(i) / (steps - 1) : 0.0f;
-        fill(SDL_Rect{rc.x, y0, rc.w, y1 - y0}, mix(top, bottom, t));
-    }
-}
-
-static SDL_Texture* g_round[200] = {};
-
-static void clearRoundCache() {
-    for (SDL_Texture*& t : g_round) {
-        if (t) SDL_DestroyTexture(t);
-        t = nullptr;
-    }
-}
-
-static SDL_Texture* roundTexture(int r) {
-    if (r < 1 || r >= 200) return nullptr;
-    if (g_round[r]) return g_round[r];
-
-    int s = r * 2;
-    SDL_Surface* surf = SDL_CreateSurface(s, s, SDL_PIXELFORMAT_RGBA32);
-    if (!surf) return nullptr;
-
-    for (int py = 0; py < s; ++py) {
-        Uint8* row = static_cast<Uint8*>(surf->pixels) + py * surf->pitch;
-        for (int px = 0; px < s; ++px) {
-            float dx = px + 0.5f - r;
-            float dy = py + 0.5f - r;
-            float cover = clamp01(r - std::sqrt(dx * dx + dy * dy) + 0.5f);
-            Uint8* p = row + px * 4;
-            p[0] = p[1] = p[2] = 255;
-            p[3] = static_cast<Uint8>(std::lround(cover * 255.0f));
-        }
-    }
-
-    g_round[r] = SDL_CreateTextureFromSurface(g_rd, surf);
-    SDL_DestroySurface(surf);
-    if (g_round[r]) SDL_SetTextureBlendMode(g_round[r], SDL_BLENDMODE_BLEND);
-    return g_round[r];
+    if (rc.w <= 0 || rc.h <= 0 || !g_rd) return;
+    SDL_FColor cTop{top.r / 255.f, top.g / 255.f, top.b / 255.f, top.a / 255.f};
+    SDL_FColor cBot{bottom.r / 255.f, bottom.g / 255.f, bottom.b / 255.f, bottom.a / 255.f};
+    float x0 = static_cast<float>(rc.x), y0 = static_cast<float>(rc.y);
+    float x1 = static_cast<float>(rc.x + rc.w), y1 = static_cast<float>(rc.y + rc.h);
+    SDL_Vertex v[4] = {
+        {{x0, y0}, cTop, {0, 0}}, {{x1, y0}, cTop, {0, 0}},
+        {{x1, y1}, cBot, {0, 0}}, {{x0, y1}, cBot, {0, 0}}
+    };
+    int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(g_rd, nullptr, v, 4, idx, 6);
 }
 
 static void fillRound(const SDL_Rect& rc, int radius, Color c) {
@@ -792,61 +793,6 @@ static SDL_Texture* rasterize(const std::vector<Prim>& prims, int size) {
 }
 
 static SDL_Texture* g_sprite[SP_COUNT] = {};
-static SDL_Texture* g_glow = nullptr;
-static SDL_Texture* g_sweepTex = nullptr;
-
-// Soft radial falloff (continuous, no rings) - used for shadows, ambient glow
-// and the glossy highlight blob on the glass pills.
-static SDL_Texture* makeGlow() {
-    const int s = 96;
-    SDL_Surface* surf = SDL_CreateSurface(s, s, SDL_PIXELFORMAT_RGBA32);
-    if (!surf) return nullptr;
-
-    for (int py = 0; py < s; ++py) {
-        Uint8* row = static_cast<Uint8*>(surf->pixels) + py * surf->pitch;
-        for (int px = 0; px < s; ++px) {
-            float dx = (px + 0.5f - s / 2.0f) / (s / 2.0f);
-            float dy = (py + 0.5f - s / 2.0f) / (s / 2.0f);
-            float d = clamp01(std::sqrt(dx * dx + dy * dy));
-            float a = (1.0f - d) * (1.0f - d);   // smooth quadratic falloff, no hard edge
-            Uint8* p = row + px * 4;
-            p[0] = p[1] = p[2] = 255;
-            p[3] = static_cast<Uint8>(std::lround(a * 255.0f));
-        }
-    }
-
-    SDL_Texture* t = SDL_CreateTextureFromSurface(g_rd, surf);
-    SDL_DestroySurface(surf);
-    if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    return t;
-}
-
-// Soft single light streak (smooth cosine falloff, stretched + linearly
-// filtered at draw time) - replaces the old multi-bar sweep that showed
-// visible banding.
-static SDL_Texture* makeSweep() {
-    const int w = 64, h = 8;
-    SDL_Surface* surf = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
-    if (!surf) return nullptr;
-
-    for (int py = 0; py < h; ++py) {
-        Uint8* row = static_cast<Uint8*>(surf->pixels) + py * surf->pitch;
-        for (int px = 0; px < w; ++px) {
-            float t = (px + 0.5f) / w;
-            float a = std::sin(t * 3.14159265f);
-            a = a * a * a;   // narrower, softer peak - no visible edge
-            Uint8* p = row + px * 4;
-            p[0] = p[1] = p[2] = 255;
-            p[3] = static_cast<Uint8>(std::lround(clamp01(a) * 255.0f));
-        }
-    }
-
-    SDL_Texture* t = SDL_CreateTextureFromSurface(g_rd, surf);
-    SDL_DestroySurface(surf);
-    if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    return t;
-}
-
 static void bakeSprites() {
     for (int i = 0; i < SP_COUNT; ++i) {
         if (g_sprite[i]) SDL_DestroyTexture(g_sprite[i]);
@@ -863,6 +809,7 @@ struct View {
     float S = 1.0f;       // pixels per dp
     int W = 0, H = 0;     // pixels
     float wdp = 800.0f;   // width in dp
+    float hdp = REF_H;    // height in dp
 };
 
 static View V;
@@ -1092,7 +1039,7 @@ private:
         a.cellH = a.height;
 
         int rows = (95 + a.cols - 1) / a.cols;
-        SDL_Surface* atlas = SDL_CreateSurface(a.cols * a.cellW, rows * a.cellH, SDL_PIXELFORMAT_ARGB8888);
+        SDL_Surface* atlas = SDL_CreateSurface(a.cols * a.cellW, rows * a.cellH, SDL_PIXELFORMAT_RGBA32);
 
         if (atlas) {
             SDL_FillSurfaceRect(atlas, nullptr, 0);
@@ -1259,6 +1206,13 @@ static bool sQuit = false;
 static SDL_Window* gEmbedWin = nullptr;
 static int gEmbedW = 1280, gEmbedH = 720;
 static int gLastOutW = -1, gLastOutH = -1;
+static float gLastScale = -1.0f;
+static size_t g_syncCursor = 0;
+static size_t g_animTail = 0;
+static bool g_seenFinger = false;
+static bool g_fingerActive = false;
+static SDL_FingerID g_fingerId = 0;
+static bool g_softKbd = false;
 
 static int g_curIdx = 0;
 static std::string g_typed;
@@ -1419,21 +1373,28 @@ static float g_topBar = 0.0f;        // header lap-progress bar (resets each pas
 //  LOGIC  (port of the handlers)
 // =====================================================================
 
-static void syncFromAttempt() {
+static void syncFromAttempt(bool full = false) {
     size_t wc = g_att.wordCount();
     if (g_words.size() < wc) {
         size_t oldN = g_words.size();
         g_words.resize(wc);
-        for (size_t i = oldN; i < wc; ++i) g_words[i].text = g_att.targetWord(i);
+        for (size_t i = oldN; i < wc; ++i) {
+            g_words[i].text = g_att.targetWord(i);
+            g_words[i].typed = g_att.enteredWord(i);
+            g_words[i].state = g_att.wordState(i);
+        }
         g_rowsDirty = true;
     }
     g_curIdx = static_cast<int>(g_att.curWord());
-    for (size_t i = 0; i < g_words.size(); ++i) {
+    const size_t lo = full ? 0 : static_cast<size_t>(std::max(0, std::min(static_cast<int>(g_syncCursor), g_curIdx) - 2));
+    const size_t hi = full ? g_words.size() : std::min(g_words.size(), static_cast<size_t>(std::max(static_cast<int>(g_syncCursor), g_curIdx) + 2));
+    for (size_t i = lo; i < hi; ++i) {
         g_words[i].typed = g_att.enteredWord(i);
         g_words[i].state = g_att.wordState(i);
     }
+    g_syncCursor = static_cast<size_t>(g_curIdx);
     if (g_wa.size() != g_words.size()) g_wa.resize(g_words.size());
-    g_typed     = g_curIdx < static_cast<int>(g_words.size()) ? g_att.enteredWord((size_t)g_curIdx) : std::string();
+    g_typed     = g_curIdx < static_cast<int>(g_words.size()) ? g_att.enteredWord(static_cast<size_t>(g_curIdx)) : std::string();
     g_started   = g_att.started();
     g_submitted = g_att.finished();
     g_remainSec = g_att.remainingSec(g_real);
@@ -1552,6 +1513,8 @@ static void resetTest() {
     g_wa.assign(g_words.size(), WordAnim{});
     g_rowsDirty = true;
     g_lastCur = 0;
+    g_syncCursor = 0;
+    g_animTail = 0;
     g_hlRow = -1;
     g_snap = true;
 
@@ -1583,6 +1546,12 @@ static int g_pressed = B_NONE;
 static float g_press[B_COUNT] = {};
 
 static void addBtn(int id, SDL_Rect r) { g_btns.push_back(Btn{id, r}); }
+
+static void addBtnMinHit(int id, SDL_Rect visual, float padXdp, float padYdp, int minHpx = 44) {
+    int padY = std::max(PX(padYdp), std::max(0, (minHpx - visual.h + 1) / 2));
+    int padX = std::max(0, PX(padXdp));
+    addBtn(id, SDL_Rect{visual.x - padX, visual.y - padY, visual.w + 2 * padX, visual.h + 2 * padY});
+}
 
 static int hitBtn(int x, int y) {
     for (int i = static_cast<int>(g_btns.size()) - 1; i >= 0; --i)
@@ -1664,16 +1633,24 @@ static void updateAnimations(float dt) {
     }
     g_lastCur = cur;
 
-    // ---- word colors ease toward their target ----
-    for (size_t i = 0; i < g_words.size(); ++i) {
+    // ---- word colors ease toward their target (bounded window) ----
+    if (static_cast<size_t>(std::max(0, cur - 2)) < g_animTail) g_animTail = static_cast<size_t>(std::max(0, cur - 2));
+    const size_t iEnd = std::min(g_words.size(), static_cast<size_t>(cur) + 24);
+    const size_t settleBound = static_cast<size_t>(std::max(0, cur - 20));
+    const float k = 1.0f - std::exp(-16.0f * dt);
+    for (size_t i = g_animTail; i < iEnd; ++i) {
         Color tc = wordColorTarget(static_cast<int>(i));
 
         WordAnim& w = g_wa[i];
-        float k = 1.0f - std::exp(-16.0f * dt);
         w.r += (tc.r - w.r) * k;
         w.g += (tc.g - w.g) * k;
         w.b += (tc.b - w.b) * k;
         w.flash = std::max(0.0f, w.flash - dt * 2.4f);
+        if (i == g_animTail && i < settleBound && w.flash <= 0.001f &&
+            std::fabs(w.r - tc.r) < 0.6f && std::fabs(w.g - tc.g) < 0.6f && std::fabs(w.b - tc.b) < 0.6f) {
+            w.r = tc.r; w.g = tc.g; w.b = tc.b; w.flash = 0.0f;
+            ++g_animTail;
+        }
     }
 
     // ---- wrong-word box ----
@@ -1734,7 +1711,7 @@ static Anchors computeAnchors() {
 
     float total = -4.0f + 2.0f * lh + 2.0f + 41.5f + (4.0f + lh + 2.0f + 43.0f + 4.0f) + 41.5f + (2.0f + lh);
     float top = HEADER_H + 12.0f;
-    float avail = REF_H - top - 14.0f;
+    float avail = V.hdp - top - 14.0f;
     float y = top + (avail - total) / 2.0f;
 
     Anchors a{};
@@ -1838,7 +1815,7 @@ static void scaleFont(int delta) {
     if (delta > 0) {
         nfs = std::min(FONT_SIZE_MAX, g_fontSize + delta);
         float top = HEADER_H + 12.0f;
-        float avail = REF_H - top - 14.0f;
+        float avail = V.hdp - top - 14.0f;
         if (estimateCanvasNeed(nfs) > avail) return;   // would overlap the header or dashboard - refuse
     } else {
         nfs = std::max(FONT_SIZE_MIN, g_fontSize + delta);
@@ -2062,7 +2039,7 @@ static void drawCanvas() {
     fill(RectDp(CANVAS_X, A.div1, cw, 1.5f), rgb(232, 232, 232, static_cast<Uint8>(255 * intro)));
     fill(RectDp(CANVAS_X, A.div2, cw, 1.5f), rgb(232, 232, 232, static_cast<Uint8>(255 * intro)));
 
-    SDL_Rect clip = RectDp(CANVAS_X, HEADER_H, cw, REF_H - HEADER_H);
+    SDL_Rect clip = RectDp(CANVAS_X, HEADER_H, cw, V.hdp - HEADER_H);
     SDL_SetRenderClipRect(g_rd, &clip);
 
     int r0 = std::max(0, static_cast<int>(std::floor(g_rowPos.x)) - 2);
@@ -2077,7 +2054,7 @@ static void drawCanvas() {
     {
         int fh = PX(18.0f);
         fillGradientV(SDL_Rect{clip.x, clip.y, clip.w, fh}, rgb(255, 255, 255, 255), rgb(255, 255, 255, 0));
-        fillGradientV(SDL_Rect{clip.x, PX(REF_H) - fh, clip.w, fh}, rgb(248, 250, 253, 0), rgb(248, 250, 253, 255));
+        fillGradientV(SDL_Rect{clip.x, PX(V.hdp) - fh, clip.w, fh}, rgb(248, 250, 253, 0), rgb(248, 250, 253, 255));
     }
 
     SDL_SetRenderClipRect(g_rd, nullptr);
@@ -2086,11 +2063,6 @@ static void drawCanvas() {
 // =====================================================================
 //  RENDERING - SIDEBAR
 // =====================================================================
-
-static void softShadow(float x, float y, float w, float h, float r, float alpha) {
-    TTS::Utils::outerHaloRoundedPx(g_rd, x * V.S, y * V.S, w * V.S, h * V.S, r * V.S,
-                                   2.5f * V.S, 6.0f * V.S, 0, 0, 0, alpha * 2.2f, false);
-}
 
 // Flat glass pill with hollow AA border ring & rounded interior (no two-pass border overdraw)
 static void drawGlassPill(float x, float y, float w, float h, Color accent, float fillFrac, float press, float pulse, float sweepPhase) {
@@ -2156,10 +2128,16 @@ static void drawHeader() {
 
     SDL_Rect bar = RectDp(0, slideY, V.wdp, HEADER_H);
 
-    // soft elevation shadow under the header
-    for (int i = 0; i < 5; ++i) {
-        Uint8 a = static_cast<Uint8>((40 - i * 7) * introH);
-        fill(SDL_Rect{0, bar.y + bar.h + i * std::max(1, PX(1.4f)), V.W, std::max(1, PX(1.4f))}, rgb(0, 0, 0, a));
+    // soft feathered elevation shadow under the header (single quad)
+    {
+        float yTop = static_cast<float>(bar.y + bar.h);
+        float yBot = yTop + 7.0f * V.S;
+        SDL_FColor c0{0.f, 0.f, 0.f, 0.16f * introH};
+        SDL_FColor c1{0.f, 0.f, 0.f, 0.f};
+        SDL_Vertex sv[4] = {{{0.f, yTop}, c0, {0, 0}}, {{(float)V.W, yTop}, c0, {0, 0}},
+                            {{(float)V.W, yBot}, c1, {0, 0}}, {{0.f, yBot}, c1, {0, 0}}};
+        int sidx[6] = {0, 1, 2, 0, 2, 3};
+        SDL_RenderGeometry(g_rd, nullptr, sv, 4, sidx, 6);
     }
 
     fillGradientV(bar, rgb(30, 33, 41), rgb(19, 21, 26));
@@ -2190,37 +2168,48 @@ static void drawHeader() {
     drawGlowDp(SIDEBAR_PL - 2.0f, slideY + HEADER_H / 2.0f, 13.0f, C_BLUE, (0.35f + 0.20f * std::sin(g_time * 2.2f)) * introH);
     fillRound(RectDp(SIDEBAR_PL - 4.0f, tickY, 3.5f, tickH), PX(1.75f), withAlpha(C_BLUE, introH));
 
+    // compute TIME pill width up front so header title/dot never overlap it on narrow layouts
+    float ph = HEADER_H - 12.0f;
+    float iconD = ph * 0.72f;
+    float padL = 10.0f, padR = 12.0f, gapIcon = 7.0f, gapLbl = 7.0f;
+    float cell = g_text.advPx(F_TIME_V, '0') / V.S;
+    float digitsW = cell * 5.0f;
+    float lblW = g_text.widthDp(F_PILL_LBL, "TIME", 1.2f);
+    float pw = padL + iconD + gapIcon + lblW + gapLbl + digitsW + padR;
+    float px = V.wdp - SIDEBAR_PL - pw + (1.0f - introH) * 30.0f;
+
     const char* title = "TYPING MAESTRO";
     float titleX = SIDEBAR_PL + 12.0f;
+    float titleSpacing = 1.3f;
+    float titleW = g_text.widthDp(F_HEAD, title, titleSpacing);
+    if (titleX + titleW + 12.0f > px) {
+        titleSpacing = 0.2f;
+        titleW = g_text.widthDp(F_HEAD, title, titleSpacing);
+    }
+    SDL_Rect titleClip = RectDp(0, slideY, std::max(10.0f, px - 10.0f), HEADER_H);
+    SDL_SetRenderClipRect(g_rd, &titleClip);
     drawTextTL(F_HEAD, title, titleX, slideY + HEADER_H / 2.0f - g_text.heightDp(F_HEAD) / 2.0f,
-               withAlpha(rgb(240, 242, 247), introH), 1.3f);
+               withAlpha(rgb(240, 242, 247), introH), titleSpacing);
+    SDL_SetRenderClipRect(g_rd, nullptr);
 
     // status dot: pulses while actively typing, dim grey when idle/done
     {
-        float dotX = titleX + g_text.widthDp(F_HEAD, title, 1.3f) + 14.0f;
-        float dotY = slideY + HEADER_H / 2.0f;
-        bool typing = g_started && !g_submitted;
+        float dotX = titleX + titleW + 14.0f;
+        if (dotX + 6.0f < px) {
+            float dotY = slideY + HEADER_H / 2.0f;
+            bool typing = g_started && !g_submitted;
 
-        Color dotC = g_submitted ? rgb(120, 210, 140) : (typing ? mix(rgb(80, 160, 230), rgb(130, 210, 255), 0.5f + 0.5f * std::sin(g_time * 6.0f))
-                                                                 : rgb(130, 136, 148));
+            Color dotC = g_submitted ? rgb(120, 210, 140) : (typing ? mix(rgb(80, 160, 230), rgb(130, 210, 255), 0.5f + 0.5f * std::sin(g_time * 6.0f))
+                                                                     : rgb(130, 136, 148));
 
-        if (typing) drawGlowDp(dotX, dotY, 9.0f, dotC, 0.55f * introH);
-        fillRound(RectDp(dotX - 3.0f, dotY - 3.0f, 6.0f, 6.0f), PX(3.0f), withAlpha(dotC, introH));
+            if (typing) drawGlowDp(dotX, dotY, 9.0f, dotC, 0.55f * introH);
+            fillRound(RectDp(dotX - 3.0f, dotY - 3.0f, 6.0f, 6.0f), PX(3.0f), withAlpha(dotC, introH));
+        }
     }
 
     // ---- right: the TIME pill - single row: icon, then the "TIME" label,
     //      then the digits (label sits BEFORE/left of the time, not under it) ----
     {
-        float ph = HEADER_H - 12.0f;
-        float iconD = ph * 0.72f;                       // a clearly bigger, prominent icon
-        float padL = 10.0f, padR = 12.0f, gapIcon = 7.0f, gapLbl = 7.0f;
-
-        float cell = g_text.advPx(F_TIME_V, '0') / V.S;
-        float digitsW = cell * 5.0f;
-        float lblW = g_text.widthDp(F_PILL_LBL, "TIME", 1.2f);
-
-        float pw = padL + iconD + gapIcon + lblW + gapLbl + digitsW + padR;   // wider pill, sized to its content
-        float px = V.wdp - SIDEBAR_PL - pw + (1.0f - introH) * 30.0f;
         float py = slideY + (HEADER_H - ph) / 2.0f;
         float cy = py + ph / 2.0f;
 
@@ -2298,7 +2287,7 @@ static void drawSidebar() {
     float sbX = V.wdp - SIDEBAR_W;
     float top = HEADER_H + 4.0f;
 
-    fill(RectDp(sbX + (1.0f - easeOutCubic(g_introT * 1.6f)) * slideBase, top, 1.5f, REF_H - top), rgb(240, 240, 240));
+    fill(RectDp(sbX + (1.0f - easeOutCubic(g_introT * 1.6f)) * slideBase, top, 1.5f, V.hdp - top), rgb(240, 240, 240));
 
     float px0 = sbX + SIDEBAR_PL;
     float pw = SIDEBAR_W - SIDEBAR_PL - SIDEBAR_PR;      // 74 dp  (20% smaller than before)
@@ -2308,7 +2297,7 @@ static void drawSidebar() {
 
     // TIME now lives in the header - the sidebar holds WPM / ACCURACY / font size / Switch Custom / Quit / Submit.
     float total = 2.0f * hStat + gapStat + gapGroup + 4.0f * hBtn + 3.0f * gapBtn;
-    float y = top + ((REF_H - 14.0f - top) - total) / 2.0f;
+    float y = top + ((V.hdp - 14.0f - top) - total) / 2.0f;
 
     // each pill slides in one after the other
     auto slideX = [&](int i) { return (1.0f - easeOutCubic(g_introT * 1.6f - 0.12f * i)) * slideBase; };
@@ -2354,8 +2343,8 @@ static void drawSidebar() {
         float halfW = pw / 2.0f;
         SDL_Rect minusR = RectDp(px, y, halfW, hBtn);
         SDL_Rect plusR = RectDp(px + halfW, y, halfW, hBtn);
-        addBtn(B_FONT_MINUS, minusR);
-        addBtn(B_FONT_PLUS, plusR);
+        addBtnMinHit(B_FONT_MINUS, minusR, 0.0f, 3.5f, 44);
+        addBtnMinHit(B_FONT_PLUS, plusR, 0.0f, 3.5f, 44);
 
         // a faint divider between the two halves
         fill(RectDp(px + halfW, y + hBtn * 0.22f, 1.0f, hBtn * 0.56f), rgb(255, 255, 255, 40));
@@ -2373,7 +2362,7 @@ static void drawSidebar() {
     {
         float px = px0 + slideX(3);
         SDL_Rect r = RectDp(px, y, pw, hBtn);
-        addBtn(B_SWITCH, r);
+        addBtnMinHit(B_SWITCH, r, 3.0f, 3.5f, 44);
 
         float p = g_press[B_SWITCH];
         Color accent = rgb(60, 175, 255);
@@ -2391,7 +2380,7 @@ static void drawSidebar() {
     {
         float px = px0 + slideX(4);
         SDL_Rect r = RectDp(px, y, pw, hBtn);
-        addBtn(B_CANCEL, r);
+        addBtnMinHit(B_CANCEL, r, 3.0f, 3.5f, 44);
 
         float p = g_press[B_CANCEL];
         Color accent = rgb(255, 70, 110);
@@ -2405,7 +2394,7 @@ static void drawSidebar() {
     {
         float px = px0 + slideX(5);
         SDL_Rect r = RectDp(px, y, pw, hBtn);
-        addBtn(B_SUBMIT, r);
+        addBtnMinHit(B_SUBMIT, r, 3.0f, 3.5f, 44);
 
         float p = g_press[B_SUBMIT];
         Color accent = rgb(150, 110, 255);
@@ -2460,13 +2449,20 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
     g_rd = rd;
     gEmbedW = std::max(64, fw);
     gEmbedH = std::max(64, fh);
-    V.W = gEmbedW; V.H = gEmbedH; V.S = gEmbedH / REF_H; V.wdp = gEmbedW / V.S;
+    V.W = gEmbedW; V.H = gEmbedH;
+    V.S = std::max(0.5f, std::min(static_cast<float>(V.H) / REF_H, static_cast<float>(V.W) / 680.0f));
+    V.wdp = V.W / V.S;
+    V.hdp = V.H / V.S;
     g_fontSize = FONT_SIZE_DEFAULT;
     g_btns.clear();
     g_pressed = B_NONE;
     for (float& p : g_press) p = 0.0f;
     gLastOutW = -1;
     gLastOutH = -1;
+    gLastScale = -1.0f;
+    g_seenFinger = false;
+    g_fingerActive = false;
+    g_softKbd = false;
 
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
     if (win) {
@@ -2512,9 +2508,9 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
 
 void close() {
     if (!sOpen) return;
-    if (gEmbedWin && USE_TEXT_INPUT_EVENTS) SDL_StopTextInput(gEmbedWin);
+    if (gEmbedWin && (USE_TEXT_INPUT_EVENTS || g_softKbd)) SDL_StopTextInput(gEmbedWin);
+    g_softKbd = false;
     g_text.clear();
-    clearRoundCache();
     for (SDL_Texture*& t : g_sprite) { if (t) { SDL_DestroyTexture(t); t = nullptr; } }
     fthb::quit();
     sOpen = false;
@@ -2522,15 +2518,34 @@ void close() {
 
 bool isOpen() { return sOpen; }
 
+static void toggleSoftKeyboardOnCanvasTap(int x, int y) {
+    if (!gEmbedWin || std::strcmp(SDL_GetPlatform(), "Android") != 0) return;
+    if (y > PX(HEADER_H) && x < PX(V.wdp - SIDEBAR_W)) {
+        if (!g_softKbd) {
+            SDL_PropertiesID p = SDL_CreateProperties();
+            if (p) {
+                SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE);
+                SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+                SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+                SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
+                SDL_StartTextInputWithProperties(gEmbedWin, p);
+                SDL_DestroyProperties(p);
+            } else {
+                SDL_StartTextInput(gEmbedWin);
+            }
+            g_softKbd = true;
+        }
+    }
+}
+
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     if (!sOpen) return;
-    static bool sSeenFinger = false;
     gEmbedW = std::max(64, fw); gEmbedH = std::max(64, fh);
     switch (e.type) {
     case SDL_EVENT_QUIT: sQuit = true; break;
     case SDL_EVENT_RENDER_DEVICE_RESET:
     case SDL_EVENT_RENDER_TARGETS_RESET:
-        fthb::invalidateGlyphCache(); clearRoundCache(); g_text.buildAll(V.S); bakeSprites(); break;
+        fthb::invalidateGlyphCache(); g_text.buildAll(V.S); bakeSprites(); break;
     case SDL_EVENT_KEY_DOWN: {
         SDL_Keycode k = e.key.key;
         if (k == SDLK_ESCAPE || k == SDLK_AC_BACK) sQuit = true;
@@ -2539,32 +2554,42 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     }
     case SDL_EVENT_TEXT_INPUT:
-        if (e.text.text && (USE_TEXT_INPUT_EVENTS || (CFG_HINDI && TTS::Utils::hasNonAscii(e.text.text)))) {
+        if (e.text.text && (USE_TEXT_INPUT_EVENTS || g_softKbd || (CFG_HINDI && TTS::Utils::hasNonAscii(e.text.text)))) {
             TTS::Utils::dispatchTextInputTokens(e.text.text, [&](const std::string& tok) { typeText(tok); });
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && (!sSeenFinger || e.button.which != SDL_TOUCH_MOUSEID))
-            g_pressed = hitBtn((int)lx, (int)ly);
+        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID))
+            g_pressed = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT && (!sSeenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
-            int id = hitBtn((int)lx, (int)ly);
+        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+            int id = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
             if (id != B_NONE && id == g_pressed) activate(id);
             g_pressed = B_NONE;
         }
         break;
     case SDL_EVENT_FINGER_DOWN:
-        sSeenFinger = true;
-        g_pressed = hitBtn((int)lx, (int)ly);
+        g_seenFinger = true;
+        if (!g_fingerActive) {
+            g_fingerActive = true;
+            g_fingerId = e.tfinger.fingerID;
+            g_pressed = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
+            if (g_pressed == B_NONE) toggleSoftKeyboardOnCanvasTap(static_cast<int>(lx), static_cast<int>(ly));
+        }
         break;
-    case SDL_EVENT_FINGER_UP: {
-        sSeenFinger = true;
-        int id = hitBtn((int)lx, (int)ly);
-        if (id != B_NONE && id == g_pressed) activate(id);
-        g_pressed = B_NONE;
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        g_seenFinger = true;
+        if (g_fingerActive && e.tfinger.fingerID == g_fingerId) {
+            g_fingerActive = false;
+            if (e.type == SDL_EVENT_FINGER_UP) {
+                int id = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
+                if (id != B_NONE && id == g_pressed) activate(id);
+            }
+            g_pressed = B_NONE;
+        }
         break;
-    }
     default: break;
     }
 }
@@ -2580,11 +2605,17 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
 
     int W = std::max(64, fw), H = std::max(64, fh);
     gEmbedW = W; gEmbedH = H;
-    V.W = W; V.H = H; V.S = H / REF_H; V.wdp = W / V.S;
+    V.W = W; V.H = H;
+    V.S = std::max(0.5f, std::min(static_cast<float>(H) / REF_H, static_cast<float>(W) / 680.0f));
+    V.wdp = W / V.S;
+    V.hdp = H / V.S;
 
-    if (std::abs(W - gLastOutW) > 2 || std::abs(H - gLastOutH) > 2) {
+    if (std::fabs(V.S - gLastScale) > 0.015f) {
+        gLastScale = V.S; gLastOutW = W; gLastOutH = H;
+        g_text.buildAll(V.S); applyFontMetrics(); g_snap = true;
+    } else if (std::abs(W - gLastOutW) > 2 || std::abs(H - gLastOutH) > 2) {
         gLastOutW = W; gLastOutH = H;
-        clearRoundCache(); g_text.buildAll(V.S); applyFontMetrics(); g_snap = true;
+        applyFontMetrics(); g_snap = true;
     }
 
     if (!g_submitted && g_started) {
@@ -2613,7 +2644,7 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
 
 void resetAssets() {
     if (!sOpen) return;
-    fthb::invalidateGlyphCache(); clearRoundCache(); g_text.buildAll(V.S); bakeSprites();
+    fthb::invalidateGlyphCache(); g_text.buildAll(V.S); bakeSprites();
 }
 
 }  // namespace Raw
