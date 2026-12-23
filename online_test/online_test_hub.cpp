@@ -349,6 +349,8 @@ static void clipR(PanelGfx& g, SDL_FRect r) {
 // ---- Exact Responsive 3-Column Stage Geometry matching Typing Race Arena ----
 struct Layout {
     float sc, W, H;
+    bool portrait = false;
+    float hdrH = HDR_H;
     float leftX, leftW;
     float stageX, stageY, stageW, stageH;
     float midW, rightX, rightW;
@@ -356,6 +358,27 @@ struct Layout {
 
 static Layout computeLayout(int fw, int fh) {
     Layout l;
+    l.portrait = fw < fh;
+    if (l.portrait) {
+        // Portrait fallback: keep a phone-like logical width (~430dp) and replace the
+        // sidebar with a compact two-row header + horizontal tab strip.
+        l.sc = std::clamp((float)fw / 430.f, 0.72f, 1.8f);
+        l.W = (float)fw / l.sc;
+        l.H = (float)fh / l.sc;
+        l.hdrH = 106.f;
+        l.leftX = 16.f;
+        l.leftW = 0.f;
+        l.stageX = 16.f;
+        l.stageY = l.hdrH + 12.f;
+        l.stageW = std::max(200.f, l.W - 32.f);
+        l.stageH = std::max(200.f, l.H - l.stageY - 16.f);
+        float gap = 16.f;
+        l.midW = (l.stageW - gap) * 0.52f;
+        l.rightX = l.stageX + l.midW + gap;
+        l.rightW = l.stageW - l.midW - gap;
+        return l;
+    }
+    l.hdrH = HDR_H;
     l.sc = std::clamp((float)fh / 720.f, 0.58f, 1.8f);
     l.W = (float)fw / l.sc;
     l.H = (float)fh / l.sc;
@@ -379,15 +402,25 @@ static SDL_FRect activeArenaRect(const Layout& l) {
 // Create config frame: centered when full, or left column when passage picker is open.
 static SDL_FRect configRectFor(const Layout& l, bool split) {
     if (split) {
+        if (l.portrait) {
+            // Portrait: stack the passage picker below the config instead of beside it.
+            float cfgH = std::round(l.stageH * 0.58f);
+            return SDL_FRect{l.stageX, l.stageY, l.stageW, cfgH};
+        }
         // Picker is another 20% narrower; the config page takes all the space it frees.
         float oldW = std::clamp(l.stageW * 0.58f, 460.f, 610.f);
         float passW = std::min(std::max(200.f, (l.stageW - oldW - 14.f) * 0.64f), l.stageW * 0.4f);
         return SDL_FRect{l.stageX, l.stageY, l.stageW - passW - 14.f, l.stageH};
     }
+    if (l.portrait) return SDL_FRect{l.stageX, l.stageY, l.stageW, l.stageH};
     float w = std::min(l.stageW, 780.f);
     return SDL_FRect{l.stageX + (l.stageW - w) * 0.5f, l.stageY, w, l.stageH};
 }
 static SDL_FRect passageRectFor(const Layout& l, const SDL_FRect& cfg) {
+    if (l.portrait) {
+        float y = cfg.y + cfg.h + 12.f;
+        return SDL_FRect{l.stageX, y, l.stageW, std::max(80.f, l.stageH - cfg.h - 12.f)};
+    }
     return SDL_FRect{cfg.x + cfg.w + 14.f, cfg.y, l.stageW - cfg.w - 14.f, cfg.h};
 }
 
@@ -1331,6 +1364,12 @@ static void drawRightPassagePanel(SDL_Renderer* ren, int rx, int ry, int rw, int
 static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
     HubState& st = S();
     const float W = g.W, H = g.H;
+    const float HH = l.portrait ? l.hdrH : HDR_H;
+    int liveCount = 0, roomCount = 0;
+    for (const auto& rr : st.liveRooms) {
+        std::string md = rr.settings.roomMode.empty() ? std::string("room") : rr.settings.roomMode;
+        if (md == "live") ++liveCount; else ++roomCount;
+    }
 
     // ---- Animated deep-space background ----
     gradBg(g, BG1, BG0);
@@ -1339,7 +1378,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
     radialGlow(g, W * 0.56f, H * 0.72f, 460.f, rgb(0x6C39F7, 24));
     for (int i = 0; i < 28; ++i) {
         float sx = std::fmod(i * 173.7f + g.tAnim * (4.f + (i % 5) * 2.f), W + 40.f) - 20.f;
-        float sy = HDR_H + std::fmod(i * 97.3f, std::max(20.f, H - HDR_H - 20.f)) + 8.f;
+        float sy = HH + std::fmod(i * 97.3f, std::max(20.f, H - HH - 20.f)) + 8.f;
         float twk = 0.5f + 0.5f * std::sin(g.tAnim * 1.25f + i * 1.7f);
         SDL_SetRenderDrawColor(g.ren, 199, 222, 255, (Uint8)(20 + 42 * twk));
         SDL_FRect star{sx * g.sc, sy * g.sc, 1.6f * g.sc, 1.6f * g.sc};
@@ -1347,25 +1386,152 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
     }
 
     // ---- Top header band ----
-    gradG(g, 0.f, 0.f, W, HDR_H, 0.f, rgb(0x18223A, 242), rgb(0x0F1626, 242));
+    gradG(g, 0.f, 0.f, W, HH, 0.f, rgb(0x18223A, 242), rgb(0x0F1626, 242));
     hGrad(g, 0.f, 0.f, W, 1.4f, withA(CYAN, 70), withA(VIOLET, 40));
-    hGrad(g, 0.f, HDR_H - 1.2f, W, 1.2f, withA(rgb(0x4F7FCC), 120), withA(rgb(0x8359F7), 90));
+    hGrad(g, 0.f, HH - 1.2f, W, 1.2f, withA(rgb(0x4F7FCC), 120), withA(rgb(0x8359F7), 90));
     {   // travelling highlight on the header rule
         float sweepX = -120.f + std::fmod(g.tAnim * 170.f, W + 240.f);
-        SDL_FRect sr{0.f, HDR_H - 2.f, W, 3.f};
+        SDL_FRect sr{0.f, HH - 2.f, W, 3.f};
         const bool had = SDL_RenderClipEnabled(g.ren);
         SDL_Rect old{0, 0, 0, 0};
         if (had) SDL_GetRenderClipRect(g.ren, &old);
         clipR(g, sr);
-        hGrad(g, sweepX, HDR_H - 2.f, 60.f, 2.f, withA(CYAN, 0), withA(CYAN, 230));
-        hGrad(g, sweepX + 60.f, HDR_H - 2.f, 60.f, 2.f, withA(CYAN, 230), withA(VIOLET, 0));
+        hGrad(g, sweepX, HH - 2.f, 60.f, 2.f, withA(CYAN, 0), withA(CYAN, 230));
+        hGrad(g, sweepX + 60.f, HH - 2.f, 60.f, 2.f, withA(CYAN, 230), withA(VIOLET, 0));
         SDL_SetRenderClipRect(g.ren, had ? &old : nullptr);
+    }
+
+    // ---- Portrait compact header + horizontal tab strip ----
+    if (l.portrait) {
+        const float padX = 16.f, rowH = 54.f;
+        const float logoH = 32.f, logoW = logoH * st.logoAspect;
+        const float logoX = padX, logoY = (rowH - logoH) * 0.5f;
+        const float lp = 0.5f + 0.5f * std::sin(g.tAnim * 1.8f);
+        radialGlow(g, logoX + logoW * 0.5f, logoY + logoH * 0.5f, 28.f, withA(CYAN, (int)(22 + 26 * lp)));
+        if (st.logoTex) {
+            SDL_FRect dst{std::round(logoX * g.sc), std::round(logoY * g.sc), logoW * g.sc, logoH * g.sc};
+            SDL_RenderTexture(g.ren, st.logoTex, nullptr, &dst);
+        } else {
+            gradG(g, logoX, logoY, logoW, logoH, 9.f, rgb(0x39528A), rgb(0x182138));
+            strokeRR(g, logoX, logoY, logoW, logoH, 9.f, 1.3f, withA(CYAN, 170));
+            drawC(g, "TM", SDL_FRect{logoX, logoY, logoW, logoH}, BOLD, 13.f, CYAN);
+        }
+
+        // Right-hand controls: compact Refresh pill + identity avatar.
+        const float rw = 86.f, rh = 32.f, rx = W - padX - rw, ry = (rowH - rh) * 0.5f;
+        const float av = 28.f, ax = rx - 8.f - av, ay = (rowH - av) * 0.5f;
+        const float titleSz = 18.f, titleX = logoX + logoW + 8.f;
+        const float titleW = tw(g, "TYPING MAESTRO", BOLD, titleSz);
+        const float pillSz = 8.5f, liveW = 26.f + tw(g, "LIVE", BOLD, pillSz);
+        const float pillX = titleX + titleW + 8.f;
+        const bool showPill = (pillX + liveW <= ax - 8.f);
+        const float titleMax = std::max(30.f, (showPill ? pillX - 8.f : ax - 8.f) - titleX);
+        drawT(g, clipT(g, "TYPING MAESTRO", BOLD, titleSz, titleMax), titleX,
+              (rowH - fh(g, BOLD, titleSz)) * 0.5f, BOLD, titleSz, PUREW);
+        if (showPill) {
+            const float ph2 = 20.f, py = (rowH - ph2) * 0.5f;
+            const float bl = 0.5f + 0.5f * std::sin(g.tAnim * 4.f);
+            shadowRR(g, pillX, py, liveW, ph2, ph2 * 0.5f, 0.f, 8.f, rgb(0xF5B731), 0.20f + 0.12f * bl);
+            fillRR(g, pillX, py, liveW, ph2, ph2 * 0.5f, rgb(0x1E1708));
+            strokeRR(g, pillX, py, liveW, ph2, ph2 * 0.5f, 1.1f, rgb(0xF5B731));
+            radialGlow(g, pillX + 12.f, py + ph2 * 0.5f, 9.f, rgb(0xF73E4E, (int)(40 + 100 * bl)));
+            fillRR(g, pillX + 9.f, py + 7.f, 6.f, 6.f, 3.f, rgb(0xF73E4E));
+            drawT(g, "LIVE", pillX + 20.f, py + (ph2 - fh(g, BOLD, pillSz)) * 0.5f, BOLD, pillSz, rgb(0xF7B931));
+        }
+
+        {
+            SDL_FRect rb{rx, ry, rw, rh};
+            bool rhov = ptIn(rb, g.mx, g.my);
+            float ra = animTo(g, "hdr.refresh", rhov ? 1.f : 0.f, 14.f);
+            fillRR(g, rx, ry, rw, rh, 10.f, blendC(rgb(0x1F2B47), rgb(0x2A3A5F), ra));
+            Color ric = st.lobbyLoading ? GOLD : blendC(rgb(0x9FE1FF), CYAN, ra);
+            float spin = st.lobbyLoading ? std::fmod(g.tAnim * 420.f, 360.f) : 180.f * ra;
+            drawSidebarGlyph(g, 6, rx + 17.f, ry + rh * 0.5f, ric, 14.f, spin);
+            drawT(g, st.lobbyLoading ? "Syncing..." : "Refresh", rx + 31.f,
+                  ry + (rh - fh(g, SEMI, 10.5f)) * 0.5f - 0.3f, SEMI, 10.5f, PUREW);
+            addHit(g, rb, [] { refreshLobby(); });
+        }
+
+        {
+            std::string nm = st.playerName.empty() ? "User" : st.playerName;
+            std::string ini(1, (char)std::toupper((unsigned char)nm[0]));
+            float ap = 0.5f + 0.5f * std::sin(g.tAnim * 2.f);
+            radialGlow(g, ax + av * 0.5f, rowH * 0.5f, 22.f, withA(ROOMACC, (int)(26 + 24 * ap)));
+            gradG(g, ax, ay, av, av, av * 0.5f, rgb(0x5895F7), rgb(0x2A69D0));
+            drawC(g, ini, SDL_FRect{ax, ay, av, av}, BOLD, 13.f, PUREW);
+        }
+
+        // Navigation tabs along row 2, with a compact Quit button on the right.
+        const float tabY = 60.f, tabH = 38.f, quitW = 38.f, gap = 6.f;
+        const float quitX = W - padX - quitW;
+        const float tabsAvail = W - 2.f * padX - quitW - 8.f;
+        struct PTab {
+            const char* label; Color acc, tTop, tBot; int glyph; int badge; bool active; std::function<void()> fn;
+        };
+        PTab tabs[3] = {
+            {"Active Tests", CYAN, rgb(0x3ABCF7), rgb(0x2791C2), 7, liveCount + roomCount,
+             st.activeTab == HubTab::LiveTest, [] { openLiveTab(); }},
+            {"Live Test", rgb(0xF7B931), rgb(0xF7C048), rgb(0xE0A72D), 3, liveCount,
+             st.activeTab == HubTab::CreateLiveTest, [] { openCreateTab(HubTab::CreateLiveTest); }},
+            {"Room", ROOMACC, rgb(0x5A96F7), rgb(0x2B6CD6), 4, roomCount,
+             st.activeTab == HubTab::CreateRoom, [] { openCreateTab(HubTab::CreateRoom); }},
+        };
+        float nat[3], sumNat = 0.f;
+        for (int i = 0; i < 3; ++i)
+            nat[i] = 8.f + 16.f + 5.f + tw(g, tabs[i].label, SEMI, 11.f) + 4.f + 17.f + 6.f;
+        const float body = tabsAvail - 2.f * gap;
+        float k = 1.f, extra = 0.f;
+        sumNat = nat[0] + nat[1] + nat[2];
+        if (sumNat > body) k = body / sumNat;
+        else extra = (body - sumNat) / 3.f;
+        float tx = padX;
+        for (int i = 0; i < 3; ++i) {
+            PTab& tb = tabs[i];
+            float twd = nat[i] * k + extra;
+            SDL_FRect rc{tx, tabY, twd, tabH};
+            bool hov = ptIn(rc, g.mx, g.my);
+            std::string key = std::to_string(i);
+            float ha = animTo(g, "ptab.h" + key, hov ? 1.f : 0.f, 14.f);
+            float aa = animTo(g, "ptab.a" + key, tb.active ? 1.f : 0.f, 10.f, tb.active ? 1.f : 0.f);
+            Color base = blendC(rgb(0x141C2F), blendC(rgb(0x18223A), tb.acc, 0.08f), ha);
+            Color fill = blendC(base, blendC(rgb(0x1C2741), tb.acc, 0.17f), aa);
+            fillRR(g, rc.x, rc.y, rc.w, rc.h, 12.f, fill);
+            if (aa > 0.01f) {
+                fillRR(g, rc.x + 2.f, rc.y + 2.f, rc.w - 4.f, rc.h * 0.45f, 10.f, withA(tb.acc, (int)(18 * aa)));
+                hGrad(g, rc.x + 14.f, rc.y + 1.2f, rc.w - 28.f, 1.2f, withA(tb.acc, (int)(160 * aa)), withA(tb.acc, 0));
+                fillRR(g, rc.x + 1.f, rc.y + rc.h * (0.5f - 0.2f * aa), 3.f, rc.h * 0.4f * aa, 1.5f, withA(tb.acc, (int)(235 * aa)));
+            }
+            Color ink = blendC(rgb(0xB9C9E0), PUREW, aa);
+            drawSidebarGlyph(g, tb.glyph, rc.x + 16.f, rc.y + rc.h * 0.5f, ink, 14.5f);
+            float labelX = rc.x + 29.f;
+            float badgeCx = rc.x + rc.w - 6.f - 8.5f;
+            float labelMax = std::max(12.f, badgeCx - 8.5f - 4.f - labelX);
+            drawT(g, clipT(g, tb.label, BOLD, 11.f, labelMax), labelX,
+                  rc.y + (rc.h - fh(g, BOLD, 11.f)) * 0.5f - 0.5f, BOLD, 11.f, ink);
+            float bd = 17.f, bx = badgeCx - bd * 0.5f, by = rc.y + (rc.h - bd) * 0.5f;
+            fillRR(g, bx, by, bd, bd, bd * 0.5f, withA(tb.acc, (int)(14 + 42 * aa)));
+            strokeRR(g, bx, by, bd, bd, bd * 0.5f, 1.1f, withA(blendC(rgb(0x9AADC6), tb.acc, aa), (int)(130 + 100 * aa)));
+            drawC(g, std::to_string(tb.badge), SDL_FRect{bx, by, bd, bd}, BOLD, 9.5f, blendC(rgb(0xB9C9E0), PUREW, aa));
+            addHit(g, rc, tb.fn);
+            tx += twd + gap;
+        }
+        {
+            SDL_FRect qr{quitX, tabY, quitW, tabH};
+            bool hov = ptIn(qr, g.mx, g.my);
+            float ha = animTo(g, "ptab.hquit", hov ? 1.f : 0.f, 14.f);
+            gradG(g, qr.x, qr.y, qr.w, qr.h, 12.f, blendC(rgb(0x2B1A24), rgb(0x3D1E28), ha),
+                  blendC(rgb(0x1D141F), rgb(0x2A161F), ha));
+            strokeRR(g, qr.x, qr.y, qr.w, qr.h, 12.f, 1.1f, withA(RED, (int)(120 + 100 * ha)));
+            drawSidebarGlyph(g, 2, qr.x + qr.w * 0.5f, qr.y + qr.h * 0.5f, blendC(rgb(0xF76874), PUREW, ha), 16.f);
+            addHit(g, qr, [] { close(); });
+        }
+        return;
     }
 
     // Logo + product name + LIVE pill
     {
         float logoH = 50.f, logoW = logoH * st.logoAspect;
-        float logoX = 24.f, logoY = (HDR_H - logoH) * 0.5f;
+        float logoX = 24.f, logoY = (HH - logoH) * 0.5f;
         float lp = 0.5f + 0.5f * std::sin(g.tAnim * 1.8f);
         radialGlow(g, logoX + logoW * 0.5f, logoY + logoH * 0.5f, 40.f, withA(CYAN, (int)(22 + 26 * lp)));
         if (st.logoTex) {
@@ -1383,7 +1549,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
 
         float pillSz = 11.5f;
         float liveW = 36.f + tw(g, "LIVE", BOLD, pillSz);
-        float px = titleX + titleW + 14.f, py = (HDR_H - 28.f) * 0.5f;
+        float px = titleX + titleW + 14.f, py = (HH - 28.f) * 0.5f;
         float bl = 0.5f + 0.5f * std::sin(g.tAnim * 4.f);
         shadowRR(g, px, py, liveW, 28.f, 14.f, 0.f, 10.f, rgb(0xF5B731), 0.22f + 0.14f * bl);
         fillRR(g, px, py, liveW, 28.f, 14.f, rgb(0x1E1708));
@@ -1395,7 +1561,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
 
     // Right side: identity + Refresh button
     {
-        float rh = 42.f, ry = (HDR_H - rh) * 0.5f;
+        float rh = 42.f, ry = (HH - rh) * 0.5f;
         float rw = 128.f, rx = W - 24.f - rw;
         SDL_FRect rb{rx, ry, rw, rh};
         bool rhov = ptIn(rb, g.mx, g.my);
@@ -1415,27 +1581,21 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
         float totalW = 40.f + 10.f + nmW;
         float ux = rx - 22.f - totalW;
         float ap = 0.5f + 0.5f * std::sin(g.tAnim * 2.f);
-        radialGlow(g, ux + 20.f, HDR_H * 0.5f, 28.f, withA(ROOMACC, (int)(26 + 24 * ap)));
-        gradG(g, ux, HDR_H * 0.5f - 20.f, 40.f, 40.f, 20.f, rgb(0x5895F7), rgb(0x2A69D0));
-        drawC(g, ini, SDL_FRect{ux, HDR_H * 0.5f - 20.f, 40.f, 40.f}, BOLD, 17.f, PUREW);
-        drawT(g, clipT(g, nm, SEMI, nameSz, 150.f), ux + 40.f + 10.f, (HDR_H - fh(g, SEMI, nameSz)) * 0.5f, SEMI, nameSz, PUREW);
+        radialGlow(g, ux + 20.f, HH * 0.5f, 28.f, withA(ROOMACC, (int)(26 + 24 * ap)));
+        gradG(g, ux, HH * 0.5f - 20.f, 40.f, 40.f, 20.f, rgb(0x5895F7), rgb(0x2A69D0));
+        drawC(g, ini, SDL_FRect{ux, HH * 0.5f - 20.f, 40.f, 40.f}, BOLD, 17.f, PUREW);
+        drawT(g, clipT(g, nm, SEMI, nameSz, 150.f), ux + 40.f + 10.f, (HH - fh(g, SEMI, nameSz)) * 0.5f, SEMI, nameSz, PUREW);
     }
 
     // ---- Left sidebar panel ----
     float divX = l.leftX + l.leftW + 12.f;
-    gradG(g, 0.f, HDR_H, divX, H - HDR_H, 0.f, rgb(0x131B2F, 190), rgb(0x0D1320, 200));
-    fillRR(g, divX, HDR_H, 1.2f, H - HDR_H, 0.f, withA(rgb(0x5D84C4), 60));
+    gradG(g, 0.f, HH, divX, H - HH, 0.f, rgb(0x131B2F, 190), rgb(0x0D1320, 200));
+    fillRR(g, divX, HH, 1.2f, H - HH, 0.f, withA(rgb(0x5D84C4), 60));
 
     {
         float lw = tw(g, "LOBBY", BOLD, 9.5f);
-        drawT(g, "LOBBY", l.leftX + 4.f, HDR_H + 18.f, BOLD, 9.5f, rgb(0x9BADC7));
-        hGrad(g, l.leftX + 4.f + lw + 12.f, HDR_H + 24.f, l.leftW - lw - 16.f, 1.f, withA(rgb(0x6D90C7), 90), withA(rgb(0x6D90C7), 0));
-    }
-
-    int liveCount = 0, roomCount = 0;
-    for (const auto& rr : st.liveRooms) {
-        std::string md = rr.settings.roomMode.empty() ? std::string("room") : rr.settings.roomMode;
-        if (md == "live") ++liveCount; else ++roomCount;
+        drawT(g, "LOBBY", l.leftX + 4.f, HH + 18.f, BOLD, 9.5f, rgb(0x9BADC7));
+        hGrad(g, l.leftX + 4.f + lw + 12.f, HH + 24.f, l.leftW - lw - 16.f, 1.f, withA(rgb(0x6D90C7), 90), withA(rgb(0x6D90C7), 0));
     }
 
     auto drawOptionCard = [&](int idx, float y, float h, const char* title, Color acc, Color tTop, Color tBot,
@@ -1476,7 +1636,7 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
     };
 
     float itemH = 66.f, itemGap = 12.f;
-    float ly = HDR_H + 44.f;
+    float ly = HH + 44.f;
     drawOptionCard(0, ly, itemH, "Active Tests", CYAN, rgb(0x3ABCF7), rgb(0x2791C2), 7,
                    st.activeTab == HubTab::LiveTest, liveCount + roomCount, true, [] { openLiveTab(); });
     ly += itemH + itemGap;

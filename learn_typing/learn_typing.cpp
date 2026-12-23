@@ -45,7 +45,6 @@ static const float REF_SHORT_DP          = 390.f;
 static const float INSET_TOP_DP          = 0.f;
 static const float INSET_BOTTOM_DP       = 0.f;
 static const bool  IS_TABLET             = false;
-static const bool  SESSION_FORCE_LANDSCAPE = true;
 static const int   SESSION_SECONDS       = 600;
 static const int   SESSION_ITEMS         = 3000;
 static const int   GOAL_WORDS_EN         = 200;
@@ -1523,7 +1522,30 @@ struct SM {
           rowGap, keyRadius, keyFont, itemGap, charItemW, wordItemW, itemW, ringD, ringX, stripX, stripW;
 };
 static SM sessMetrics(bool word) {
-    SM m; m.H = uiShortPx / dp; m.W = uiLongPx / dp;
+    SM m;
+    const bool portrait = surfW < surfH;
+    if (portrait) {
+        // Unrotated portrait fallback: use the real portrait width/height and size the
+        // keyboard from the available width (the 4-row keypad is ~3:1 wide).
+        m.W = surfW / dp; m.H = surfH / dp;
+        m.topBarH = jsRound(clampf(m.W * 0.165f, 54.f, 76.f));
+        m.stripH = jsRound(min(m.W * 0.30f, m.H * 0.20f));
+        m.itemH = jsRound(m.stripH * 0.75f); m.itemFont = jsRound(m.itemH * 0.43f);
+        m.gapV = jsRound(clampf(m.W * 0.032f, 10.f, 20.f));
+        m.bottomM = jsRound(clampf(m.W * 0.045f, 12.f, 24.f));
+        m.kbSideM = jsRound(m.W * 0.035f);
+        const float kwFull = m.W - 2.f * m.kbSideM;
+        m.kbH = jsRound(kwFull * 0.345f);
+        m.kbPadV = jsRound(m.kbH * 0.038f); m.kbPadH = jsRound(m.W * 0.007f);
+        m.rowGap = max(3.f, jsRound(m.kbH * 0.016f)); m.keyRadius = jsRound(m.kbH * 0.038f);
+        m.keyFont = jsRound(m.kbH * 0.068f); m.itemGap = jsRound(m.W * 0.010f);
+        m.charItemW = m.itemH + m.itemGap; m.wordItemW = jsRound(m.itemH * 2.1f) + m.itemGap;
+        m.itemW = word ? m.wordItemW : m.charItemW;
+        m.ringD = jsRound(m.stripH * 0.86f); m.ringX = 10; m.stripX = m.ringX + m.ringD + m.itemGap;
+        m.stripW = m.W - 10 - m.stripX;
+        return m;
+    }
+    m.H = uiShortPx / dp; m.W = uiLongPx / dp;
     m.topBarH = jsRound(m.H * 0.130f); m.stripH = jsRound(m.H * 0.195f);
     m.itemH = jsRound(m.stripH * 0.75f); m.itemFont = jsRound(m.itemH * 0.43f);
     m.gapV = jsRound(m.H * 0.030f); m.bottomM = jsRound(m.H * 0.022f); m.kbSideM = jsRound(m.W * 0.055f);
@@ -2201,13 +2223,17 @@ static void drawSession(Uint32 now) {
         drawTextDp("Cancel", cx + 13 + crossAdv + 2 * sp, cy + 5, RL_SYS_BOLD, fs, WHITE, 0.2f, cLH);
         addHit(ID_CANCEL, cx, cy, cw, ch); gAlpha = 1;
         {
+            const bool narrowBar = W < 480.f;
             int gf = (int)jsRound(m.H * 0.026f);
             float gLH = lineHdp("Finger guide", RL_SYS_BOLD, gf), tw2 = textWdp("Finger guide", RL_SYS_BOLD, gf);
-            float sw = 32, shh = 18, gw = 14 + tw2 + 9 + sw + 10, gh = 10 + gLH, gx = (W - gw) / 2, gy = (m.topBarH - gh) / 2;
+            float sw = narrowBar ? 36 : 32, shh = narrowBar ? 20 : 18;
+            float gw = narrowBar ? (sw + 20) : (14 + tw2 + 9 + sw + 10);
+            float gh = narrowBar ? (shh + 14) : (10 + gLH);
+            float gx = (W - gw) / 2, gy = (m.topBarH - gh) / 2;
             gAlpha = isPressed(ID_GUIDE) ? 0.85f : 1.f; float gt = guideT.get(now);
             FRR(gx, gy, gw, gh, 40, RGBA(0, 0, 0, 0.20f)); RING(gx, gy, gw, gh, 40, 1, RGBA(255, 255, 255, 0.22f));
-            drawTextDp("Finger guide", gx + 14, gy + 5, RL_SYS_BOLD, gf, RGBA(255, 255, 255, 0.95f), 0, gLH);
-            float tx0 = gx + 14 + tw2 + 9, ty0 = gy + (gh - shh) / 2;
+            if (!narrowBar) drawTextDp("Finger guide", gx + 14, gy + 5, RL_SYS_BOLD, gf, RGBA(255, 255, 255, 0.95f), 0, gLH);
+            float tx0 = narrowBar ? (gx + 10) : (gx + 14 + tw2 + 9), ty0 = gy + (gh - shh) / 2;
             FRR(tx0, ty0, sw, shh, shh / 2, lerpCol(RGBA(255, 255, 255, 0.32f), HEX(0x2ECC71), gt));
             float kn = shh - 4; FRR(tx0 + 2 + gt * (sw - kn - 4), ty0 + 2, kn, kn, kn / 2, HEX(0xffffff));
             addHit(ID_GUIDE, gx, gy, gw, gh); gAlpha = 1;
@@ -2271,8 +2297,11 @@ static void drawSession(Uint32 now) {
         float handW = jsRound(W * 0.135f), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
         float kwFull = W - 2 * m.kbSideM, kwSmall = W - 2 * (m.kbSideM + visW + HG_GAP_DP), s = lerpf(1.f, kwSmall / kwFull, g);
         int gs = fingerGuide ? 1 : 0; KbGeom GT = kbGeom(m, W, visW, gs);
+        const bool portrait = surfW < surfH;
         float kbH = m.kbH * s, kw = kwFull * s, kx = (W - kw) / 2, yFull = H - m.bottomM - m.kbH;
-        float aTop = m.topBarH + m.stripH + m.gapV, aBot = H - m.bottomM, yMid = aTop + (aBot - aTop - kbH) / 2.f, ky = lerpf(yFull, yMid, g);
+        float aTop = m.topBarH + m.stripH + m.gapV, aBot = H - m.bottomM, yMid = aTop + (aBot - aTop - kbH) / 2.f;
+        if (portrait) yFull = yMid;
+        float ky = lerpf(yFull, yMid, g);
         drawHands(kx, kw, ky, kbH, handW, g, now);
         SDL_Texture* kt = kbTexture(GT, gs, now);
         if (kt) {
@@ -2300,7 +2329,9 @@ static void drawSession(Uint32 now) {
         const string sub = std::to_string(S.ci) + (S.word ? " words" : " letters") + " typed   \xE2\x80\xA2   target " +
                            std::to_string(G) + "   \xE2\x80\xA2   progress " + std::to_string(pct) + "%";
         FRECT(0, 0, W, H, RGBA(0, 0, 0, 0.8f)); addHit(ID_BLOCK, 0, 0, W, H);
-        const float cw = min(0.94f * W, 720.f), chh = min(0.94f * H, 344.f), cx = (W - cw) / 2;
+        const bool narrowModal = (W < 560.f);
+        const float cw = min(0.94f * W, narrowModal ? 480.f : 720.f);
+        const float chh = min(0.94f * H, narrowModal ? 424.f : 344.f), cx = (W - cw) / 2;
         const float cy = (H - chh) / 2 + (1 - easeOut(p)) * 16, pad = 16, bH = 34;
         if (ok) {
             float t = (now - S.doneAt) / 1000.f;
@@ -2321,7 +2352,13 @@ static void drawSession(Uint32 now) {
         float y = cy + 14;
         drawTextCenterDp(title, cx + cw / 2, y, tLH, RL_SYS_BOLD, 20, ok ? GREEN : HEX(0x2C3E50)); y += tLH + 2;
         drawTextCenterDp(sub, cx + cw / 2, y, sLH, RL_SYS, 12, HEX(0x666666)); y += sLH + 10;
-        const float btnY = cy + chh - pad - bH, bodyY = y, bodyH = btnY - 10 - bodyY, lw = cw * 0.34f, rx = cx + pad * 2 + lw, rw = cx + cw - pad - rx;
+        const float btnY = cy + chh - pad - bH, bodyY = y, bodyH = btnY - 10 - bodyY;
+        const float lw = narrowModal ? (cw - 2 * pad) : cw * 0.34f;
+        const float statsX = cx + pad, statsY = bodyY, statsW = cw - 2 * pad, statsH = narrowModal ? 64.f : bodyH;
+        const float rx = narrowModal ? (cx + pad) : (cx + pad * 2 + lw);
+        const float rw = narrowModal ? (cw - 2 * pad) : (cx + cw - pad - rx);
+        const float hy0 = narrowModal ? (bodyY + statsH + 8.f) : bodyY;
+        const float hh = narrowModal ? (bodyH - statsH - 8.f) : bodyH;
         {
             struct St { string v, l; Col c; } st[4] = {
                 {std::to_string(tot), "TOTAL TYPED", HEX(0x1A3A5C)},
@@ -2329,23 +2366,34 @@ static void drawSession(Uint32 now) {
                 {std::to_string(S.wrongCnt), "WRONG", HEX(0xE74C3C)},
                 {std::to_string(acc) + "%", "ACCURACY", HEX(0x2471A3)}
             };
-            const float tg = 8, tw = (lw - tg) / 2, th = (bodyH - tg) / 2, vsp = min(26.f, th * 0.32f);
-            for (int i = 0; i < 4; i++) {
-                float tx = cx + pad + (i % 2) * (tw + tg), ty = bodyY + (i / 2) * (th + tg);
-                FRR(tx, ty, tw, th, 14, HEX(0xF3F6F9));
-                drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.14f, th * 0.50f, RL_SYS_BOLD, vsp, st[i].c);
-                drawTextCenterDp(st[i].l, tx + tw / 2, ty + th * 0.66f, th * 0.22f, RL_SYS_BOLD, 9, HEX(0x7F8C8D));
+            if (narrowModal) {
+                const float tg = 6, tw = (statsW - 3 * tg) / 4, th = statsH;
+                const float vsp = min(22.f, th * 0.36f);
+                for (int i = 0; i < 4; i++) {
+                    float tx = statsX + i * (tw + tg), ty = statsY;
+                    FRR(tx, ty, tw, th, 12, HEX(0xF3F6F9));
+                    drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.10f, th * 0.46f, RL_SYS_BOLD, vsp, st[i].c);
+                    drawTextCenterDp(st[i].l, tx + tw / 2, ty + th * 0.64f, th * 0.22f, RL_SYS_BOLD, 8.4f, HEX(0x7F8C8D));
+                }
+            } else {
+                const float tg = 8, tw = (lw - tg) / 2, th = (bodyH - tg) / 2, vsp = min(26.f, th * 0.32f);
+                for (int i = 0; i < 4; i++) {
+                    float tx = cx + pad + (i % 2) * (tw + tg), ty = bodyY + (i / 2) * (th + tg);
+                    FRR(tx, ty, tw, th, 14, HEX(0xF3F6F9));
+                    drawTextCenterDp(st[i].v, tx + tw / 2, ty + th * 0.14f, th * 0.50f, RL_SYS_BOLD, vsp, st[i].c);
+                    drawTextCenterDp(st[i].l, tx + tw / 2, ty + th * 0.66f, th * 0.22f, RL_SYS_BOLD, 9, HEX(0x7F8C8D));
+                }
             }
         }
         {
             const int langIdx = S.hi ? 1 : 0;
             const int shIdx = S.heatShift ? 1 : 0;
-            FRR(rx, bodyY, rw, bodyH, 14, HEX(0x0B101E));
-            RING(rx, bodyY, rw, bodyH, 14, 1.2f, HEX(0x334155));
+            FRR(rx, hy0, rw, hh, 14, HEX(0x0B101E));
+            RING(rx, hy0, rw, hh, 14, 1.2f, HEX(0x334155));
 
-            drawTextDp(KeymapHeatmap::deckTitle(langIdx, shIdx), rx + 12, bodyY + 8, RL_SYS_BOLD, 11.f, HEX(0xF1F5F9), 0, 16);
+            drawTextDp(KeymapHeatmap::deckTitle(langIdx, shIdx), rx + 12, hy0 + 8, RL_SYS_BOLD, 11.f, HEX(0xF1F5F9), 0, 16);
             {
-                const float sbw = 44.f, sbh = 16.f, sbx = rx + rw - 10.f - sbw, sby = bodyY + 8.f;
+                const float sbw = 44.f, sbh = 16.f, sbx = rx + rw - 10.f - sbw, sby = hy0 + 8.f;
                 FRR(sbx, sby, sbw, sbh, sbh * 0.5f, S.heatShift ? HEX(0x25637A) : HEX(0x151C2C));
                 RING(sbx, sby, sbw, sbh, sbh * 0.5f, 1.f, S.heatShift ? HEX(0x7DD3FC) : HEX(0x334155));
                 drawTextCenterDp("SHIFT", sbx + sbw * 0.5f, sby, sbh, RL_SYS_BOLD, 8.f, S.heatShift ? HEX(0xE0F2FE) : HEX(0xE2E8F0));
@@ -2353,7 +2401,7 @@ static void drawSession(Uint32 now) {
             }
 
             // Key telemetry inspector strip (matches HUD Keymap Deck)
-            const float inspY = bodyY + 27.f, inspH = 22.f;
+            const float inspY = hy0 + 27.f, inspH = 22.f;
             FRR(rx + 10.f, inspY, rw - 20.f, inspH, 6, HEX(0x070B1A));
             RING(rx + 10.f, inspY, rw - 20.f, inspH, 6, 1.f, RGBA(255, 255, 255, 0.12f));
             {
@@ -2373,7 +2421,7 @@ static void drawSession(Uint32 now) {
             }
 
             const float kx0 = rx + 10.f, kw0 = rw - 20.f, ky0 = inspY + inspH + 5.f;
-            const float kh0 = bodyY + bodyH - ky0 - 24.f, gap = 2.5f;
+            const float kh0 = hy0 + hh - ky0 - 24.f, gap = 2.5f;
             const float rowH = min((kh0 - 3 * gap) / 4.f, 30.f), kbTotal = 4 * rowH + 3 * gap;
             const float kyS = ky0 + max(0.f, (kh0 - kbTotal) / 2.f);
             for (int ri = 0; ri < KeymapHeatmap::NUM_ROWS; ++ri) {
@@ -2405,18 +2453,23 @@ static void drawSession(Uint32 now) {
                     kx += kwid + gap;
                 }
             }
-            {   // Exact HUD 5-tier legend dots
+            {   // Exact HUD 5-tier legend dots (scaled down to fit narrow panels)
                 const auto& lg = KeymapHeatmap::legendItems();
-                const float ly = bodyY + bodyH - 16.f;
+                const float ly = hy0 + hh - 16.f;
+                const float baseFs = 8.2f, baseGap = 10.f, baseDot = 6.f;
                 float tot = 0.f;
-                for (const auto& it : lg) tot += 10.f + textWdp(it.label, RL_SYS_BOLD, 8.2f) + 10.f;
-                tot -= 10.f;
-                float lx = rx + (rw - tot) * 0.5f;
+                for (const auto& it : lg) tot += baseGap + textWdp(it.label, RL_SYS_BOLD, baseFs) + baseGap;
+                tot -= baseGap;
+                const float avail = max(40.f, rw - 12.f);
+                const float k = min(1.f, avail / max(1.f, tot));
+                const float fs = baseFs * k, gap2 = baseGap * k, dot = max(3.5f, baseDot * k);
+                const float lx0 = rx + (rw - tot * k) * 0.5f;
+                float lx = lx0;
                 for (const auto& it : lg) {
-                    FRR(lx, ly + 2.f, 6.f, 6.f, 3.f, HEX(it.dotRgb));
-                    lx += 9.f;
-                    drawTextDp(it.label, lx, ly, RL_SYS_BOLD, 8.2f, HEX(0xB6B9E6), 0, 12.f);
-                    lx += textWdp(it.label, RL_SYS_BOLD, 8.2f) + 10.f;
+                    FRR(lx, ly + (12.f - dot) * 0.5f, dot, dot, dot * 0.5f, HEX(it.dotRgb));
+                    lx += dot * 1.5f;
+                    drawTextDp(it.label, lx, ly + (1.f - k) * 6.f, RL_SYS_BOLD, fs, HEX(0xB6B9E6), 0, 12.f);
+                    lx += textWdp(it.label, RL_SYS_BOLD, fs) + gap2;
                 }
             }
         }
@@ -2432,10 +2485,6 @@ static void drawSession(Uint32 now) {
 }
 
 // Frame orchestration inside HUD target or fullscreen
-static SDL_Texture* rotTarget = nullptr;
-static int rotW = 0, rotH = 0;
-static bool sessionRotated() { return screen == SCR_SESSION && SESSION_FORCE_LANDSCAPE && winPxW < winPxH; }
-
 static void sessionPrepare(Uint32 now) {
     const SM m = sessMetrics(S.word); const float W = surfW / dp;
     float handW = jsRound(W * 0.135f), visW = (HG_EXT_R - HG_EXT_L) / HG_W * handW;
@@ -2445,18 +2494,7 @@ static void sessionPrepare(Uint32 now) {
 
 static void renderEmbeddedFrame(int outW, int outH, Uint32 now) {
     winPxW = max(64, outW); winPxH = max(64, outH);
-    bool rot = sessionRotated();
-    int iw = rot ? winPxH : winPxW, ih = rot ? winPxW : winPxH;
-    SDL_Texture* prevTarget = SDL_GetRenderTarget(ren);
-    if (rot) {
-        if (!rotTarget || rotW != iw || rotH != ih) {
-            if (rotTarget) SDL_DestroyTexture(rotTarget);
-            rotTarget = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, iw, ih);
-            rotW = iw; rotH = ih;
-        }
-        if (!rotTarget) rot = false;
-    }
-    if (!rot) { iw = winPxW; ih = winPxH; }
+    const int iw = winPxW, ih = winPxH;
     surfW = iw; surfH = ih; uiShortPx = min(iw, ih); uiLongPx = max(iw, ih);
     if (screen == SCR_MENU) {
         // Ergonomic dp scaling both in landscape embedded panel and tall portrait screens
@@ -2466,7 +2504,6 @@ static void renderEmbeddedFrame(int outW, int outH, Uint32 now) {
     }
 
     if (screen == SCR_SESSION) sessionPrepare(now);
-    if (rot) SDL_SetRenderTarget(ren, rotTarget);
     hits.clear(); vpValid = false;
     SDL_SetRenderClipRect(ren, nullptr);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
@@ -2478,17 +2515,11 @@ static void renderEmbeddedFrame(int outW, int outH, Uint32 now) {
         float fp = screenFade.get(now);
         if (fp < 0.999f) { gAlpha = 1; FRECT(0, 0, surfW / dp, surfH / dp, HEX(0x27AE60, 1.f - fp)); }
     }
-    if (rot) {
-        SDL_SetRenderTarget(ren, prevTarget);
-        SDL_Rect dst{(winPxW - iw) / 2, (winPxH - ih) / 2, iw, ih};
-        rcCopyEx(ren, rotTarget, nullptr, &dst, 90.0, nullptr, SDL_FLIP_NONE);
-    }
 }
 
 // Input mapping
 static void toLogical(int wx, int wy, int& lx, int& ly) {
-    if (sessionRotated()) { lx = wy; ly = winPxW - wx; }
-    else { lx = wx; ly = wy; }
+    lx = wx; ly = wy;
 }
 static int hitAt(int x, int y) {
     for (int i = (int)hits.size() - 1; i >= 0; i--) {
@@ -2658,6 +2689,20 @@ void open(SDL_Window* w, SDL_Renderer* rd, int pw, int ph, int fw, int fh, const
         guideT.snap(fingerGuide ? 1.f : 0.f);
         replayContent(nowMs());
     }
+    if (const char* dbg = std::getenv("LT_DEBUG")) {   // TEMP screenshot hook
+        if (!std::strcmp(dbg, "session") || !std::strcmp(dbg, "done")) {
+            Uint32 t = nowMs();
+            startSession(t);
+            if (!std::strcmp(dbg, "done")) {
+                int guard = 0;
+                while (!S.goalHit && guard++ < 5000) {
+                    std::string exp = S.items[S.ci];
+                    processChar(exp, t);
+                }
+                S.showDone = true; S.doneAt = t;
+            }
+        }
+    }
 }
 
 void close() {
@@ -2753,7 +2798,6 @@ void resetAssets() {
     glowTex = nullptr; rampTex = nullptr;
     for (auto& s : KBS) { if (s.t) SDL_DestroyTexture(s.t); s = KbSlot(); }
     if (gradTex) { SDL_DestroyTexture(gradTex); gradTex = nullptr; }
-    if (rotTarget) { SDL_DestroyTexture(rotTarget); rotTarget = nullptr; }
     if (clipLayerTex) { SDL_DestroyTexture(clipLayerTex); clipLayerTex = nullptr; }
     clipLayerW = clipLayerH = 0;
     gPremultOK = -1;

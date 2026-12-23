@@ -522,7 +522,10 @@ static std::unordered_map<int, TTF_Font*> gFbFonts; // key: (bold?1:0)*4096 + px
 struct TexEntry { SDL_Texture* tex = nullptr; int w = 0, h = 0; uint64_t used = 0; };
 static std::unordered_map<uint64_t, TexEntry> gTex;
 static std::unordered_map<uint64_t, std::pair<int, int>> gMeasure;
+static std::vector<uint64_t> gMeasureOrder;   // LRU order for measure cache
 static uint64_t gFrame = 0;
+static const uint64_t kTexLingerFrames = 120;  // textures evicted after 120 idle frames (was 300)
+static const size_t kMaxMeasureEntries = 2048; // cap measurement cache
 
 const std::vector<unsigned char>& fontBytes(int idx) {
     idx = std::clamp(idx, 0, 10);
@@ -618,6 +621,14 @@ TexEntry* getTex(int kind, int px, const std::string& s) {
     uint64_t key = hashStr(kind, px, s.data(), s.size());
     auto it = gTex.find(key);
     if (it != gTex.end()) { it->second.used = gFrame; return &it->second; }
+    // Incremental eviction: if cache is large, drop the oldest idle texture before inserting.
+    if (gTex.size() > 1024) {
+        uint64_t oldestKey = 0; uint64_t oldestUsed = UINT64_MAX; bool found = false;
+        for (auto& kv : gTex) {
+            if (kv.second.used < oldestUsed) { oldestUsed = kv.second.used; oldestKey = kv.first; found = true; }
+        }
+        if (found) { SDL_DestroyTexture(gTex[oldestKey].tex); gTex.erase(oldestKey); }
+    }
     return makeTex(key, kind, px, s.c_str());
 }
 TexEntry* getGlyph(int kind, int px, char ch) {
@@ -628,16 +639,27 @@ TexEntry* getGlyph(int kind, int px, char ch) {
     return makeTex(key, kind, px, b);
 }
 void flushTextCaches(bool all) {
+    // Incremental texture eviction: remove idle textures every frame instead of batch-stutter.
     for (auto it = gTex.begin(); it != gTex.end();) {
-        if (all || it->second.used + 300 < gFrame) { SDL_DestroyTexture(it->second.tex); it = gTex.erase(it); }
+        bool idle = (all || it->second.used + kTexLingerFrames < gFrame);
+        if (idle) { SDL_DestroyTexture(it->second.tex); it = gTex.erase(it); }
         else ++it;
     }
+    // Font cache bounded: clear when over threshold.
     if (all || gFonts.size() > 160) {
-        if (all) gMeasure.clear();
         for (auto& kv : gFonts) if (kv.second) TTF_CloseFont(kv.second);
         gFonts.clear();
         for (auto& kv : gFbFonts) if (kv.second) TTF_CloseFont(kv.second);
         gFbFonts.clear();
+    }
+    // Measure cache: LRU-evict when over cap.
+    if (all) {
+        gMeasure.clear(); gMeasureOrder.clear();
+    } else {
+        while (gMeasure.size() > kMaxMeasureEntries && !gMeasureOrder.empty()) {
+            uint64_t k = gMeasureOrder.front(); gMeasureOrder.erase(gMeasureOrder.begin());
+            gMeasure.erase(k);
+        }
     }
 }
 int measurePx(int kind, int px, const std::string& s) {
@@ -651,6 +673,11 @@ int measurePx(int kind, int px, const std::string& s) {
             TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
         }
         it = gMeasure.emplace(key, std::make_pair(w, h)).first;
+        gMeasureOrder.push_back(key);
+    } else {
+        // Touch: move to back of LRU order.
+        gMeasureOrder.erase(std::remove(gMeasureOrder.begin(), gMeasureOrder.end(), key), gMeasureOrder.end());
+        gMeasureOrder.push_back(key);
     }
     return it->second.first;
 }

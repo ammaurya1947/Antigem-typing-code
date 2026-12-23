@@ -375,7 +375,6 @@ static void shutdown() {
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
 }
 
-static R backR;
 static std::string e_userName = "User";
 static int e_down = -1;
 static bool e_backDown = false;
@@ -383,18 +382,27 @@ static bool e_backHov = false;
 static int e_pickOut = -1;
 static bool e_closeOut = false;
 
+static R backR;
+static float headerPad = 16.f, headerH = 48.f;
+
 static void layoutSize(int pw, int ph) {
     W = std::max(1, pw); H = std::max(1, ph);
     land = W >= H * 0.85f;
     U = land ? std::min(W / 1280.0f, H / 720.0f) : std::min(W / 720.0f, H / 1280.0f);
     U = std::max(0.35f, U);
-    float pad = 22 * U, headH = (land ? 80 : 72) * U;
+    float pad = 22 * U;
+    // Keep the back button a comfortable touch target even at small portrait scales.
+    float bw = std::max((land ? 126 : 134) * U, 112.f), bh = std::max((land ? 34 : 38) * U, 44.f);
+    float headH = std::max((land ? 80.f : 72.f) * U, bh + 12.f);
+    headerPad = pad; headerH = headH;
     float ip = 14 * U, g = 14 * U;
     float maxBW = W - 2 * pad, maxBH = H - pad - (pad + headH);
     float iw = std::max(60.0f, maxBW - 2 * ip), ih = std::max(60.0f, maxBH - 2 * ip);
     if (land) {
         float cw = std::min((iw - 2 * g) / 3.0f, ih * 0.92f);
-        float ch = std::min(ih, cw * 1.06f);
+        // Use extra height on tall panels (e.g. embedded tablet/desktop panels) instead of
+        // leaving big empty bands above/below the card row.
+        float ch = std::min(ih, std::max(cw * 1.06f, std::min(ih * 0.78f, cw * 1.9f)));
         cw = std::min(cw, ch);
         float totalW = 3 * cw + 2 * g;
         float bx = (W - totalW) * 0.5f;
@@ -402,7 +410,7 @@ static void layoutSize(int pw, int ph) {
         bannerR = R{bx - ip, by - ip, totalW + 2 * ip, ch + 2 * ip};
         for (int i = 0; i < 3; ++i) cardR[i] = R{bx + i * (cw + g), by, cw, ch};
     } else {
-        float ch = std::min((ih - 2 * g) / 3.0f, iw * 0.58f);
+        float ch = std::min((ih - 2 * g) / 3.0f, iw * 0.66f);
         float cw = std::min(iw, ch * 1.55f);
         float totalH = 3 * ch + 2 * g;
         float bx = (W - cw) * 0.5f;
@@ -410,7 +418,6 @@ static void layoutSize(int pw, int ph) {
         bannerR = R{bx - ip, by - ip, cw + 2 * ip, totalH + 2 * ip};
         for (int i = 0; i < 3; ++i) cardR[i] = R{bx, by + i * (ch + g), cw, ch};
     }
-    float bw = (land ? 126 : 134) * U, bh = (land ? 34 : 38) * U;
     backR = R{W - pad - bw, pad + headH * 0.5f - bh * 0.5f, bw, bh};
 }
 static bool hitBack(float x, float y) {
@@ -484,7 +491,7 @@ void embedDraw(SDL_Renderer* r, int pw, int ph) {
     layoutSize(pw, ph);
     if (std::fabs(fontU - U) > 0.002f || fontLand != land || !fnt[0]) buildFonts();
     vgrad(0, 0, (float)W, (float)H, C(8, 10, 28), C(22, 12, 52));
-    float pad = 22 * U, headH = (land ? 80 : 72) * U;
+    float pad = headerPad, headH = headerH;
     // On narrow portrait viewports, left-align a compact title so it never collides with < Back Home.
     if (land) text(0, "TYPING ARCADE", W / 2.0f, pad + headH * 0.5f, 1, C(255, 255, 255));
     else text(0, "TYPING ARCADE", pad, pad + headH * 0.5f, 0, C(255, 255, 255));

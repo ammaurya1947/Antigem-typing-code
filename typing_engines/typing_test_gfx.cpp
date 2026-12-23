@@ -26,6 +26,8 @@ struct FontStore {
     std::unordered_map<std::string, TexEntry> textCache;
     std::unordered_map<std::string, int> widthCache;
     SDL_Renderer* boundRen = nullptr;
+    static const size_t kMaxTextCache = 512;   // cap text textures (was unlimited up to 2400 before purge)
+    static const size_t kMaxWidthCache = 1024; // cap width measurements (was 8000)
 };
 
 FontStore& store() {
@@ -160,9 +162,10 @@ TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt w
         clearCaches();
         st.boundRen = cs.ren;
     }
-    if (st.textCache.size() > 2400) {
-        for (auto& kv : st.textCache) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
-        st.textCache.clear();
+    // Incremental eviction: drop one texture when over cap instead of purging all at once (stutter).
+    if (st.textCache.size() > FontStore::kMaxTextCache) {
+        auto it = st.textCache.begin();
+        if (it != st.textCache.end() && it->second.tex) { SDL_DestroyTexture(it->second.tex); st.textCache.erase(it); }
     }
     std::string key = std::to_string(deva ? 1 : 0) + "|" + std::to_string((int)wt) + "|" + std::to_string(px) + "|" +
                       std::to_string(((int)c.r << 16) | ((int)c.g << 8) | (int)c.b) + "|" + s;
@@ -311,7 +314,7 @@ float textWidth(const CanvasState& cs, const std::string& s, Wt wt, float dpSize
     std::string ckey = std::to_string((int)wt) + "|" + std::to_string(px) + "|" + s;
     auto cit = st.widthCache.find(ckey);
     if (cit != st.widthCache.end()) return (float)cit->second / cs.dpScale;
-    if (st.widthCache.size() > 8000) st.widthCache.clear();
+    if (st.widthCache.size() > FontStore::kMaxWidthCache) st.widthCache.clear();
 
     static std::vector<ScriptRun> runs;
     splitScriptRuns(s, runs);
@@ -684,18 +687,14 @@ SDL_FRect intersectRect(const SDL_FRect& a, const SDL_FRect& b) {
 
 void clearCaches() {
     FontStore& st = store();
+    // Textures are renderer-bound: destroy all when renderer changes.
     for (auto& kv : st.textCache) {
         if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     }
     st.textCache.clear();
-    for (TTF_Font* f : st.owned) {
-        if (f) TTF_CloseFont(f);
-    }
-    st.owned.clear();
-    st.latinFonts.clear();
-    st.devaFonts.clear();
     st.widthCache.clear();
     st.boundRen = nullptr;
+    // Fonts are NOT renderer-bound: keep them to avoid expensive reload stutter.
 }
 
 }  // namespace TypingTestGfx

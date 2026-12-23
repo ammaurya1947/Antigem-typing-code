@@ -177,30 +177,44 @@ static bool isLandscapeOnlyScreenActive() {
            LearnTyping::Embed::inFullscreenSession();
 }
 
-static bool isPhoneUi() {
+// Physical phone form factor, independent of current window orientation. Used for
+// the SDL orientation hint: a phone must be able to rotate to landscape for active
+// typing screens even while it is still showing a portrait window.
+static bool isPhoneDevice() {
     if (gForceFormFactor == 1) return true;
     if (gForceFormFactor == 2) return false;
-    if (W < H || W < 820.f) return true;
     probeDeviceMetricsOnce();
     if (gDeviceIsTabletProp) return false;
     SDL_DisplayID did = WIN ? SDL_GetDisplayForWindow(WIN) : SDL_GetPrimaryDisplay();
     if (!did) did = SDL_GetPrimaryDisplay();
     SDL_Rect db{};
     if (SDL_GetDisplayBounds(did, &db) && db.w > 0 && db.h > 0) {
-        if (db.w < db.h) return true;
+        const float shortSide = (float)std::min(db.w, db.h);
         float scale = SDL_GetDisplayContentScale(did);
         if (WIN) scale = std::max(scale, SDL_GetWindowDisplayScale(WIN));
-        if (scale < 1.25f && gDeviceDpi >= 160.f) scale = gDeviceDpi / 160.f;
-        if (scale >= 1.25f) {
-            float shortSideDp = (float)std::min(db.w, db.h) / scale;
-            if (shortSideDp < 600.f) return true;
-        }
+        // Android density property is only meaningful for physical display drivers
+        // (termux-x11/X11 or native Android). Offscreen/dummy drivers report arbitrary
+        // desktop-sized windows that must not be mistaken for high-DPI phone screens.
+        const char* drv = SDL_GetCurrentVideoDriver();
+        const bool physical = drv && (std::strcmp(drv, "x11") == 0 || std::strcmp(drv, "android") == 0);
+        if (physical && scale < 1.25f && gDeviceDpi >= 160.f) scale = gDeviceDpi / 160.f;
+        if (physical && scale >= 1.25f && shortSide / scale < 600.f) return true;
+        if (db.w < db.h) return true;
     }
-    return false;
+    return W < H;
+}
+
+// Layout predicate: portrait or narrow windows fall back to the tabbed single-column
+// layout even on tablets/desktop (e.g. before the display finishes rotating).
+static bool isPhoneUi() {
+    if (gForceFormFactor == 1) return true;
+    if (W < H || W < 820.f) return true;
+    if (gForceFormFactor == 2) return false;
+    return isPhoneDevice();
 }
 
 static void updateOrientationHint() {
-    const int wantLandscape = (!isPhoneUi() || isLandscapeOnlyScreenActive()) ? 1 : 0;
+    const int wantLandscape = (!isPhoneDevice() || isLandscapeOnlyScreenActive()) ? 1 : 0;
     if (wantLandscape != gLastOrientMode) {
         gLastOrientMode = wantLandscape;
         SDL_SetHint(SDL_HINT_ORIENTATIONS, wantLandscape ? "LandscapeLeft LandscapeRight" : "Portrait");
@@ -2214,7 +2228,13 @@ static void frame(float t, float dt) {
     gPhoneTabAnim = smoothTo(gPhoneTabAnim, (float)gPhoneTab, 22.f, dt);
     const float s = SC; gT = t; shapeCacheTick();
     auto F = [&](float px) { return FS(px); };
-    if (tcache.size() > 3000) { for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t); tcache.clear(); }
+    // Incremental text-cache eviction: drop a few textures per frame instead of purging all (stutter).
+    for (int i = 0; i < 8 && tcache.size() > 1024; i++) {
+        auto it = tcache.begin();
+        if (it == tcache.end() || !it->second.t) break;
+        SDL_DestroyTexture(it->second.t);
+        tcache.erase(it);
+    }
 
     hoverId = topHit(mx, my);
     if (hoverId != prevHover) { if (hoverId >= ID_KEY && hoverId < ID_KEY + 100) inspId = hoverId; prevHover = hoverId; }
