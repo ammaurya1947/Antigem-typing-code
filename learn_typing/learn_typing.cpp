@@ -1479,51 +1479,51 @@ static void drawMenu(Uint32 now) {
         drawTextCenterDp("Learn Typing", (x0 + x1) / 2, padTop, rowH, RL_INTER_BOLD, 17, WHITE);
     }
 
-    // Control card
+    // Control card: mode + language rows share the exact same width and height
     const float cY = navH;
-    const float tbLH = lineHdp("Character Practice", RL_INTER_SEMI, 13), tbH = max(42.f, 18 + tbLH), trH = 8 + tbH;
-    const float lbLH = lineHdp("English", RL_INTER_SEMI, 12), lbH = max(40.f, 12 + lbLH), lrH = 6 + lbH;
-    const float cH = 2 + 24 + trH + 10 + lrH;
+    const float ctlRowH = max(36.f, 14.f + lineHdp("Character Practice", RL_INTER_SEMI, 13));
+    const float padX = clampf(cW * 0.042f, 14.f, 26.f), padY = 12.f, rowGap = 10.f;
+    const float cH = padY + ctlRowH + rowGap + ctlRowH + padY;
+    const Col CARD_BG = HEX(0xDEEBEF), TRACK_BG = HEX(0xE6EEF1), TRACK_RING = HEX(0xCFDDE3);
     SHAD(cX, cY, cW, cH, 18, 0, 4, 10, RGBA(0, 0, 0, 0.18f));
-    FRR(cX, cY, cW, cH, 18, WHITE);
-    RING(cX, cY, cW, cH, 18, 1.3f, HEX(0x9EC3AE));
+    FRR(cX, cY, cW, cH, 18, CARD_BG);
+    RING(cX, cY, cW, cH, 18, 1.2f, HEX(0xB3CDD5));
     {
-        float ix = cX + 14, iy = cY + 13, iw = cW - 28;
-        FRR(ix, iy, iw, trH, 10, HEX(0xE8EEF5));
-        RING(ix, iy, iw, trH, 10, 1.2f, HEX(0xB8C7D9));
-        float bw = (iw - 8) / 2;
+        const float ix = cX + padX, iy = cY + padY, iw = cW - 2 * padX;
+        const float inset = 3.f, bw = (iw - 2 * inset) / 2, bh = ctlRowH - 2 * inset;
         const char* tl[2] = {"Character Practice", "Word Practice"};
         thumbMode.set(modeWord ? 1.f : 0.f, now);
         float pm = thumbMode.get(now);
+        FRR(ix, iy, iw, ctlRowH, 10, TRACK_BG);
+        RING(ix, iy, iw, ctlRowH, 10, 1.f, TRACK_RING);
         {
-            float tx = ix + 4 + pm * bw, ty = iy + 4;
-            SHAD(tx, ty, bw, tbH, 8, 0, 2, 4, RGBA(0, 0, 0, 0.14f));
-            FRR(tx, ty, bw, tbH, 8, NAVY);
+            float tx = ix + inset + pm * bw, ty = iy + inset;
+            SHAD(tx, ty, bw, bh, 8, 0, 2, 4, RGBA(0, 0, 0, 0.14f));
+            FRR(tx, ty, bw, bh, 8, NAVY);
         }
         for (int i = 0; i < 2; i++) {
-            float bx = ix + 4 + i * bw, by = iy + 4;
+            float bx = ix + inset + i * bw, by = iy + inset;
             float a = (i == 0) ? 1 - pm : pm;
-            drawTextCenterDp(tl[i], bx + bw / 2, by, tbH, RL_INTER_SEMI, 13, lerpCol(HEX(0x1E293B), WHITE, a));
-            addHit(i == 0 ? ID_TOG_CHAR : ID_TOG_WORD, bx, by, bw, tbH);
+            drawTextCenterDp(tl[i], bx + bw / 2, by, bh, RL_INTER_SEMI, 13, lerpCol(HEX(0x5A6670), WHITE, a));
+            addHit(i == 0 ? ID_TOG_CHAR : ID_TOG_WORD, bx, by, bw, bh);
         }
-        float ly = iy + trH + 10, lw = iw * 0.70f, lx = ix + (iw - lw) / 2;
-        FRR(lx, ly, lw, lrH, 8, HEX(0xE8EEF5));
-        RING(lx, ly, lw, lrH, 8, 1.2f, HEX(0xB8C7D9));
-        float bw2 = (lw - 6) / 2;
+        const float ly = iy + ctlRowH + rowGap;
         const char* ll[2] = {"English", "Hindi"};
         thumbLang.set(hindi ? 1.f : 0.f, now);
         float pl = thumbLang.get(now);
+        FRR(ix, ly, iw, ctlRowH, 10, TRACK_BG);
+        RING(ix, ly, iw, ctlRowH, 10, 1.f, TRACK_RING);
         {
-            float tx = lx + 3 + pl * bw2, ty = ly + 3;
-            SHAD(tx, ty, bw2, lbH, 6, 0, 2, 3, RGBA(0, 0, 0, 0.14f));
-            FRR(tx, ty, bw2, lbH, 6, WHITE);
-            RING(tx, ty, bw2, lbH, 6, 1.1f, HEX(0x93C5FD));
+            float tx = ix + inset + pl * bw, ty = ly + inset;
+            SHAD(tx, ty, bw, bh, 8, 0, 2, 3, RGBA(0, 0, 0, 0.12f));
+            FRR(tx, ty, bw, bh, 8, WHITE);
+            RING(tx, ty, bw, bh, 8, 1.f, HEX(0xCFD8DF));
         }
         for (int i = 0; i < 2; i++) {
-            float bx = lx + 3 + i * bw2, by = ly + 3;
+            float bx = ix + inset + i * bw, by = ly + inset;
             float a = (i == 0) ? 1 - pl : pl;
-            drawTextCenterDp(ll[i], bx + bw2 / 2, by, lbH, RL_INTER_SEMI, 12, lerpCol(HEX(0x334155), NAVY, a));
-            addHit(i == 0 ? ID_LANG_EN : ID_LANG_HI, bx, by, bw2, lbH);
+            drawTextCenterDp(ll[i], bx + bw / 2, by, bh, RL_INTER_SEMI, 13, lerpCol(HEX(0x5A6670), NAVY, a));
+            addHit(i == 0 ? ID_LANG_EN : ID_LANG_HI, bx, by, bw, bh);
         }
     }
 
@@ -1535,19 +1535,25 @@ static void drawMenu(Uint32 now) {
     const float toastH = toastActive ? 28.f : 0.f;
     const float toastGap = toastActive ? 8.f : 0.f;
 
-    // Content card (ScrollView)
+    // Content card (ScrollView): two chapters side by side on tablet/desktop
     const float bX = cX, bY = cY + cH + 10, bW = cW;
     const float cardWc = bW - 2 - 28;
+    const int chapterCols = (landscapeMenu && !modeWord) ? 2 : 1;
+    const float chapterColGap = 10.f;
+    const float chapterColW = (chapterCols == 2) ? (cardWc - chapterColGap) * 0.5f : cardWc;
     const int wordCols = (landscapeMenu && bW >= 420.f) ? 2 : 1;
     const float wordColGap = 10.f;
-    vector<float> cardHs;
+    vector<float> cardHs, rowHs;
     float contentH = 28;
     float tileH = 0;
     if (!modeWord) {
+        const size_t nRows = (chapters.size() + chapterCols - 1) / chapterCols;
+        rowHs.assign(nRows, 0.f);
         for (size_t i = 0; i < chapters.size(); i++) {
-            cardHs.push_back(chapterCardH(chapters[i], cardWc));
-            contentH += cardHs.back() + (i ? 8 : 0);
+            cardHs.push_back(chapterCardH(chapters[i], chapterColW));
+            rowHs[i / chapterCols] = max(rowHs[i / chapterCols], cardHs.back());
         }
+        for (size_t r = 0; r < nRows; r++) contentH += rowHs[r] + (r ? 8 : 0);
     } else {
         tileH = 24 + max(22.f, lineHdp("Home Row", RL_INTER_MED, 14)) + 2;
         size_t rows = (wordSets.size() + wordCols - 1) / wordCols;
@@ -1568,7 +1574,7 @@ static void drawMenu(Uint32 now) {
     uint64_t menuSig = 1469598103934665603ULL;
     auto mixMenu = [&](uint64_t v) { menuSig ^= v; menuSig *= 1099511628211ULL; };
     mixMenu(modeWord ? 1 : 0); mixMenu(hindi ? 1 : 0); mixMenu(landscapeMenu ? 1 : 0);
-    mixMenu((uint64_t)wordCols); mixMenu((uint64_t)(selChapter + 1));
+    mixMenu((uint64_t)chapterCols); mixMenu((uint64_t)wordCols); mixMenu((uint64_t)(selChapter + 1));
     mixMenu((uint64_t)vpPx.w); mixMenu((uint64_t)vpPx.h);
     mixMenu((uint64_t)iround(dp * 1000.f)); mixMenu((uint64_t)(int64_t)iround(D(sY)));
     mixMenu((uint64_t)(maxScroll > 0 ? 1 : 0)); mixMenu((uint64_t)iround(vis * 255.f));
@@ -1578,14 +1584,17 @@ static void drawMenu(Uint32 now) {
     // Always register hits and advance animations before deciding whether to reuse clipLayerTex.
     const float cardX = bX + 1 + 14, cardW = bW - 2 - 28, listY0 = bY + 1 + 14 - sY;
     if (!modeWord) {
-        float y = listY0;
+        vector<float> rowY(rowHs.size(), 0.f);
+        for (size_t r = 1; r < rowHs.size(); r++) rowY[r] = rowY[r - 1] + rowHs[r - 1] + 8;
         for (size_t idx = 0; idx < chapters.size(); idx++) {
             const Chapter& ch = chapters[idx];
             float h = cardHs[idx];
+            float cx = cardX + (idx % chapterCols) * (chapterColW + chapterColGap);
+            float y = listY0 + rowY[idx / chapterCols];
             if (!animMounted.count(ch.n)) { animMounted.insert(ch.n); animStart[ch.n] = now + (Uint32)(idx * 65); }
             float p = now >= animStart[ch.n] ? easeOut((now - animStart[ch.n]) / 360.f) : 0.f;
-            addHit(ID_CHAPTER + (int)idx, cardX, y, cardW, h, true);
-            float ix = cardX + 13.5f, iw = cardW - 27, cy0 = y + 11.5f, tw = tutW(), tTop = tutTopOffset(ch, iw);
+            addHit(ID_CHAPTER + (int)idx, cx, y, chapterColW, h, true);
+            float ix = cx + 13.5f, iw = chapterColW - 27, cy0 = y + 11.5f, tw = tutW(), tTop = tutTopOffset(ch, iw);
             addHit(ID_TUT + (int)idx, ix + iw - tw - 8, cy0 + tTop - 7, tw + 16, tutBlockH() + 14, true);
             if (y + h > bY && y < bY + 1 + vpH) {
                 float sa = selAnim[min<size_t>(idx, 15)];
@@ -1595,7 +1604,6 @@ static void drawMenu(Uint32 now) {
                 mixMenu((uint64_t)(idx + 1));
                 mixMenu((uint64_t)(sa > 0.5f ? 1 : 0));
             }
-            y += h + 8;
         }
     } else {
         float tileW = (wordCols == 2) ? (cardW - wordColGap) * 0.5f : cardW;
@@ -1645,24 +1653,28 @@ static void drawMenu(Uint32 now) {
         {
             float y = listY0;
             if (!modeWord) {
+                vector<float> rowY(rowHs.size(), 0.f);
+                for (size_t r = 1; r < rowHs.size(); r++) rowY[r] = rowY[r - 1] + rowHs[r - 1] + 8;
                 for (size_t idx = 0; idx < chapters.size(); idx++) {
                     const Chapter& ch = chapters[idx];
                     float h = cardHs[idx];
+                    float cx = cardX + (idx % chapterCols) * (chapterColW + chapterColGap);
+                    y = listY0 + rowY[idx / chapterCols];
                     float p = now >= animStart[ch.n] ? easeOut((now - animStart[ch.n]) / 360.f) : 0.f;
-                    float ix = cardX + 13.5f, iw = cardW - 27, tw = tutW(), tTop = tutTopOffset(ch, iw);
+                    float ix = cx + 13.5f, iw = chapterColW - 27, tw = tutW(), tTop = tutTopOffset(ch, iw);
                     if (y + h > bY && y < bY + 1 + vpH) {
                         float dy = (1 - p) * 20;
                         gAlpha = p * (1.f - 0.05f * pressOf(ID_CHAPTER + (int)idx));
                         float yy = y + dy;
                         float sa = selAnim[min<size_t>(idx, 15)];
-                        float sx = cardX - ox, sy = yy - oy, six = ix - ox, scy = sy + 11.5f;
-                        SHAD(sx, sy, cardW, h, 13, 0, 2, 6, RGBA(0, 0, 0, 0.07f * (1.f - 0.6f * sa)));
-                        if (sa > 0.01f) { float g0 = gAlpha; gAlpha *= sa; SHAD(sx, sy, cardW, h, 13, 0, 6, 16, HEX(0x1A5276, 0.30f)); gAlpha = g0; }
-                        FRR(sx, sy, cardW, h, 13, lerpCol(HEX(0xFFFFFF), HEX(0xD8ECFC), sa));
+                        float sx = cx - ox, sy = yy - oy, six = ix - ox, scy = sy + 11.5f;
+                        SHAD(sx, sy, chapterColW, h, 13, 0, 2, 6, RGBA(0, 0, 0, 0.07f * (1.f - 0.6f * sa)));
+                        if (sa > 0.01f) { float g0 = gAlpha; gAlpha *= sa; SHAD(sx, sy, chapterColW, h, 13, 0, 6, 16, HEX(0x1A5276, 0.30f)); gAlpha = g0; }
+                        FRR(sx, sy, chapterColW, h, 13, lerpCol(HEX(0xFFFFFF), HEX(0xD8ECFC), sa));
                         CardLayer* L = cardLayer(ch, hindi, iw, true);
                         if (L) { SDL_Rect d{iround(D(six)), iround(D(scy)), L->w, L->h}; drawPremultTexture(L->t, d, gAlpha); }
                         else drawChapterStatic(ch, six, scy, iw);
-                        RING(sx, sy, cardW, h, 13, lerpf(1.5f, 2.3f, sa), lerpCol(HEX(0xB8C7D9), NAVY, sa));
+                        RING(sx, sy, chapterColW, h, 13, lerpf(1.5f, 2.3f, sa), lerpCol(HEX(0xB8C7D9), NAVY, sa));
                         {
                             gQuant = true;
                             float ps = 1.f - 0.10f * pressOf(ID_TUT + (int)idx);
@@ -1675,7 +1687,6 @@ static void drawMenu(Uint32 now) {
                         }
                         gAlpha = 1;
                     }
-                    y += h + 8;
                 }
             } else {
                 float tileW = (wordCols == 2) ? (cardW - wordColGap) * 0.5f : cardW;
