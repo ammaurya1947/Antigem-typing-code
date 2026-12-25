@@ -458,7 +458,7 @@ const Shaped& shapeWord(int faceId, int px, const std::string& word) {
 
 // UI strings: cache[F_COUNT], each bounded at 256 entries.
 enum { F_SMALL, F_LABEL, F_VALUE, F_TITLE, F_BUTTON, F_COUNT };
-const int kUiBase[F_COUNT] = {17, 14, 24, 23, 15};   // px at UI scale 1.0
+const int kUiBase[F_COUNT] = {18, 16, 25, 24, 16};   // px at UI scale 1.0
 std::unordered_map<std::string, Shaped> gUiCache[F_COUNT];
 
 int uiPx(int role) { return std::max(8, (int)std::lround(kUiBase[role] * gS)); }
@@ -1030,7 +1030,8 @@ void ptrDown(float x, float y) {
     for (int i = 0; i < B_COUNT; ++i)
         if (gBtn[i].vis && !gBtn[i].disabled && inRect(gBtn[i].hit, x, y)) { gPressed = i; return; }
     if (gScreen == S_SETUP && inRect(gSliderHit, x, y)) { gDragSlider = true; setSliderFromX(x); return; }
-    if (gScreen == S_TYPING && inRect(gArena, x, y)) startTextInput();   // re-open soft keyboard
+    // The on-screen keyboard is blocked during active typing sessions; keep
+    // SDL text input active for physical keyboards without re-showing the IME.
 }
 void ptrMove(float x, float y) {
     gPx = x; gPy = y; gPresent = true;
@@ -1068,7 +1069,7 @@ void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     const int blockH = S(250);
     const int bx = arenaX + (arenaW - blockW) / 2;
     const int by = arenaY + std::max(S(10), (textAreaH - blockH) / 2);
-    const SDL_Color labelCol = rgb(132, 140, 150);
+    const SDL_Color labelCol = rgb(186, 198, 218);
 
     // ----- language -----
     drawTextTL(F_LABEL, "LANGUAGE", bx, by, labelCol);
@@ -1080,8 +1081,8 @@ void drawSetupBlock(int arenaX, int arenaY, int arenaW, int textAreaH) {
     for (int i = 0; i < 2; ++i) {
         const bool selected = (gLang == i);
         drawButton(i == 0 ? B_EN : B_HI, i == 0 ? "ENGLISH" : "HINDI",
-                   selected ? U_ACCENT : rgb(51, 56, 64),
-                   selected ? rgb(24, 26, 31) : rgb(245, 247, 249));
+                   selected ? U_ACCENT : rgb(34, 44, 66),
+                   selected ? rgb(15, 20, 30) : rgb(245, 248, 255));
     }
     if (!hindiOk)
         drawTextTL(F_LABEL, "Hindi font missing",
@@ -1176,11 +1177,11 @@ void drawUI() {
     gLiveAcc = approach(gLiveAcc, st.acc, 9.f, gDt);
 
     // ===================== background =====================
-    fillGradientV(0, 0, (float)W, (float)H, rgb(18, 20, 25), rgb(11, 13, 16));
+    fillGradientV(0, 0, (float)W, (float)H, rgb(9, 13, 24), rgb(4, 6, 12));
 
     // ===================== header =====================
-    fillGradientV(0, 0, (float)W, (float)headerH, rgb(32, 36, 42), rgb(24, 27, 32));
-    fillI(SDL_Rect{0, headerH - 1, W, 1}, rgb(48, 53, 61));
+    fillGradientV(0, 0, (float)W, (float)headerH, rgb(18, 24, 42), rgb(11, 15, 28));
+    fillI(SDL_Rect{0, headerH - 1, W, 1}, rgb(56, 72, 108));
     roundI(SDL_Rect{margin, S(20), S(6), S(28)}, S(3), U_ACCENT);
     drawTextTL(F_TITLE, "TYPING TEST", margin + S(18), S(20), rgb(246, 247, 249));
 
@@ -1199,7 +1200,7 @@ void drawUI() {
     // ===================== arena =====================
     const SDL_Rect arena{arenaX, arenaY, arenaW, arenaH};
     shadowI(arena, S(14));
-    panelI(arena, S(14), rgb(30, 33, 38), rgb(72, 77, 86), std::max(1, S(2)));
+    panelI(arena, S(14), rgb(14, 19, 32), rgb(64, 84, 122), std::max(1, S(2)));
 
     if (setup) {
         drawSetupBlock(arenaX, arenaY, arenaW, textAreaH);
@@ -1339,13 +1340,13 @@ void drawUI() {
             const int iw = S(16) + textW(F_SMALL, item.label);
             if (legendX + iw > maxLegendX) break;
             roundI(SDL_Rect{legendX, dotY, S(10), S(10)}, S(3), item.color);
-            drawTextTL(F_SMALL, item.label, legendX + S(16), textY, rgb(133, 141, 151));
+            drawTextTL(F_SMALL, item.label, legendX + S(16), textY, rgb(186, 198, 218));
             legendX += iw + itemGap;
         }
 
         const float hintPulse = (!setup && typedEmpty) ? 0.65f + 0.35f * std::sin(now * 3.f) : 1.f;
         drawTextTL(F_SMALL, hint, arenaX + arenaW - S(24) - hintW, textY,
-                   scaleA(rgb(133, 141, 151), hintPulse));
+                   scaleA(rgb(186, 198, 218), hintPulse));
     }
 
     // ===================== dashboard =====================
@@ -1353,7 +1354,7 @@ void drawUI() {
         const int dashY = H - dashH - gap;                   // stats bar sits at the bottom of the screen
         const SDL_Rect dash{arenaX, dashY, arenaW, dashH};
         shadowI(dash, S(14));
-        panelI(dash, S(14), rgb(26, 29, 34), rgb(63, 69, 78), std::max(1, S(1)));
+        panelI(dash, S(14), rgb(13, 18, 31), rgb(62, 82, 120), std::max(1, S(1)));
 
         const int gapB = std::max(4, S(6));
         int fontBW = std::max(38, S(44));
@@ -1374,10 +1375,10 @@ void drawUI() {
         const int statWidth = std::max(S(64), std::min(S(150), (dash.w - buttonsWidth - S(52)) / 4));
 
         auto stat = [&](const char* label, const std::string& value, SDL_Color valueColor, bool divider) {
-            drawTextTL(F_LABEL, label, statX, dash.y + S(14), rgb(132, 140, 150));
+            drawTextTL(F_LABEL, label, statX, dash.y + S(14), rgb(186, 198, 218));
             drawTextTL(F_VALUE, value, statX, dash.y + S(37), valueColor);
             statX += statWidth;
-            if (divider) fillI(SDL_Rect{statX - S(12), dash.y + S(20), 1, dash.h - S(40)}, rgb(48, 53, 61));
+            if (divider) fillI(SDL_Rect{statX - S(12), dash.y + S(20), 1, dash.h - S(40)}, rgb(56, 72, 108));
         };
 
         const int accInt = (int)std::lround(gLiveAcc);
@@ -1504,7 +1505,11 @@ void open(SDL_Window* win, SDL_Renderer* rd, int fw, int fh, const std::string& 
     gOutH = std::max(64, fh);
     gWinW = gOutW;
     gWinH = gOutH;
-    gS = std::clamp(std::min((float)gOutH / 720.f, (float)gOutW / 1100.f), 0.5f, 4.f);
+    const float aspect = (float)gOutW / std::max(1, gOutH);
+    const bool compact = (gOutH <= 820) || (aspect >= 1.88f && gOutH <= 1160);
+    gS = compact
+        ? std::clamp(std::min((float)gOutH / 600.f, (float)gOutW / 920.f), 0.90f, 4.f)
+        : std::clamp(std::min((float)gOutH / 720.f, (float)gOutW / 1100.f), 0.5f, 4.f);
     gQuitApp = false;
     gScreen = S_SETUP;
     gPhase = P_READY;
@@ -1566,6 +1571,8 @@ void close() {
 
 bool isOpen() { return sOpen; }
 
+bool isActiveTyping() { return sOpen && gScreen == S_TYPING && gPhase != P_DONE; }
+
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     if (!sOpen) return;
     gOutW = std::max(64, fw);
@@ -1584,7 +1591,11 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     gOutH = std::max(64, fh);
     gWinW = gOutW;
     gWinH = gOutH;
-    gS = std::clamp(std::min((float)gOutH / 720.f, (float)gOutW / 1100.f), 0.5f, 4.f);
+    const float aspect = (float)gOutW / std::max(1, gOutH);
+    const bool compact = (gOutH <= 820) || (aspect >= 1.88f && gOutH <= 1160);
+    gS = compact
+        ? std::clamp(std::min((float)gOutH / 600.f, (float)gOutW / 920.f), 0.90f, 4.f)
+        : std::clamp(std::min((float)gOutH / 720.f, (float)gOutW / 1100.f), 0.5f, 4.f);
 
     updateGame(gDt);
     for (auto& b : gBtn) b.vis = false;

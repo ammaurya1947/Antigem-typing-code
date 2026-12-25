@@ -865,7 +865,7 @@ struct FontDef {
 static const FontDef FONT_DEFS[F_COUNT] = {
     {28.0f, 0,               true},    // F_WORD (size replaced at runtime)
     {16.0f, fthb::STYLE_BOLD,  true},    // F_PILL_VAL
-    {7.0f,  0,               false},   // F_PILL_LBL
+    {8.4f,  0,               false},   // F_PILL_LBL
     {11.0f, fthb::STYLE_BOLD,  false},   // F_BTN
     {16.0f, fthb::STYLE_BOLD,  false},   // F_FONTBTN
     {12.0f, 0,               true},    // F_FONTVAL
@@ -1185,7 +1185,10 @@ private:
             }
 
             a.tex = SDL_CreateTextureFromSurface(g_rd, atlas);
-            if (a.tex) SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+            if (a.tex) {
+                SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(a.tex, SDL_SCALEMODE_NEAREST);
+            }
             SDL_DestroySurface(atlas);
         }
 
@@ -1877,7 +1880,7 @@ static void drawDashboard() {
 
         SDL_SetRenderClipRect(g_rd, nullptr);
 
-        drawTextTL(F_PILL_LBL, "TIME", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(255, 255, 255, 120), 1.0f);
+        drawTextTL(F_PILL_LBL, "TIME", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(214, 226, 244, 215), 1.0f);
         drawPillBar(x, y, wTime, pillH, g_barTime, accent);
     }
 
@@ -1891,7 +1894,7 @@ static void drawDashboard() {
 
         float tx = x + 10.0f + 14.0f + 8.0f;
         drawTextTL(F_PILL_VAL, fmt("%d", static_cast<int>(std::lround(g_dispWpm))), tx, y + 13.0f - valH / 2.0f, accent);
-        drawTextTL(F_PILL_LBL, "WPM", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(255, 255, 255, 120), 1.0f);
+        drawTextTL(F_PILL_LBL, "WPM", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(214, 226, 244, 215), 1.0f);
         drawPillBar(x, y, wWpm, pillH, g_barWpm, accent);
     }
 
@@ -1906,7 +1909,7 @@ static void drawDashboard() {
 
         float tx = x + 10.0f + 14.0f + 8.0f;
         drawTextTL(F_PILL_VAL, fmt("%d%%", accInt), tx, y + 13.0f - valH / 2.0f, accent);
-        drawTextTL(F_PILL_LBL, "ACC", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(255, 255, 255, 120), 1.0f);
+        drawTextTL(F_PILL_LBL, "ACC", tx, y + 26.0f - lblH / 2.0f + 1.0f, rgb(214, 226, 244, 215), 1.0f);
         drawPillBar(x, y, wAcc, pillH, g_barAcc, accent);
     }
 
@@ -1919,8 +1922,8 @@ static void drawDashboard() {
         float p = g_press[B_SWITCH];
         SDL_Rect d = pressScale(r, p);
 
-        Color border = rgb(255, 255, 255, 36);
-        panel(d, PX(9), mix(rgb(36, 40, 50), rgb(24, 30, 42), p), border, std::max(1, PX(1.0f)));
+        Color border = rgb(148, 178, 224, 96);
+        panel(d, PX(9), mix(rgb(30, 36, 52), rgb(20, 26, 40), p), border, std::max(1, PX(1.2f)));
 
         if (g_sprite[SP_SWAP]) {
             int iconPx = std::max(8, PX(16.0f * (1.0f - 0.06f * p)));
@@ -1946,7 +1949,7 @@ static void drawDashboard() {
         addBtn(B_FONT_MINUS, expandDp(minusR, 4.0f));
 
         float vx = mx + minusW + 7.0f;
-        Color fc = mix(rgb(255, 255, 255, 178), BLUE, g_fontFlash);
+        Color fc = mix(rgb(241, 245, 249, 240), BLUE, g_fontFlash);
         drawTextC(F_FONTVAL, fmt("%d", g_fs), vx + valW / 2.0f, cy, fc);
 
         float plx = vx + valW + 7.0f;
@@ -2036,9 +2039,9 @@ static void drawTypingScreen() {
                       withAlpha(fc, 0.20f * wa.flash * wordsAlpha));
         }
 
-        // distance (in lines) from the smoothed active line -> soft fade
+        // distance (in lines) from the smoothed active line -> gentle focus emphasis without washing out text
         float dist = std::fabs(p.y - g_focusY.x) / rp;
-        float rowAlpha = clampf(1.0f - 0.16f * dist, 0.42f, 1.0f) * wordsAlpha;
+        float rowAlpha = clampf(1.0f - 0.06f * dist, 0.78f, 1.0f) * wordsAlpha;
 
         bool isActive = static_cast<int>(i) == cur;
 
@@ -2267,7 +2270,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
     gEmbedW = std::max(64, fw);
     gEmbedH = std::max(64, fh);
     V.W = gEmbedW; V.H = gEmbedH;
-    V.S = std::max(0.5f, std::min(static_cast<float>(V.H) / REF_H, static_cast<float>(V.W) / 680.0f));
+    V.S = std::max(0.80f, std::min(static_cast<float>(V.H) / 380.0f, static_cast<float>(V.W) / 620.0f));
     V.wdp = V.W / V.S;
     V.hdp = V.H / V.S;
     g_fs = DEFAULT_FS;
@@ -2337,21 +2340,9 @@ void close() {
 bool isOpen() { return sOpen; }
 
 static void toggleSoftKeyboardOnStageTap(int y) {
-    if (!gEmbedWin || std::strcmp(SDL_GetPlatform(), "Android") != 0) return;
-    if (y < PX(V.hdp - DASHBOARD_H) && !g_softKbd) {
-        SDL_PropertiesID p = SDL_CreateProperties();
-        if (p) {
-            SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE);
-            SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
-            SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
-            SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
-            SDL_StartTextInputWithProperties(gEmbedWin, p);
-            SDL_DestroyProperties(p);
-        } else {
-            SDL_StartTextInput(gEmbedWin);
-        }
-        g_softKbd = true;
-    }
+    // On-screen keyboard is intentionally blocked during active typing sessions.
+    (void)y;
+    g_softKbd = false;
 }
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
@@ -2422,7 +2413,7 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     int W = std::max(64, fw), H = std::max(64, fh);
     gEmbedW = W; gEmbedH = H;
     V.W = W; V.H = H;
-    V.S = std::max(0.5f, std::min(static_cast<float>(H) / REF_H, static_cast<float>(W) / 680.0f));
+    V.S = std::max(0.80f, std::min(static_cast<float>(H) / 380.0f, static_cast<float>(W) / 620.0f));
     V.wdp = W / V.S;
     V.hdp = H / V.S;
 

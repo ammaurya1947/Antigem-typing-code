@@ -789,14 +789,14 @@ constexpr Color rgb(Uint32 hex, Uint8 a = 255) {
 constexpr Color WHITE  = rgb(0xECF4FF);
 constexpr Color PUREW  = rgb(0xFFFFFF);
 constexpr Color BLACK  = rgb(0x000000);
-constexpr Color BG0    = rgb(0x0D111C);
-constexpr Color BG1    = rgb(0x1D2842);
-constexpr Color CYAN   = rgb(0x31B9F7);
-constexpr Color BLUE   = rgb(0x317DF7);
-constexpr Color GOLD   = rgb(0xF7BF44);
-constexpr Color GREEN  = rgb(0x46E6AB);
-constexpr Color RED    = rgb(0xF7515F);
-constexpr Color GREY   = rgb(0x99ABC4);
+constexpr Color BG0    = rgb(0x060A14);
+constexpr Color BG1    = rgb(0x0E162B);
+constexpr Color CYAN   = rgb(0x22D3EE);
+constexpr Color BLUE   = rgb(0x3B82F6);
+constexpr Color GOLD   = rgb(0xFBBF24);
+constexpr Color GREEN  = rgb(0x34D399);
+constexpr Color RED    = rgb(0xFB5162);
+constexpr Color GREY   = rgb(0xC0CEE3);
 
 enum Wt { REG = 0, MED = 1, SEMI = 2, BOLD = 3 };
 struct Hit { SDL_FRect r; std::function<void()> fn; };
@@ -862,7 +862,7 @@ static TTF_Font* openMem(Ctx& c, int idx, float px) {
     if (bytes.empty()) return nullptr;
     if (SDL_IOStream* io = SDL_IOFromConstMem(bytes.data(), bytes.size())) {
         if (TTF_Font* f = TTF_OpenFontIO(io, true, px)) {
-            TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+            TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
             return f;
         }
     }
@@ -877,9 +877,9 @@ static TTF_Font* font(Ctx& c, Wt wt, float sz) {
     TTF_Font* f = openMem(c, (int)wt, (float)px);
     if (!f) {
         f = TTF_OpenFont(wt >= SEMI ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf", (float)px);
-        if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+        if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     c.fonts[key] = f;
     return f;
 }
@@ -890,7 +890,7 @@ static TTF_Font* devaFont(Ctx& c, Wt wt, float sz) {
     int key = (bold ? 1 : 0) * 100000 + px;
     auto it = c.devaFonts.find(key);
     if (it != c.devaFonts.end()) return it->second;
-    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     c.devaFonts[key] = df;
     return df;
 }
@@ -958,7 +958,10 @@ static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz) {
     if (f || df) {
         if (SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255})) {
             tt.tex = SDL_CreateTextureFromSurface(c.ren, sf);
-            if (tt.tex) SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
+            if (tt.tex) {
+                SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(tt.tex, SDL_SCALEMODE_NEAREST);
+            }
             tt.w = (float)sf->w / c.sc;
             tt.h = (float)sf->h / c.sc;
             SDL_DestroySurface(sf);
@@ -1444,13 +1447,29 @@ struct HCState {
 static HCState& HC() { static HCState s; return s; }
 static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f; }
 
-static float cfgScale(int pxW, int pxH) {
-    return ui::quantizeScale(std::clamp(std::min((float)pxW / 440.f, (float)pxH / 640.f), 0.48f, 1.32f));
+static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr) {
+    float disp = 0.f;
+    if (win) {
+        float ds = SDL_GetWindowDisplayScale(win);
+        if (ds > 0.5f && ds < 8.f) disp = ds;
+    }
+    const bool wide = pxW > pxH * 1.15f;
+    // Scrollable config card: never shrink below readable scale just because height < 640px.
+    float target = wide
+        ? std::min((float)pxW / 540.f, (float)pxH / 440.f)
+        : (float)pxW / 415.f;
+    if (!wide && pxH < 640) {
+        target = std::min(target, (float)pxH / 430.f);
+    }
+    if (disp > 1.05f) {
+        target = std::max(target, std::min(disp * 0.85f, (float)pxW / 380.f));
+    }
+    return ui::quantizeScale(std::clamp(target, 0.90f, 3.6f));
 }
 static void applyGeometry(HCState& st, int areaW, int areaH) {
     st.ui.pxW = std::max(64, areaW);
     st.ui.pxH = std::max(64, areaH);
-    st.ui.sc = cfgScale(st.ui.pxW, st.ui.pxH);
+    st.ui.sc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
     st.ui.W = (float)st.ui.pxW / st.ui.sc;
     st.ui.H = (float)st.ui.pxH / st.ui.sc;
 }
@@ -1773,7 +1792,7 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
     ui::gradRR(U, px, py, pw, ph, 14.f, ui::rgb(0x1D2845), ui::rgb(0x131B30));
     ui::strokeRRect(U, px, py, pw, ph, 14.f, 1.2f, ui::withAlpha(accent, 170));
     ui::addHit(U, SDL_FRect{px, py, pw, ph}, [] {});
-    ui::drawText(U, isDur ? "SELECT TIME" : "BREAK BEFORE SESSION 2", px + pad + 2.f, py + pad, ui::BOLD, 9.f, ui::rgb(0xA2B5D0));
+    ui::drawText(U, isDur ? "SELECT TIME" : "BREAK BEFORE SESSION 2", px + pad + 2.f, py + pad, ui::BOLD, 10.8f, ui::rgb(0xA2B5D0));
     const int curVal = isDur ? sref(st.cur).dur : st.draft.settings.breakSec;
     for (int i = 0; i < n; ++i) {
         int v = isDur ? kDurOpts[i] : kBrkOpts[i];
@@ -1796,7 +1815,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     if (!st.open || !ren) return false;
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, areaW); st.ui.pxH = std::max(64, areaH);
-    float targetSc = cfgScale(st.ui.pxW, st.ui.pxH);
+    float targetSc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
     if (std::fabs(targetSc - st.ui.sc) > 0.001f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
     else st.ui.sc = targetSc;
     st.ui.W = (float)st.ui.pxW / st.ui.sc; st.ui.H = (float)st.ui.pxH / st.ui.sc;
@@ -1849,11 +1868,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         const float sessW = stackHeader ? fw : sessNeedW;
         const float nameW = stackHeader ? fw : (fw - (liveMode ? sessW + 10.f : 0.f));
 
-        ui::icon(U, Gfx::IC_PENCIL, fx + 7.f, 20.f, 13.f, accent, 1.f, 2.1f);
-        ui::drawText(U, "TEST NAME", fx + 20.f, 14.f, ui::BOLD, 9.5f, mutedLbl);
+        ui::icon(U, Gfx::IC_PENCIL, fx + 8.f, 20.f, 16.f, accent, 1.f, 2.1f);
+        ui::drawText(U, "TEST NAME", fx + 23.f, 13.f, ui::BOLD, 11.2f, mutedLbl);
         {
             std::string cs = std::to_string((int)utf8Count(S.testName)) + "/" + std::to_string((int)kNameMaxCp);
-            ui::drawText(U, cs, fx + nameW - ui::textW(U, cs, ui::MED, 9.5f), 14.f, ui::MED, 9.5f, ui::rgb(0x7F93B4));
+            ui::drawText(U, cs, fx + nameW - ui::textW(U, cs, ui::MED, 10.8f), 13.f, ui::MED, 10.8f, ui::rgb(0x7F93B4));
         }
         SDL_FRect in{fx, 30.f, nameW, 36.f};
         bool foc = (st.focus == FOC_NAME);
@@ -1873,7 +1892,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             const float cardY = stackHeader ? 72.f : 12.f;
             ui::fillRRect(U, sx0, cardY, sessW, cardH, 14.f, ui::rgb(0x141C30));
             ui::strokeRRect(U, sx0, cardY, sessW, cardH, 14.f, 1.f, ui::withAlpha(accent, 110));
-            ui::drawText(U, "SESSION", sx0 + 14.f, cardY + (cardH - ui::fh(U, ui::BOLD, 9.5f)) * 0.5f, ui::BOLD, 9.5f, mutedLbl);
+            ui::drawText(U, "SESSION", sx0 + 14.f, cardY + (cardH - ui::fh(U, ui::BOLD, 11.f)) * 0.5f, ui::BOLD, 11.f, mutedLbl);
             const float by = cardY + 7.f, bh = 36.f;
             float x = sx0 + 76.f;
             const float brW = 82.f;
@@ -1947,8 +1966,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         ui::fillRRect(U, x + 1.f, y + 14.f, 3.f, 18.f, 1.5f, ui::withAlpha(tint, 210));
     };
     auto sectionLabel = [&](float x, float y, int icon, ui::Color tint, const std::string& txt) {
-        ui::icon(U, icon, x + 7.f, y + 8.f, 14.f, tint, 1.f, 2.1f);
-        ui::drawText(U, txt, x + 21.f, y + 2.f, ui::BOLD, 9.5f, mutedLbl);
+        ui::icon(U, icon, x + 8.f, y + 8.f, 17.f, tint, 1.f, 2.1f);
+        ui::drawText(U, txt, x + 24.f, y + 1.f, ui::BOLD, 11.2f, mutedLbl);
     };
     const std::string sessTag = S.secondSessionEnabled ? "  -  SESSION " + std::to_string(cur + 1) : "";
     auto segmented3 = [&](const std::string& key, float x, float y, float w, const char* a, const char* b, const char* c, int active,
@@ -1978,10 +1997,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             if (!isAr) {
                 ui::icon(U, i == 0 ? Gfx::IC_CLIPBOARD : Gfx::IC_TEXT, sx + isz * 0.5f, cy, isz, tc, 1.f, 2.2f);
             } else {
-                SDL_FRect br{sx, cy - 8.f, 16.f, 16.f};
-                ui::fillRRect(U, br.x, br.y, br.w, br.h, 4.2f, ui::rgb(0x18181B, 235));
-                ui::strokeRRect(U, br.x, br.y, br.w, br.h, 4.2f, 1.f, ui::withAlpha(tc, t > 0.5f ? 190 : 110));
-                const float afs = 7.8f;
+                SDL_FRect br{sx, cy - 9.5f, 19.f, 19.f};
+                ui::fillRRect(U, br.x, br.y, br.w, br.h, 4.8f, ui::rgb(0x18181B, 235));
+                ui::strokeRRect(U, br.x, br.y, br.w, br.h, 4.8f, 1.f, ui::withAlpha(tc, t > 0.5f ? 190 : 110));
+                const float afs = 9.5f;
                 float atw = ui::textW(U, "AR", ui::BOLD, afs);
                 ui::drawText(U, "AR", br.x + (br.w - atw) * 0.5f,
                              br.y + (br.h - ui::fh(U, ui::BOLD, afs)) * 0.5f, ui::BOLD, afs, ui::PUREW);
@@ -2015,12 +2034,12 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         float ha = ui::animTo(U, std::string("trow") + title, hov ? 1.f : 0.f, 14.f);
         ui::fillRRect(U, x, yy, w, h, 11.f, ui::lerpC(ui::rgb(0x121A2E), ui::rgb(0x1C2743), ha));
         ui::strokeRRect(U, x, yy, w, h, 11.f, 1.f, val ? ui::withAlpha(tint, 110) : ui::rgb(0x41527A, 110));
-        const float ts = 24.f, ty = yy + (h - ts) * 0.5f;
-        ui::fillRRect(U, x + 8.f, ty, ts, ts, 7.f, ui::withAlpha(tint, 34));
-        ui::icon(U, icon, x + 8.f + ts * 0.5f, ty + ts * 0.5f, 13.f, tint, 1.f, 2.1f);
-        const float txx = x + 40.f, tmax = w - 40.f - 48.f;
-        ui::drawText(U, ui::clipToW(U, title, ui::SEMI, 11.f, tmax), txx, yy + h * 0.5f - 13.f, ui::SEMI, 11.f, ui::WHITE);
-        ui::drawText(U, ui::clipToW(U, sub, ui::REG, 8.8f, tmax), txx, yy + h * 0.5f + 2.f, ui::REG, 8.8f, ui::rgb(0x98AAC3));
+        const float ts = 28.f, ty = yy + (h - ts) * 0.5f;
+        ui::fillRRect(U, x + 8.f, ty, ts, ts, 8.f, ui::withAlpha(tint, 34));
+        ui::icon(U, icon, x + 8.f + ts * 0.5f, ty + ts * 0.5f, 16.f, tint, 1.f, 2.2f);
+        const float txx = x + 44.f, tmax = w - 44.f - 48.f;
+        ui::drawText(U, ui::clipToW(U, title, ui::SEMI, 12.f, tmax), txx, yy + h * 0.5f - 14.5f, ui::SEMI, 12.f, ui::WHITE);
+        ui::drawText(U, ui::clipToW(U, sub, ui::REG, 10.4f, tmax), txx, yy + h * 0.5f + 1.5f, ui::REG, 10.4f, ui::rgb(0x98AAC3));
         ui::drawToggleSm(U, dt, x + w - 42.f, yy + (h - 18.f) * 0.5f, val);
     };
     auto stagger = [&](int idx, float y) {
@@ -2036,7 +2055,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
 
     // ---------------- LANGUAGE (compact) + TIME dropdown (stacked on narrow widths) ----------------
     {
-        const bool stackLT = (w < 380.f);
+        const bool stackLT = (w < 440.f);
         const float h = stackLT ? 160.f : 88.f;
         float yy = stagger(sec++, y);
         cardBg(x, yy, w, h, accent);
@@ -2131,11 +2150,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             cy += boxH + 10.f;
             int wc = ui::countWords(R.text);
             std::string wStr = "Words: " + std::to_string(wc);
-            float wbw = std::max(84.f, ui::textW(U, wStr, ui::SEMI, 10.5f) + 28.f);
-            ui::fillRRect(U, bx, cy, wbw, 28.f, 14.f, ui::rgb(0x151D30));
-            ui::strokeRRect(U, bx, cy, wbw, 28.f, 14.f, 1.f, wc > 0 ? ui::rgb(0x4A7BC9) : ui::rgb(0x41527A));
-            ui::icon(U, Gfx::IC_TEXT, bx + 14.f, cy + 14.f, 12.f, wc > 0 ? ui::CYAN : ui::rgb(0x8B9BB2), 1.f, 2.2f);
-            ui::drawText(U, wStr, bx + 25.f, cy + (28.f - ui::fh(U, ui::SEMI, 10.5f)) * 0.5f, ui::SEMI, 10.5f, wc > 0 ? ui::rgb(0xCFE3FF) : ui::rgb(0xA1B4CF));
+            float wbw = std::max(92.f, ui::textW(U, wStr, ui::SEMI, 11.5f) + 32.f);
+            ui::fillRRect(U, bx, cy, wbw, 30.f, 15.f, ui::rgb(0x151D30));
+            ui::strokeRRect(U, bx, cy, wbw, 30.f, 15.f, 1.f, wc > 0 ? ui::rgb(0x4A7BC9) : ui::rgb(0x41527A));
+            ui::icon(U, Gfx::IC_TEXT, bx + 15.f, cy + 15.f, 14.5f, wc > 0 ? ui::CYAN : ui::rgb(0x8B9BB2), 1.f, 2.2f);
+            ui::drawText(U, wStr, bx + 28.f, cy + (30.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f, ui::SEMI, 11.5f, wc > 0 ? ui::rgb(0xCFE3FF) : ui::rgb(0xA1B4CF));
             SDL_FRect sb{bx + bw - 104.f, cy - 1.f, 104.f, 30.f};
             bool bh = ui::ptIn(sb, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
             float ba = ui::animTo(U, "para.btn", bh ? 1.f : 0.f, 14.f);
@@ -2163,12 +2182,12 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 ui::drawText(U, ui::clipToW(U, portraitHost ? "Select a passage from the list below" : "Select a passage from the list on the right",
                                             ui::SEMI, 12.f, bw - 32.f), bx + 16.f, cy + 14.f, ui::SEMI, 12.f, accent);
                 ui::drawText(U, ui::clipToW(U, "Pick Standard, Advanced, or AR, then tap a passage.",
-                                            ui::REG, 10.5f, bw - 32.f), bx + 16.f, cy + 38.f, ui::REG, 10.5f, ui::rgb(0x98AAC3));
+                                            ui::REG, 11.5f, bw - 32.f), bx + 16.f, cy + 38.f, ui::REG, 11.5f, ui::rgb(0x98AAC3));
             } else {
                 std::string top = R.topic + "  (" + std::to_string(ui::countWords(R.text)) + " words)";
-                ui::icon(U, Gfx::IC_CHECK, bx + 22.f, cy + 20.f, 13.f, ui::GREEN, 1.f, 2.6f);
-                ui::drawText(U, ui::clipToW(U, top, ui::BOLD, 12.f, bw - 56.f), bx + 38.f, cy + 12.f, ui::BOLD, 12.f, ui::GOLD);
-                ui::drawText(U, ui::clipToW(U, R.text, ui::REG, 10.5f, bw - 32.f), bx + 16.f, cy + 40.f, ui::REG, 10.5f, ui::rgb(0xB8C8DF));
+                ui::icon(U, Gfx::IC_CHECK, bx + 22.f, cy + 20.f, 16.f, ui::GREEN, 1.f, 2.6f);
+                ui::drawText(U, ui::clipToW(U, top, ui::BOLD, 12.5f, bw - 56.f), bx + 40.f, cy + 11.f, ui::BOLD, 12.5f, ui::GOLD);
+                ui::drawText(U, ui::clipToW(U, R.text, ui::REG, 11.5f, bw - 32.f), bx + 16.f, cy + 39.f, ui::REG, 11.5f, ui::rgb(0xB8C8DF));
             }
         }
         U.amul = 1.f;
@@ -2177,17 +2196,23 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
 
     // ---------------- TYPING RULES (per session) ----------------
     {
-        const float rh = 44.f, g = 8.f;
-        const float h = 40.f + rh * 2.f + g + 12.f;
+        const bool oneCol = (w < 540.f);
+        const float rh = 48.f, g = 8.f;
+        const int rowCount = oneCol ? 4 : 2;
+        const float h = 40.f + rh * (float)rowCount + g * (float)(rowCount - 1) + 12.f;
         float yy = stagger(sec++, y);
         cardBg(x, yy, w, h, accent);
         sectionLabel(x + 16.f, yy + 14.f, Gfx::IC_KEYBOARD, accent, "TYPING RULES" + sessTag);
-        const float colW = (w - 24.f - g) * 0.5f;
-        const float c0 = x + 12.f, c1 = c0 + colW + g, r0 = yy + 40.f, r1 = r0 + rh + g;
+        const float colW = oneCol ? (w - 24.f) : ((w - 24.f - g) * 0.5f);
+        const float c0 = x + 12.f, c1 = oneCol ? c0 : (c0 + colW + g);
+        const float r0 = yy + 40.f;
+        const float y1 = oneCol ? (r0 + rh + g) : r0;
+        const float y2 = oneCol ? (r0 + (rh + g) * 2.f) : (r0 + rh + g);
+        const float y3 = oneCol ? (r0 + (rh + g) * 3.f) : (r0 + rh + g);
         toggleRow(c0, r0, colW, rh, Gfx::IC_DELETE, accent, "Use Backspace", "Allow correcting mistakes", R.bs);
-        toggleRow(c1, r0, colW, rh, Gfx::IC_TYPE, ui::CYAN, "Highlight current word", "Marks the word being typed", R.hlRun);
-        toggleRow(c0, r1, colW, rh, Gfx::IC_X, ui::RED, "Highlight wrong word", "Red flag while typing", R.hlWrong);
-        toggleRow(c1, r1, colW, rh, Gfx::IC_CHECK, ui::GREEN, "Colour typed words", "Green correct, red wrong", R.colC);
+        toggleRow(c1, y1, colW, rh, Gfx::IC_TYPE, ui::CYAN, "Highlight current word", "Marks the word being typed", R.hlRun);
+        toggleRow(c0, y2, colW, rh, Gfx::IC_X, ui::RED, "Highlight wrong word", "Red flag while typing", R.hlWrong);
+        toggleRow(c1, y3, colW, rh, Gfx::IC_CHECK, ui::GREEN, "Colour typed words", "Green correct, red wrong", R.colC);
         S.colorWrong = S.colorCorrect;
         S.colorWrong2 = S.colorCorrect2;
         U.amul = 1.f;
@@ -2204,7 +2229,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         const float inW = 128.f;
         const float textMax = w - 54.f - (on ? inW + 28.f : 56.f);
         ui::drawText(U, "Qualification Target", x + 54.f, yy + 13.f, ui::BOLD, 14.f, ui::PUREW);
-        ui::drawText(U, ui::clipToW(U, "Minimum net WPM to qualify (whole test)", ui::REG, 10.f, textMax), x + 54.f, yy + 35.f, ui::REG, 10.f, ui::rgb(0x98AAC3));
+        ui::drawText(U, ui::clipToW(U, "Minimum net WPM to qualify (whole test)", ui::REG, 11.2f, textMax), x + 54.f, yy + 35.f, ui::REG, 11.2f, ui::rgb(0x98AAC3));
         float toggleW = on ? w - inW - 28.f : w;
         ui::addHit(U, SDL_FRect{x, yy, toggleW, h}, [] {
             HCState& s2 = HC();
@@ -2260,15 +2285,15 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         std::string t3 = st.qualifyEnabled && S.targetWpm > 0 ? std::to_string(S.targetWpm) + " WPM" : "No target";
         struct Ch { int ic; std::string t; ui::Color c; } chips[3] = {
             {Gfx::IC_CLIPBOARD, t1, ui::CYAN}, {Gfx::IC_TIMER, t2, ui::GOLD}, {Gfx::IC_GAUGE, t3, ui::GREEN}};
-        float fx = x, fy = H - footH + (footH - 28.f) * 0.5f;
+        float fx = x, fy = H - footH + (footH - 30.f) * 0.5f;
         const float maxX = x + w - ctaW - 10.f;
         for (const auto& c : chips) {
-            float cwid = ui::textW(U, c.t, ui::SEMI, 10.f) + 34.f;
+            float cwid = ui::textW(U, c.t, ui::SEMI, 11.2f) + 38.f;
             if (fx + cwid > maxX) break;
-            ui::fillRRect(U, fx, fy, cwid, 28.f, 14.f, ui::rgb(0x151D30));
-            ui::strokeRRect(U, fx, fy, cwid, 28.f, 14.f, 1.f, ui::withAlpha(c.c, 120));
-            ui::icon(U, c.ic, fx + 15.f, fy + 14.f, 12.f, c.c, 1.f, 2.2f);
-            ui::drawText(U, c.t, fx + 26.f, fy + (28.f - ui::fh(U, ui::SEMI, 10.f)) * 0.5f, ui::SEMI, 10.f, ui::rgb(0xCFE3FF));
+            ui::fillRRect(U, fx, fy, cwid, 30.f, 15.f, ui::rgb(0x151D30));
+            ui::strokeRRect(U, fx, fy, cwid, 30.f, 15.f, 1.f, ui::withAlpha(c.c, 120));
+            ui::icon(U, c.ic, fx + 16.f, fy + 15.f, 14.5f, c.c, 1.f, 2.2f);
+            ui::drawText(U, c.t, fx + 29.f, fy + (30.f - ui::fh(U, ui::SEMI, 11.2f)) * 0.5f, ui::SEMI, 11.2f, ui::rgb(0xCFE3FF));
             fx += cwid + 6.f;
         }
     }
@@ -2412,9 +2437,27 @@ static std::string fmtDur(int sec) {
     return b;
 }
 
+static float screenScale(SDL_Window* win, int fw, int fh) {
+    float disp = 0.f;
+    if (win) {
+        float ds = SDL_GetWindowDisplayScale(win);
+        if (ds > 0.5f && ds < 8.f) disp = ds;
+    }
+    if (fw < fh) {
+        float s = (float)fw / 425.f;
+        if (disp > 1.05f) s = std::max(s, std::min(disp * 0.90f, (float)fw / 380.f));
+        return std::clamp(s, 0.80f, 3.6f);
+    }
+    const float aspect = (float)fw / std::max(1, fh);
+    const bool compactLandscape = (fh <= 820) || (aspect >= 1.88f && fh <= 1160);
+    float s = (float)fh / (compactLandscape ? 576.f : 720.f);
+    if (disp > 1.05f) s = std::max(s, std::min(disp * 0.80f, (float)fh / 540.f));
+    if (compactLandscape || disp > 1.05f) s = std::min(s, (float)fw / 920.f);
+    return std::clamp(s, 0.80f, 3.2f);
+}
 static void stdScale(ui::Ctx& U, int fw, int fh) {
     U.pxW = std::max(64, fw); U.pxH = std::max(64, fh);
-    U.sc = std::clamp((float)U.pxH / 720.f, 0.50f, 1.8f);
+    U.sc = screenScale(U.win, U.pxW, U.pxH);
     U.W = (float)U.pxW / U.sc; U.H = (float)U.pxH / U.sc;
 }
 
@@ -3591,24 +3634,24 @@ static void drawReviewList(RSState& st, float x, float y, float w, float h) {
 
         std::string nm = c.name.empty() ? "Candidate" : c.name;
         if (c.participantId == st.myParticipantId) nm += " (You)";
-        ui::drawText(U, ui::clipToW(U, nm, ui::SEMI, 12.8f, iw - 52.f - 74.f),
-                     ix + 50.f, ry + 10.f, ui::SEMI, 12.8f, ui::WHITE);
+        ui::drawText(U, ui::clipToW(U, nm, ui::SEMI, 13.f, iw - 52.f - 74.f),
+                     ix + 50.f, ry + 10.f, ui::SEMI, 13.f, ui::WHITE);
 
         std::string stLabel; ui::Color stFg, stBg;
         candidateStatusStyle(st, c, stLabel, stFg, stBg);
-        float spw = std::max(46.f, ui::textW(U, stLabel, ui::BOLD, 9.5f) + 18.f);
-        ui::box(U, ix + 50.f, ry + 34.f, spw, 20.f, 10.f, 1.f, stFg, stBg);
-        ui::drawCentered(U, stLabel, SDL_FRect{ix + 50.f, ry + 34.f, spw, 20.f}, ui::BOLD, 9.5f, stFg);
+        float spw = std::max(48.f, ui::textW(U, stLabel, ui::BOLD, 10.5f) + 18.f);
+        ui::box(U, ix + 50.f, ry + 34.f, spw, 21.f, 10.5f, 1.f, stFg, stBg);
+        ui::drawCentered(U, stLabel, SDL_FRect{ix + 50.f, ry + 34.f, spw, 21.f}, ui::BOLD, 10.5f, stFg);
 
         char wb[32];
         if (done) std::snprintf(wb, sizeof(wb), "%.1f", c.netWpm);
         else if (c.status == CandidateStatus::Typing) std::snprintf(wb, sizeof(wb), "%.0f", c.liveWpm);
         else std::snprintf(wb, sizeof(wb), "--");
-        float ww = ui::textW(U, wb, ui::BOLD, 14.f);
-        ui::drawText(U, wb, ix + iw - 10.f - ww, ry + 12.f, ui::BOLD, 14.f,
+        float ww = ui::textW(U, wb, ui::BOLD, 14.5f);
+        ui::drawText(U, wb, ix + iw - 10.f - ww, ry + 12.f, ui::BOLD, 14.5f,
                      done ? ui::GOLD : (c.status == CandidateStatus::Typing ? ui::CYAN : ui::GREY));
-        float wlw = ui::textW(U, "WPM", ui::SEMI, 8.5f);
-        ui::drawText(U, "WPM", ix + iw - 10.f - wlw, ry + 36.f, ui::SEMI, 8.5f, ui::rgb(0x98AAC3));
+        float wlw = ui::textW(U, "WPM", ui::SEMI, 10.f);
+        ui::drawText(U, "WPM", ix + iw - 10.f - wlw, ry + 36.f, ui::SEMI, 10.f, ui::rgb(0x98AAC3));
 
         std::string pid = c.participantId;
         ui::addHit(U, SDL_FRect{ix, ry, iw, rh}, [pid] { openReviewFor(pid); });
@@ -3636,14 +3679,14 @@ static void drawStageHeader(RSState& st, float sx, float sy, float sw, const Can
         ui::fillRRect(U, lx, ly + 3.f, 10.f, 10.f, 5.f, ui::rgb(0xF7515F));
         lx += 18.f;
     }
-    ui::drawText(U, label, lx, ly, ui::BOLD, 10.5f, ui::CYAN);
-    float lw = ui::textW(U, label, ui::BOLD, 10.5f);
+    ui::drawText(U, label, lx, ly, ui::BOLD, 11.5f, ui::CYAN);
+    float lw = ui::textW(U, label, ui::BOLD, 11.5f);
     std::string stLabel; ui::Color stFg, stBg;
     candidateStatusStyle(st, c, stLabel, stFg, stBg);
-    float spw = std::max(46.f, ui::textW(U, stLabel, ui::BOLD, 9.5f) + 18.f);
+    float spw = std::max(48.f, ui::textW(U, stLabel, ui::BOLD, 10.5f) + 18.f);
     float sxp = lx + lw + 12.f;
-    ui::box(U, sxp, ly - 2.f, spw, 20.f, 10.f, 1.f, stFg, stBg);
-    ui::drawCentered(U, stLabel, SDL_FRect{sxp, ly - 2.f, spw, 20.f}, ui::BOLD, 9.5f, stFg);
+    ui::box(U, sxp, ly - 2.f, spw, 21.f, 10.5f, 1.f, stFg, stBg);
+    ui::drawCentered(U, stLabel, SDL_FRect{sxp, ly - 2.f, spw, 21.f}, ui::BOLD, 10.5f, stFg);
     float maxNameW = std::max(90.f, sw - 180.f);
     ui::drawText(U, ui::clipToW(U, c.name.empty() ? "Participant" : c.name, ui::BOLD, 24.f, maxNameW),
                  px, sy + 44.f, ui::BOLD, 24.f, ui::WHITE);
@@ -3850,7 +3893,8 @@ static void drawWaitingRoom(RSState& st, float dt) {
     const bool myReady = me && (me->ready || me->status == CandidateStatus::Ready);
 
     // ---------------- left: test details ----------------
-    const float leftX = 24.f, leftW = 320.f, leftY = 84.f, leftH = H - leftY - 18.f;
+    const bool compactW = (W < 1080.f);
+    const float leftX = compactW ? 16.f : 24.f, leftW = compactW ? 268.f : 320.f, leftY = 84.f, leftH = H - leftY - 18.f;
     screens::card(U, leftX, leftY, leftW, leftH, accent);
     float ix = leftX + 18.f, iw = leftW - 36.f, cy = leftY + 18.f;
     ui::drawText(U, "TEST DETAILS", ix, cy, ui::BOLD, 12.5f, ui::GOLD);
@@ -3884,22 +3928,22 @@ static void drawWaitingRoom(RSState& st, float dt) {
         std::string tp = sessionPassageTopic(ts, i);
         ui::drawText(U, ui::clipToW(U, "Session " + std::to_string(i + 1) + (tp.empty() ? "" : "  -  " + tp), ui::SEMI, 11.5f, iw - 100.f),
                      ix + 44.f, cy + 7.f, ui::SEMI, 11.5f, ui::WHITE);
-        ui::drawText(U, std::to_string(ui::countWords(sessionPassageText(ts, i))) + " words", ix + 44.f, cy + 25.f, ui::REG, 10.f, ui::GREY);
+        ui::drawText(U, std::to_string(ui::countWords(sessionPassageText(ts, i))) + " words", ix + 44.f, cy + 25.f, ui::REG, 11.f, ui::GREY);
         std::string d = std::to_string(sessionDurationMin(ts, i)) + " min";
-        float dw = ui::textW(U, d, ui::BOLD, 10.5f);
-        ui::drawText(U, d, ix + iw - 12.f - dw, cy + 15.f, ui::BOLD, 10.5f, ui::GOLD);
+        float dw = ui::textW(U, d, ui::BOLD, 11.f);
+        ui::drawText(U, d, ix + iw - 12.f - dw, cy + 15.f, ui::BOLD, 11.f, ui::GOLD);
         cy += 50.f;
         if (i == 0 && ns > 1) {
-            ui::drawText(U, "Break  " + screens::fmtDur(ts.breakSec), ix + 8.f, cy - 2.f, ui::SEMI, 10.f, ui::rgb(0xC7B8FF));
+            ui::drawText(U, "Break  " + screens::fmtDur(ts.breakSec), ix + 8.f, cy - 2.f, ui::SEMI, 11.f, ui::rgb(0xC7B8FF));
             cy += 20.f;
         }
     }
     cy += 6.f;
     auto kv = [&](int ic, const char* k, const std::string& v, ui::Color c) {
-        ui::icon(U, ic, ix + 9.f, cy + 9.f, 14.f, c, 1.f, 2.1f);
-        ui::drawText(U, k, ix + 26.f, cy + 2.f, ui::REG, 11.5f, ui::GREY);
-        float vw = ui::textW(U, v, ui::SEMI, 11.5f);
-        ui::drawText(U, v, ix + iw - vw, cy + 2.f, ui::SEMI, 11.5f, c);
+        ui::icon(U, ic, ix + 9.f, cy + 9.f, 16.f, c, 1.f, 2.1f);
+        ui::drawText(U, k, ix + 27.f, cy + 2.f, ui::REG, 12.f, ui::GREY);
+        float vw = ui::textW(U, v, ui::SEMI, 12.f);
+        ui::drawText(U, v, ix + iw - vw, cy + 2.f, ui::SEMI, 12.f, c);
         cy += 27.f;
     };
     kv(Gfx::IC_GLOBE, "Language", ts.language == "hi" ? "Hindi" : "English", ui::CYAN);
@@ -3909,7 +3953,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
     if (ts.targetAccuracy > 0) kv(Gfx::IC_TARGET, "Min accuracy", std::to_string(ts.targetAccuracy) + "%", ui::GREEN);
 
     // ---------------- right: banner, readiness, participants, actions ----------------
-    const float sx = leftX + leftW + 16.f, sw = std::max(360.f, W - sx - 24.f);
+    const float sx = leftX + leftW + 16.f, sw = std::max(360.f, W - sx - (compactW ? 16.f : 24.f));
     float y = 14.f;
     {   // banner
         const float bh = 56.f;
@@ -3948,7 +3992,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
         char big[32];
         std::snprintf(big, sizeof(big), "%d / %d", nReady, std::max(nTotal, 0));
         ui::drawText(U, big, sx + 20.f, y + 12.f, ui::BOLD, 26.f, ui::GREEN);
-        ui::drawText(U, "READY", sx + 24.f + ui::textW(U, big, ui::BOLD, 26.f), y + 26.f, ui::BOLD, 10.f, ui::rgb(0x98AAC3));
+        ui::drawText(U, "READY", sx + 24.f + ui::textW(U, big, ui::BOLD, 26.f), y + 26.f, ui::BOLD, 11.2f, ui::rgb(0x98AAC3));
         float frac = nTotal > 0 ? (float)nReady / (float)nTotal : 0.f;
         float fa = ui::animTo(U, "wr.ready", frac, 8.f, frac);
         const float bx = sx + 20.f, bw = sw - 40.f;
@@ -4008,11 +4052,11 @@ static void drawWaitingRoom(RSState& st, float dt) {
                     ui::icon(U, Gfx::IC_CHECK, rx + 41.f, ry + 42.f, 10.f, ui::GREEN, 1.f, 3.f);
                 }
                 float removeW = (st.isHost && !isMe && !isHostRow) ? 36.f : 0.f;
-                ui::drawText(U, ui::clipToW(U, nm + (isMe ? " (You)" : ""), ui::SEMI, 12.5f, cardW - 70.f - removeW - 6.f), rx + 58.f, ry + 9.f, ui::SEMI, 12.5f, ui::WHITE);
+                ui::drawText(U, ui::clipToW(U, nm + (isMe ? " (You)" : ""), ui::SEMI, 13.f, cardW - 70.f - removeW - 6.f), rx + 58.f, ry + 9.f, ui::SEMI, 13.f, ui::WHITE);
                 std::string lab = off ? "Offline" : (isHostRow ? "Host" : (rd ? "Ready" : "Not ready"));
-                float lwid = ui::textW(U, lab, ui::BOLD, 9.5f) + 18.f;
-                ui::box(U, rx + 58.f, ry + 31.f, lwid, 20.f, 10.f, 1.f, sc, ui::withAlpha(sc, 28));
-                ui::drawCentered(U, lab, SDL_FRect{rx + 58.f, ry + 31.f, lwid, 20.f}, ui::BOLD, 9.5f, sc);
+                float lwid = ui::textW(U, lab, ui::BOLD, 10.5f) + 18.f;
+                ui::box(U, rx + 58.f, ry + 31.f, lwid, 21.f, 10.5f, 1.f, sc, ui::withAlpha(sc, 28));
+                ui::drawCentered(U, lab, SDL_FRect{rx + 58.f, ry + 31.f, lwid, 21.f}, ui::BOLD, 10.5f, sc);
                 if (removeW > 0.f) {
                     SDL_FRect xb{rx + cardW - 40.f, ry + 14.f, 32.f, 32.f};
                     bool hv = ui::ptIn(xb, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
@@ -4415,7 +4459,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     if (!st.open || !ren) return false;
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, fw); st.ui.pxH = std::max(64, fh);
-    float targetSc = std::clamp((float)st.ui.pxH / 720.f, 0.72f, 1.8f);
+    float targetSc = screens::screenScale(st.ui.win, st.ui.pxW, st.ui.pxH);
     if (std::fabs(targetSc - st.ui.sc) > 0.01f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
     else st.ui.sc = targetSc;
     st.ui.W = (float)st.ui.pxW / st.ui.sc; st.ui.H = (float)st.ui.pxH / st.ui.sc;
@@ -4442,8 +4486,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
 
     const RoomInfo& rm = st.room;
-    const float leftX = 24.f, leftW = 296.f;
-    const float stageX = leftX + leftW + 16.f, stageW = std::max(360.f, W - stageX - 24.f);
+    const float leftX = (W < 1080.f) ? 16.f : 24.f, leftW = (W < 1080.f) ? 248.f : 296.f;
+    const float stageX = leftX + leftW + 16.f, stageW = std::max(360.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
 
     // 2. Top-Left Typing Maestro LIVE Lockup (hidden while reviewing a candidate)
     if (!st.reviewMode) {

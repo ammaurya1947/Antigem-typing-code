@@ -334,7 +334,7 @@ GlyphTex& glyphTex(SDL_Renderer* rd, Font* f, uint32_t gid) {
     SDL_DestroySurface(sf);
     if (e.tex) {
         SDL_SetTextureBlendMode(e.tex, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+        SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_NEAREST);
     }
     return e;
 }
@@ -377,13 +377,13 @@ const Col SKY_BLUE   = rgba(74, 144, 217);
 const Col RED        = rgba(220, 38, 38);
 const Col GREEN      = rgba(22, 163, 74);
 const Col AMBER      = rgba(217, 119, 6);
-const Col INK        = rgba(30, 41, 59);
-const Col INK_SOFT   = rgba(100, 116, 139);
-const Col LINE_DDD   = rgba(226, 232, 240);
-const Col LINE_CCC   = rgba(203, 213, 225);
-const Col LINE_E0    = rgba(226, 232, 240);
-const Col INPUT_BG   = rgba(244, 248, 254);
-const Col INPUT_EDGE = rgba(198, 214, 234);
+const Col INK        = rgba(15, 23, 42);
+const Col INK_SOFT   = rgba(64, 78, 98);
+const Col LINE_DDD   = rgba(203, 213, 225);
+const Col LINE_CCC   = rgba(148, 163, 184);
+const Col LINE_E0    = rgba(186, 200, 218);
+const Col INPUT_BG   = rgba(244, 248, 255);
+const Col INPUT_EDGE = rgba(148, 163, 184);
 const Col STAT_BG    = rgba(42, 49, 61);
 
 float sat(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
@@ -595,11 +595,11 @@ public:
         auto Upx = [S](float dp) { return std::max(9, (int)std::lround(dp * S)); };
 
         struct Spec { float dp; int fbIdx; bool bold; } specs[UF_COUNT] = {
-            {11.5f, 2, false}, // UF_SMALL
-            {13.5f, 1, false}, // UF_LABEL
-            {17.0f, 3, true }, // UF_TIMER
-            {18.5f, 3, true }, // UF_TITLE
-            {13.5f, 2, true }, // UF_BUTTON
+            {13.0f, 2, false}, // UF_SMALL
+            {14.5f, 1, false}, // UF_LABEL
+            {17.5f, 3, true }, // UF_TIMER
+            {19.0f, 3, true }, // UF_TITLE
+            {14.5f, 2, true }, // UF_BUTTON
             {21.0f, 3, true }, // UF_VALUE
             {36.0f, 3, true }, // UF_BIG
         };
@@ -799,7 +799,10 @@ private:
                 SDL_BlitSurface(glyph[i], nullptr, sheet, &dst);
             }
             a.tex = SDL_CreateTextureFromSurface(rd, sheet);
-            if (a.tex) SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+            if (a.tex) {
+                SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(a.tex, SDL_SCALEMODE_NEAREST);
+            }
             SDL_DestroySurface(sheet);
         }
         for (SDL_Surface* s : glyph) if (s) SDL_DestroySurface(s);
@@ -1369,17 +1372,9 @@ struct Session {
 
     void startTextInputPlain() {
         if (!win || spectator) return;
-        softKbActive = true;
-        SDL_PropertiesID p = SDL_CreateProperties();
-        if (!p) { SDL_StartTextInput(win); return; }
-        const bool android = SDL_strcmp(SDL_GetPlatform(), "Android") == 0;
-        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
-                              android ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE : SDL_TEXTINPUT_TYPE_TEXT);
-        SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
-        SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
-        SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
-        SDL_StartTextInputWithProperties(win, p);
-        SDL_DestroyProperties(p);
+        // Active typing sessions never show the on-screen keyboard; physical
+        // keyboard input stays on the KEY_DOWN path (softKbActive remains false).
+        softKbActive = false;
     }
 
     void stopTextInputPlain() {
@@ -1396,9 +1391,13 @@ struct Session {
 
     bool ensureAssets() {
         bool narrow = (W < (int)std::lround(640.f * std::clamp(std::min((float)W / 440.f, (float)H / 680.f), 0.72f, 2.5f)));
+        const float aspect = (float)W / std::max(1, H);
+        const bool compactLand = (W >= H) && ((H <= 820) || (aspect >= 1.88f && H <= 1160));
         float targetS = (W < H)
-            ? std::clamp(std::min((float)W / 440.f, (float)H / 680.f), 0.72f, 2.5f)
-            : std::clamp(std::min((float)W / 1000.f, (float)H / REF_H), 0.68f, 2.5f);
+            ? std::clamp(std::min((float)W / 440.f, (float)H / 680.f), 0.85f, 3.6f)
+            : (compactLand
+                ? std::clamp(std::min((float)W / 860.f, (float)H / 600.f), 0.90f, 3.6f)
+                : std::clamp(std::min((float)W / 1000.f, (float)H / REF_H), 0.80f, 3.2f));
         float qS = std::round(targetS * 20.f) / 20.f;
         int passVp = boxHeightFor(H, qS, narrow) - (int)std::lround(34.f * qS);
         int vpBucket = passVp / 20;
@@ -2138,7 +2137,7 @@ struct Session {
             timerCol = mixCol(RED, rgba(255, 165, 165), pulse * 0.65f);
         }
         gfx.fill(SDL_Rect{L.cx, L.headerLineY, L.cw, (int)bw}, LINE_DDD);
-        gfx.fill(L.blueBar, SKY_BLUE);
+        gfx.fill(L.blueBar, rgba(29, 78, 216));
 
         if (narrowLayout) {
             std::string shortTimer = timerStr.size() > 11 ? timerStr.substr(11) : timerStr;

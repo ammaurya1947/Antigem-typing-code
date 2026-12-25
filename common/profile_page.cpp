@@ -778,7 +778,7 @@ static TTF_Font* getDevaFallback(bool bold, int px) {
         if (sDevaIdx >= 0) fb = TTF_OpenFont(cands[sDevaIdx], (float)px);
     }
     if (fb) {
-        TTF_SetFontHinting(fb, TTF_HINTING_LIGHT);
+        TTF_SetFontHinting(fb, TTF_HINTING_NORMAL);
         if (bold && !fromBoldFace) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
     }
     gFbFonts[fkey] = fb;
@@ -791,7 +791,7 @@ static TTF_Font* getFont(int kind, int px) {
     if (it != gFonts.end()) return it->second;
     TTF_Font* f = TTF_OpenFont(gFontPath[kind].c_str(), (float)px);
     if (f) {
-        TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+        TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
         if (gSynthBold[kind]) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
     }
     gFonts[key] = f;
@@ -874,6 +874,7 @@ static float text(int kind, float size, const std::string& s, float x, float cy,
     d.w = t->w * scaleX; d.h = t->h * scaleY;
     d.x = G.snap && scaleX == 1.f ? std::round(PX(x0)) : PX(x0);
     d.y = G.snap && scaleY == 1.f ? std::round(PY(cy) - d.h * 0.5f) : PY(cy) - d.h * 0.5f;
+    SDL_SetTextureScaleMode(t->tex, (G.snap && scaleX == 1.f && scaleY == 1.f) ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
     SDL_SetTextureColorMod(t->tex, (Uint8)(sat(c.r) * 255 + .5f), (Uint8)(sat(c.g) * 255 + .5f), (Uint8)(sat(c.b) * 255 + .5f));
     SDL_SetTextureAlphaMod(t->tex, (Uint8)(sat(c.a * G.alpha) * 255 + .5f));
     SDL_RenderTexture(G.ren, t->tex, nullptr, &d);
@@ -888,24 +889,24 @@ static const Col C_WHITE  = rgb(0xFFFFFF);
 static const Col GOLD     = rgb(0xF59E0B);
 static const Col GOLD_LT  = rgb(0xFDE68A);
 static const Col GOLD_DK  = rgb(0xFBBF24);
-static const Col CREAM    = rgba(0x0A, 0x24, 0x1B, 0.76f);
-static const Col CREAM_DK = rgba(0x05, 0x14, 0x0F, 0.88f);
+static const Col CREAM    = rgba(0x0B, 0x22, 0x1A, 0.94f);
+static const Col CREAM_DK = rgba(0x05, 0x13, 0x0E, 0.97f);
 static const Col INK      = rgb(0xF8FAFC);
-static const Col MUTED    = rgb(0x9FB2AA);
-static const Col CHIP_B   = rgba(0x94, 0xA3, 0xB8, 0.28f);
-static const Col FIELD    = rgba(0x05, 0x09, 0x16, 0.96f);
-static const Col CHEV     = rgb(0x64748B);
+static const Col MUTED    = rgb(0xC2D9CF);
+static const Col CHIP_B   = rgba(0x94, 0xA3, 0xB8, 0.42f);
+static const Col FIELD    = rgba(0x05, 0x09, 0x16, 0.98f);
+static const Col CHEV     = rgb(0x94B8A8);
 static const Col BADGE_R  = rgb(0xEF4444);
 static const Col ERR_R    = rgb(0xF87171);
 static const Col STAR_ON  = rgb(0xFBBF24);
-static const Col STAR_OFF = rgb(0x334155);
-static const Col SEL_GRN  = rgba(0x34, 0xD3, 0x99, 0.22f);
-static const Col PLACEH   = rgb(0x64748B);
+static const Col STAR_OFF = rgb(0x475569);
+static const Col SEL_GRN  = rgba(0x34, 0xD3, 0x99, 0.28f);
+static const Col PLACEH   = rgb(0x94A3B8);
 
 struct Pal { Col g0, g1, accent, av0, av1; };
-static Pal palette(float m) {   // signature emerald gradient background with high-contrast dark cards
-    const Pal p{rgb(0x0B3D2C), rgb(0x03110C), rgb(0x2EE59D), rgb(0x3FCB7E), rgb(0x0F5A33)};
-    const Pal q{rgb(0x45101E), rgb(0x14050A), rgb(0xFB7185), rgb(0xE11D48), rgb(0x881337)};
+static Pal palette(float m) {   // deep emerald-obsidian canvas with crisp card contrast
+    const Pal p{rgb(0x062C1F), rgb(0x020A07), rgb(0x2EE59D), rgb(0x3FCB7E), rgb(0x0E522E)};
+    const Pal q{rgb(0x3B0C1A), rgb(0x100308), rgb(0xFB7185), rgb(0xE11D48), rgb(0x881337)};
     return Pal{mixc(p.g0, q.g0, m), mixc(p.g1, q.g1, m), mixc(p.accent, q.accent, m), mixc(p.av0, q.av0, m), mixc(p.av1, q.av1, m)};
 }
 
@@ -1618,9 +1619,9 @@ static void drawCardDirect(const R& r, float rad, int kind, const Col* tint) {
     if (tint) {
         fillRR(r, rad, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, withA(*tint, 0.14f)}, {0.48f, withA(*tint, 0.0f)}, {1.f, withA(*tint, 0.0f)}}));
     }
-    Col topRim = tint ? mixc(withA(acc, .40f), withA(*tint, .50f), 0.5f) : withA(acc, .40f);
-    Col botRim = tint ? withA(*tint, .16f) : withA(acc, .17f);
-    strokeRR(r, rad, 1.1f, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, topRim}, {1.f, botRim}}));
+    Col topRim = tint ? mixc(withA(acc, .62f), withA(*tint, .78f), 0.5f) : withA(acc, .58f);
+    Col botRim = tint ? withA(*tint, .30f) : withA(acc, .28f);
+    strokeRR(r, rad, 1.35f, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, topRim}, {1.f, botRim}}));
 }
 struct Sprite { SDL_Texture* tex = nullptr; int w = 0, h = 0, mg = 0; uint64_t used = 0, first = 0; bool seen = false, failed = false; };
 static std::unordered_map<std::string, Sprite> gSprites;
@@ -1673,6 +1674,7 @@ static void cardShape(const R& base, const R& at, float rad, int kind = 0, const
         Uint8 a = (Uint8)(sat(G.alpha) * 255 + .5f);
         SDL_SetTextureAlphaMod(s->tex, a);
         SDL_SetTextureColorMod(s->tex, a, a, a);                 // premultiplied: fade rgb together with alpha
+        SDL_SetTextureScaleMode(s->tex, (G.snap && std::fabs(k - 1.f) < 0.002f) ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
         SDL_RenderTexture(G.ren, s->tex, nullptr, &d);
     } else drawCardDirect(at, rad, kind, tint);
 }
@@ -1691,8 +1693,8 @@ static void bakeBg(BgCache& bg, int which) {
     SDL_Vertex v[4] = {mkv(0, 0, mixc(p.g0, p.g1, 0.30f)), mkv(Wp, 0, mixc(p.g0, p.g1, 0.72f)), mkv(Wp, Hp, p.g1), mkv(0, Hp, mixc(p.g0, p.g1, 0.80f))};
     int ids[6] = {0, 1, 2, 0, 2, 3};
     SDL_RenderGeometry(G.ren, nullptr, v, 4, ids, 6);
-    radialPx(0.f, 0.f, base * 0.62f, p.accent, 0.13f, 1.7f);
-    radialPx(Wp, Hp, base * 0.55f, p.accent, 0.11f, 1.7f);
+    radialPx(0.f, 0.f, base * 0.55f, p.accent, 0.09f, 1.7f);
+    radialPx(Wp, Hp, base * 0.48f, p.accent, 0.07f, 1.7f);
 
     using PL = std::vector<std::pair<float, float>>;
     auto bez = [](float x0, float y0, float x1, float y1, float x2, float y2, int n) {
@@ -2538,7 +2540,7 @@ static void drawLevel(const Pal& pal) {
     R rchip{chipX, cy0 - 9.5f, rkw, 19.f};
     fillRR(rchip, 9.5f, solid(withA(pal.accent, 0.16f)));
     strokeRR(rchip, 9.5f, 1.f, solid(withA(pal.accent, 0.60f)));
-    text(F_SANS_B, 10.5f, rkShown, rchip.cx(), rchip.cy(), pal.accent, 1);
+    text(F_SANS_B, 11.2f, rkShown, rchip.cx(), rchip.cy(), pal.accent, 1);
     text(F_SANS_B, 12.f, xpStr, r.right() - 14.f, cy0, INK, 2);
 
     R tr{r.x + 17.f, r.y + 30.f, r.w - 34.f, 6.5f};
@@ -2595,7 +2597,7 @@ static void drawStats(const Pal& pal) {
             float tx = q.x + 38.f, mw = std::max(30.f, q.right() - 6.f - tx);
             float valSz = tw(F_SANS_B, 22.f, valStr) > mw ? 18.f : 22.f;
             text(F_SANS_B, valSz, valStr, tx, q.y + 22.5f, INK);
-            text(F_SANS, 10.5f, ellipsize(F_SANS, 10.5f, d[i].label, q.w - 16.f), q.x + 8.f, q.y + 49.f, mixc(MUTED, t, .30f));
+            text(F_SANS, 11.4f, ellipsize(F_SANS, 11.4f, d[i].label, q.w - 16.f), q.x + 8.f, q.y + 49.f, mixc(MUTED, t, .30f));
         } else {
             float icx = q.x + 32.f, icy = q.cy();
             if (!A.lite) radialPx(PX(icx), PY(icy), 30.f * G.sc, t, 0.22f, 1.8f);
@@ -2635,7 +2637,7 @@ static void drawActivity(const Pal& pal) {
     for (int i = 0; i < 7; i++) {
         float cx = x0 + cw * i + cw / 2.f;
         bool today = (i == PD.today);
-        fillRR(cx - bw / 2.f, top, bw, base - top, bw / 2.f, linearG(0, top, 0, base, {{0.f, rgba(200, 225, 212, 0.17f)}, {1.f, rgba(200, 225, 212, 0.09f)}}));
+        fillRR(cx - bw / 2.f, top, bw, base - top, bw / 2.f, linearG(0, top, 0, base, {{0.f, rgba(210, 236, 222, 0.24f)}, {1.f, rgba(210, 236, 222, 0.14f)}}));
         float grow = easeOutQuint((A.time - 0.40f - i * 0.06f) / 0.8f);
         float hgt = PD.week[i] > 0 ? std::max(10.f, (base - top) * PD.week[i] / (float)mx) * grow : 0.f;
         if (hgt > 0.5f) {
@@ -2699,9 +2701,11 @@ static void drawAchievements(const Pal& pal) {
 
         float tx = q.x + (narrowTile ? 37.f : 53.f);
         float mw = std::max(28.f, q.right() - 5.f - tx);
-        text(F_SANS_B, narrowTile ? 10.5f : 11.5f, ellipsize(F_SANS_B, narrowTile ? 10.5f : 11.5f, bd.name, mw), tx, q.y + 18.5f, INK);
+        text(F_SANS_B, narrowTile ? 10.8f : 11.8f, ellipsize(F_SANS_B, narrowTile ? 10.8f : 11.8f, bd.name, mw), tx, q.y + 18.5f, INK);
         Col sub = mixc(tint, C_WHITE, .22f);
-        text(F_SANS_B, narrowTile ? 9.2f : 10.f, ellipsize(F_SANS_B, narrowTile ? 9.2f : 10.f, ev.unlocked ? std::string("Unlocked") : ("Cont \xC2\xB7 " + ev.progLabel), mw), tx, q.y + 34.5f, sub);
+        std::string subTxt = ev.unlocked ? std::string("Unlocked")
+                                         : (narrowTile ? ("Cont " + ev.progLabel) : ("Cont \xC2\xB7 " + ev.progLabel));
+        text(F_SANS_B, narrowTile ? 10.0f : 11.0f, ellipsize(F_SANS_B, narrowTile ? 10.0f : 11.0f, subTxt, mw), tx, q.y + 34.5f, sub);
         R tr{q.x + 9.f, q.y + 49.f, q.w - 18.f, 4.f};
         fillRR(tr, 2.f, solid(rgba(255, 255, 255, 0.10f)));
         float fw = std::max(5.f, tr.w * (ev.unlocked ? 1.f : ev.pct));
@@ -2729,7 +2733,7 @@ static void drawRow(int wid, const R& r, int icon, Col tint, const char* title, 
     float tx = r.x + 62.f;
     if (sub && *sub) {
         text(F_SANS_B, 14.f, title, tx, cy - 7, INK);
-        text(F_SANS, 10.5f, ellipsize(F_SANS, 10.5f, sub, r.w - 150.f), tx, cy + 8, MUTED);
+        text(F_SANS, 11.2f, ellipsize(F_SANS, 11.2f, sub, r.w - 150.f), tx, cy + 8, MUTED);
     } else text(F_SANS_B, 14.f, title, tx, cy, INK);
 
     float chx = r.right() - 19.f;
@@ -2742,10 +2746,10 @@ static void drawRow(int wid, const R& r, int icon, Col tint, const char* title, 
         fillRR(q, 10.f, linearG(q.x, q.y, q.x, q.bottom(), {{0.f, rgb(0xF87171)}, {1.f, BADGE_R}}));
         text(F_SANS_B, 11.5f, n, q.cx(), q.cy(), C_WHITE, 1);
     } else if (active) {
-        float ow = tw(F_SANS_B, 10.f, "Open") + 14.f;
+        float ow = tw(F_SANS_B, 11.f, "Open") + 14.f;
         R b{r.right() - 36.f - ow, cy - 9.5f, ow, 19.f};
         fillRR(b, 9.5f, solid(withA(pal.accent, 0.18f)));
-        text(F_SANS_B, 10.f, "Open", b.cx(), b.cy(), pal.accent, 1);
+        text(F_SANS_B, 11.f, "Open", b.cx(), b.cy(), pal.accent, 1);
     }
     if (!last) hline(r.x + 59.f, r.right() - 13.f, r.bottom() - 0.5f, 1.f, rgba(255, 255, 255, 0.12f));
 }
@@ -3473,11 +3477,15 @@ static void handleKey(const SDL_KeyboardEvent& k) {
 // ============================================================================
 
 static float uiFactor(float lw, float lh) {
-    float f = clampf(std::min(lw / 520.f, lh / 676.f), 0.72f, 3.2f);
+    // Portrait phone screens & compact embedded panes keep readable scale while scrolling vertically.
+    const bool portraitPhone = (lh > lw * 1.45f);
+    const float denomW = portraitPhone ? 410.f : (lw < 480.f ? 465.f : 505.f);
+    const float denomH = portraitPhone ? 520.f : 520.f;
+    float f = clampf(std::min(lw / denomW, lh / denomH), 0.90f, 3.8f);
     return std::round(f * 20.f) / 20.f;
 }
 static float msgFactor(float rw, float rh) {
-    float f = clampf(std::min(rw / 370.f, rh / 650.f), 0.72f, 3.2f);
+    float f = clampf(std::min(rw / 370.f, rh / 500.f), 0.90f, 3.6f);
     return std::round(f * 20.f) / 20.f;
 }
 static void updateAnims(float dt) {

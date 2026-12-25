@@ -312,7 +312,7 @@ const GlyphTex* getGlyphTex(SDL_Renderer* rd, Font* f, uint32_t gid) {
                     gt.tex = SDL_CreateTextureFromSurface(rd, sf);
                     if (gt.tex) {
                         SDL_SetTextureBlendMode(gt.tex, SDL_BLENDMODE_BLEND);
-                        SDL_SetTextureScaleMode(gt.tex, SDL_SCALEMODE_LINEAR);
+                        SDL_SetTextureScaleMode(gt.tex, SDL_SCALEMODE_NEAREST);
                     }
                     gt.w = (int)bm.width;
                     gt.h = (int)bm.rows;
@@ -413,18 +413,9 @@ float curDashH() {
 }
 
 void startTextInputPlain() {
-    if (!g_win) return;
-    g_softKbActive = true;
-    SDL_PropertiesID p = SDL_CreateProperties();
-    if (!p) { SDL_StartTextInput(g_win); return; }
-    const bool android = SDL_strcmp(SDL_GetPlatform(), "Android") == 0;
-    SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER,
-                          android ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE : SDL_TEXTINPUT_TYPE_TEXT);
-    SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
-    SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
-    SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
-    SDL_StartTextInputWithProperties(g_win, p);
-    SDL_DestroyProperties(p);
+    // Active typing sessions never show the on-screen keyboard; keep physical
+    // keyboard routing on KEY_DOWN (no IME composition state).
+    g_softKbActive = false;
 }
 
 void stopTextInputPlain() {
@@ -456,8 +447,8 @@ static const FontDef FONT_DEFS[F_COUNT] = {
     {28.f, WT_REG,  true,  false}, // F_WORD (Mono Regular)
     {28.f, WT_REG,  false, true},  // F_DEVA (Devanagari Regular)
     {14.5f,WT_MED,  false, false}, // F_PV (sleek light status numerals)
-    {7.2f, WT_MED,  false, false}, // F_PL (crisp status labels)
-    {10.8f,WT_SEMI, false, false}, // F_BTN (action buttons)
+    {8.6f, WT_MED,  false, false}, // F_PL (crisp status labels)
+    {12.0f,WT_SEMI, false, false}, // F_BTN (action buttons)
     {16.5f,WT_MED,  false, false}, // F_FB (- / +)
     {12.5f,WT_MED,  false, false}, // F_FV (font size value)
     {20.f, WT_BOLD, false, false}, // F_QT (quit title)
@@ -674,7 +665,7 @@ const UiTextTex* getUiTextTex(Slot slot, const std::string& s, float spDp) {
             entry.tex = SDL_CreateTextureFromSurface(g_rd, sf);
             if (entry.tex) {
                 SDL_SetTextureBlendMode(entry.tex, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(entry.tex, SDL_SCALEMODE_LINEAR);
+                SDL_SetTextureScaleMode(entry.tex, SDL_SCALEMODE_NEAREST);
             }
             entry.w = tw;
             entry.h = th;
@@ -1144,10 +1135,10 @@ bool keyToChar(SDL_Keycode k, SDL_Keymod m, char& out) {
 //  Rendering
 // =====================================================================
 void drawPillStat(float x, float y, float w, float h, const std::string& val, const char* label, Color vc, float frac = -1.f) {
-    fillRound(x, y, w, h, 9.f, rgb(255, 255, 255, 13));
-    strokeRound(x, y, w, h, 9.f, 1.f, withA(vc, 0.25f));
+    fillRound(x, y, w, h, 9.f, rgb(18, 27, 46));
+    strokeRound(x, y, w, h, 9.f, 1.3f, withA(vc, 0.52f));
     TC(F_PV, val, x + w * 0.5f, y + h * 0.34f, vc);
-    TC(F_PL, label, x + w * 0.5f, y + h * 0.70f, rgb(203, 213, 225, 165), 0.6f);
+    TC(F_PL, label, x + w * 0.5f, y + h * 0.70f, rgb(226, 232, 240), 0.6f);
     if (frac >= 0.f) {
         float bw = std::max(4.f, w - 12.f);
         fillRound(x + 6.f, y + h - 4.5f, bw, 2.2f, 1.1f, rgb(255, 255, 255, 26));
@@ -1193,7 +1184,7 @@ void drawTyping() {
     // Classic subtle notebook vertical left margin rule
     {
         float mx = std::max(8.f * S, leftPx - 14.f * S);
-        SDL_SetRenderDrawColor(g_rd, 240, 128, 148, 92);
+        SDL_SetRenderDrawColor(g_rd, 244, 114, 136, 135);
         SDL_FRect mr{std::floor(mx), vpTop * S, 1.2f, (vpBot - vpTop) * S};
         SDL_RenderFillRect(g_rd, &mr);
     }
@@ -1203,7 +1194,7 @@ void drawTyping() {
         float y = lineTop(i) + padTop * 0.45f + g_fs * 1.15f;
         if (y > vpBot) break;
         if (y < vpTop) continue;
-        SDL_SetRenderDrawColor(g_rd, 186, 204, 224, 96);
+        SDL_SetRenderDrawColor(g_rd, 176, 198, 224, 135);
         SDL_FRect r{leftPx, std::floor(y * S), g_winW * 0.8f, 1.f};
         SDL_RenderFillRect(g_rd, &r);
     }
@@ -1317,7 +1308,7 @@ void drawTyping() {
     float dashY = H - dashH;
     {
         auto fc = [](Color c) { return SDL_FColor{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f}; };
-        Color topC = rgb(18, 25, 38), botC = rgb(11, 16, 26);
+        Color topC = rgb(12, 18, 30), botC = rgb(6, 9, 16);
         SDL_Vertex v[4] = {
             {{0.f, dashY * S}, fc(topC), {0, 0}}, {{W * S, dashY * S}, fc(topC), {0, 0}},
             {{W * S, H * S},     fc(botC), {0, 0}}, {{0.f, H * S},     fc(botC), {0, 0}},
@@ -1588,10 +1579,7 @@ void handleClick(int id) {
         case ID_FONT_INC:  if (!g_hasResult && !g_quitVisible) setFontSize(g_fs + 2); break;
         case ID_CLEAR:     clearAll(); break;
         case ID_KB:
-            if (!g_hasResult && !g_quitVisible) {
-                if (g_softKbActive) stopTextInputPlain();
-                else startTextInputPlain();
-            }
+            // On-screen keyboard is intentionally blocked during typing sessions.
             break;
         case ID_QUIT:      if (!g_hasResult) { stopTextInputPlain(); g_quitVisible = true; } break;
         case ID_FINISH:    if (!g_quitVisible) finishSession("Test Complete!"); break;
@@ -1607,8 +1595,8 @@ void handleClick(int id) {
 void syncSize(int fw, int fh) {
     int nw = std::max(64, fw), nh = std::max(64, fh);
     float newS = (nw < nh)
-        ? std::clamp((float)nw / 390.f, 0.72f, 3.0f)
-        : std::clamp(std::min((float)nw / 680.f, (float)nh / REF_H_DP), 0.72f, 3.0f);
+        ? std::clamp((float)nw / 390.f, 0.85f, 3.6f)
+        : std::clamp(std::min((float)nw / 620.f, (float)nh / 385.f), 0.85f, 3.6f);
     bool dimChanged = (nw != g_winW || nh != g_winH);
     bool scaleChanged = (std::fabs(newS - g_wordCacheScale) > 0.01f || std::fabs(newS - S) > 0.01f);
     if (dimChanged || scaleChanged) {
@@ -1662,6 +1650,8 @@ void close() {
 }
 
 bool isOpen() { return g_open; }
+
+bool isActiveTyping() { return g_open && !g_hasResult && !g_quitVisible; }
 
 Config activeConfig() { return g_cfg; }
 

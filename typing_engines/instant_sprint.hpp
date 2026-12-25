@@ -10,6 +10,7 @@ void openDirect(SDL_Window* win, SDL_Renderer* rd, int fw, int fh, int lang, int
 void setUserName(const std::string& name);
 void close();
 bool isOpen();
+bool isActiveTyping();
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh);
 bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh);
 void resetAssets();

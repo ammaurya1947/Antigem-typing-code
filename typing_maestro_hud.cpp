@@ -83,6 +83,7 @@
 #include "hindi_words.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -94,6 +95,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
+#if defined(SDL_PLATFORM_ANDROID)
+#include <jni.h>
+#endif
 
 // ============================================================================
 //  Math helpers
@@ -117,16 +124,21 @@ static Col mixc(Col a, Col b, float t) {
     return Col{(uint8_t)lerpf(a.r, b.r, t), (uint8_t)lerpf(a.g, b.g, t), (uint8_t)lerpf(a.b, b.b, t), lerpf(a.a, b.a, t)};
 }
 static Col A(Col c, float a) { c.a *= a; return c; }
-static const Col BG = hx(0x060510), CYAN = hx(0x00F2FE), MAGENTA = hx(0xFF2A85), VIOLET = hx(0x9D4EDD),
-                 NEON = hx(0x00F5A0), TXT = hx(0xF8FAFC), TXT2 = hx(0xB4C0D6), WHITE = hx(0xFFFFFF);
+static const Col BG = hx(0x050712), CYAN = hx(0x00F2FE), MAGENTA = hx(0xFF2A85), VIOLET = hx(0x9D4EDD),
+                 NEON = hx(0x00F5A0), TXT = hx(0xF8FAFC), TXT2 = hx(0xCBD5E1), WHITE = hx(0xFFFFFF);
 
 static void flushGeom();
+static void resetHudPointerState();
 static SDL_Window*   WIN = nullptr;
 static SDL_Renderer* REN = nullptr;
 static float W = 1280, H = 720, SC = 1.f;   // output pixel size, UI scale
 static float gA = 1.f;                      // global alpha (panel fade-ins)
 static float gT = 0.f;                      // global animation clock (seconds)
-static float FS(float px) { return px * SC * 1.28f; }   // font size scale
+static bool  gUseSmallTabletTextBoost = false;
+static float FS(float px) {
+    (void)gUseSmallTabletTextBoost;
+    return px * SC * 1.28f;
+}   // font size scale
 
 enum PhoneTab { TAB_HOME = 0, TAB_ANALYSIS = 1, TAB_HISTORY = 2 };
 static int   gForceFormFactor = 0;          // 0 = auto, 1 = phone, 2 = tablet/desktop
@@ -169,6 +181,8 @@ static void probeDeviceMetricsOnce() {
 }
 
 static bool isLandscapeOnlyScreenActive() {
+    // Only active typing/play screens (not setup/config/menus) open in landscape
+    // immersive fullscreen on phones.
     return InstantSprint::Embed::isOpen() ||
            TypingRace::Embed::isOpen() ||
            TypingTestSession::isOpen() ||
@@ -177,6 +191,40 @@ static bool isLandscapeOnlyScreenActive() {
            ExamTyping::Embed::isOpen() ||
            TypingArcade::Embed::inFullscreenGame() ||
            LearnTyping::Embed::inFullscreenSession();
+}
+
+#if defined(SDL_PLATFORM_ANDROID)
+static void androidDebugLog(const char* msg);
+#else
+static inline void androidDebugLog(const char*) {}
+#endif
+
+// True while a typing engine is in an active typing/play session. During these
+// states the Android on-screen keyboard (IME) must never appear, whether or not
+// a physical keyboard is attached. Setup/config/profile/name fields stay
+// outside this predicate so they keep normal on-screen keyboard input.
+static bool isActiveTypingSession() {
+    bool dbg = false;
+#if defined(SDL_PLATFORM_ANDROID)
+    static int calls = 0;
+    dbg = (calls++ < 2);
+    if (dbg) androidDebugLog("isActiveTypingSession enter");
+#endif
+    if (InstantSprint::Embed::isActiveTyping()) { if (dbg) androidDebugLog("active: InstantSprint"); return true; }
+    if (dbg) androidDebugLog("check 2 TypingTestSession");
+    if (TypingTestSession::isOpen()) { if (dbg) androidDebugLog("active: TypingTestSession"); return true; }
+    if (dbg) androidDebugLog("check 3 ExamTyping");
+    if (ExamTyping::Embed::isOpen() && !ExamTyping::Embed::isSpectator()) { if (dbg) androidDebugLog("active: ExamTyping"); return true; }
+    if (dbg) androidDebugLog("check 4 Notebook");
+    if (NotebookSession::Embed::isActiveTyping()) { if (dbg) androidDebugLog("active: Notebook"); return true; }
+    if (dbg) androidDebugLog("check 5 LearnTyping");
+    if (LearnTyping::Embed::inFullscreenSession()) { if (dbg) androidDebugLog("active: LearnTyping"); return true; }
+    if (dbg) androidDebugLog("check 6 TypingRace");
+    if (TypingRace::Embed::isActiveRaceTyping()) { if (dbg) androidDebugLog("active: TypingRace"); return true; }
+    if (dbg) androidDebugLog("check 7 TypingArcade");
+    if (TypingArcade::Embed::inFullscreenGame()) { if (dbg) androidDebugLog("active: TypingArcade"); return true; }
+    if (dbg) androidDebugLog("active: none");
+    return false;
 }
 
 // Physical phone form factor, independent of current window orientation. Used for
@@ -215,12 +263,242 @@ static bool isPhoneUi() {
     return isPhoneDevice();
 }
 
-static void updateOrientationHint() {
-    const int wantLandscape = (!isPhoneDevice() || isLandscapeOnlyScreenActive()) ? 1 : 0;
+#if defined(SDL_PLATFORM_ANDROID)
+static int gLastAndroidDisplayMode = -1;   // bit0 = landscape, bit1 = immersive
+static bool gAndroidDisplayGate = false;
+static int gAndroidDisplayGateMode = 0;
+static int gAndroidDisplayGateGeneration = 0;
+static Uint64 gAndroidDisplayGateStartNs = 0;
+static Uint64 gAndroidDisplayGateCallbackNs = 0;
+static bool gAndroidDisplayGateHaveCallback = false;
+static unsigned gAndroidDisplaySettleSeen = 0;
+
+static std::atomic<unsigned> gAndroidDisplaySettleSeq{0};
+static std::atomic<int> gAndroidDisplaySettleGeneration{0};
+static std::atomic<int> gAndroidDisplaySettleMode{0};
+static std::atomic<int> gAndroidDisplaySettleW{0};
+static std::atomic<int> gAndroidDisplaySettleH{0};
+
+// Called by MainActivity on the UI thread once the requested orientation and
+// surface size have settled. Only atomics are touched here so the native
+// render loop can wait without blocking the UI thread.
+extern "C" JNIEXPORT void JNICALL
+Java_com_typingmaestro_hud_MainActivity_nativeOnDisplayModeSettled(
+        JNIEnv*, jclass, jint generation, jint mode, jint width, jint height) {
+    gAndroidDisplaySettleGeneration.store((int)generation, std::memory_order_relaxed);
+    gAndroidDisplaySettleMode.store((int)mode, std::memory_order_relaxed);
+    gAndroidDisplaySettleW.store((int)width, std::memory_order_relaxed);
+    gAndroidDisplaySettleH.store((int)height, std::memory_order_relaxed);
+    gAndroidDisplaySettleSeq.fetch_add(1, std::memory_order_release);
+}
+
+// TEMP startup diagnostics: forward a line to MainActivity.debugLog().
+static void androidDebugLog(const char* msg) {
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+    if (!env) return;
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    if (!activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    if (cls) {
+        jmethodID mid = env->GetStaticMethodID(cls, "debugLog", "(Ljava/lang/String;)V");
+        if (mid) {
+            jstring s = env->NewStringUTF(msg ? msg : "");
+            if (s) {
+                env->CallStaticVoidMethod(cls, mid, s);
+                env->DeleteLocalRef(s);
+            }
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+    }
+    env->DeleteLocalRef(activity);
+}
+
+// Ask the Android host activity (MainActivity.applyDisplayMode) to switch between
+// the portrait dashboard and a landscape, immersive fullscreen secondary screen.
+static bool androidApplyDisplayMode(bool landscape, bool immersive, int* outGeneration) {
+    androidDebugLog("androidApplyDisplayMode enter");
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+    if (!env) { androidDebugLog("androidApplyDisplayMode no env"); return false; }
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    androidDebugLog(activity ? "androidApplyDisplayMode have activity" : "androidApplyDisplayMode no activity");
+    if (!activity) return false;
+    bool ok = false;
+    jclass cls = env->GetObjectClass(activity);
+    if (cls) {
+        jmethodID mid = env->GetStaticMethodID(cls, "applyDisplayMode", "(ZZ)I");
+        if (mid) {
+            jint gen = env->CallStaticIntMethod(cls, mid,
+                                                (jboolean)(landscape ? 1 : 0),
+                                                (jboolean)(immersive ? 1 : 0));
+            if (!env->ExceptionCheck()) {
+                ok = true;
+                if (outGeneration) *outGeneration = (int)gen;
+            }
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            ok = false;
+        }
+        env->DeleteLocalRef(cls);
+    }
+    env->DeleteLocalRef(activity);
+    return ok;
+}
+
+// Synchronous predicate queried by SDLActivity.showTextInput() on the native
+// thread: while an active typing session is running, refuse to create/focus
+// the hidden edit view or raise the IME. SDL's own text-input-active flag is
+// left untouched so physical keyboards still deliver SDL_EVENT_TEXT_INPUT.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_libsdl_app_SDLActivity_nativeShouldBlockScreenKeyboard(JNIEnv*, jclass) {
+    return isActiveTypingSession() ? JNI_TRUE : JNI_FALSE;
+}
+
+// Push the block state to the Android activity so an already-visible IME is
+// hidden immediately when entering an active session.
+static bool androidApplyScreenKeyboardBlock(bool blocked) {
+    androidDebugLog(blocked ? "androidApplyScreenKeyboardBlock(true) enter"
+                            : "androidApplyScreenKeyboardBlock(false) enter");
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+    if (!env) return false;
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    androidDebugLog(activity ? "androidApplyScreenKeyboardBlock have activity"
+                             : "androidApplyScreenKeyboardBlock no activity");
+    if (!activity) return false;
+    bool ok = false;
+    jclass cls = env->GetObjectClass(activity);
+    if (cls) {
+        jmethodID mid = env->GetStaticMethodID(cls, "setScreenKeyboardBlockedFromNative", "(Z)V");
+        if (mid) {
+            env->CallStaticVoidMethod(cls, mid, (jboolean)(blocked ? 1 : 0));
+            if (!env->ExceptionCheck()) ok = true;
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            ok = false;
+        }
+        env->DeleteLocalRef(cls);
+    }
+    env->DeleteLocalRef(activity);
+    androidDebugLog(ok ? "androidApplyScreenKeyboardBlock done ok"
+                       : "androidApplyScreenKeyboardBlock done fail");
+    return ok;
+}
+
+static void syncScreenKeyboardBlock() {
+    static bool first = true;
+    if (first) { first = false; androidDebugLog("syncScreenKeyboardBlock first"); }
+    const bool blocked = isActiveTypingSession();
+    static bool initialized = false;
+    static bool lastBlocked = false;
+    if (initialized && blocked == lastBlocked) return;
+    if (androidApplyScreenKeyboardBlock(blocked)) {
+        initialized = true;
+        lastBlocked = blocked;
+    }
+}
+
+// Replace the outgoing screen with the flat app backdrop while Android rotates
+// and relayouts the window. Presenting once here (instead of letting each
+// intermediate surface size draw a new layout) keeps the system rotation clean
+// and avoids showing the returning setup/preview page in landscape.
+static void androidPresentDisplayBackdrop() {
+    if (!REN) return;
+    SDL_SetRenderTarget(REN, nullptr);
+    SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderClipRect(REN, nullptr);
+    SDL_SetRenderViewport(REN, nullptr);
+    SDL_SetRenderScale(REN, 1.f, 1.f);
+    SDL_SetRenderLogicalPresentation(REN, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
+    flushGeom();
+    SDL_SetRenderDrawColor(REN, 6, 5, 16, 255);
+    SDL_RenderClear(REN);
+    SDL_RenderPresent(REN);
+}
+#endif
+
+// Keeps the display mode (portrait dashboard vs. landscape immersive active
+// screens) in sync with the current HUD screen. Returns true while an Android
+// orientation/immersive transition is in flight; the caller must skip drawing
+// and presenting until the target surface is settled.
+static bool syncDisplayMode() {
+    const bool active = isLandscapeOnlyScreenActive();
+    const bool phone = isPhoneDevice();
+    const bool landscape = active || !phone;
+    const bool immersive = active && phone;
+#if defined(SDL_PLATFORM_ANDROID)
+    syncScreenKeyboardBlock();
+    const int mode = (landscape ? 1 : 0) | (immersive ? 2 : 0);
+    if (mode != gLastAndroidDisplayMode) {
+        int ow = 0, oh = 0;
+        if (REN) SDL_GetRenderOutputSize(REN, &ow, &oh);
+        const bool initialNormal = (gLastAndroidDisplayMode == -1) && !immersive &&
+                                   ow > 0 && oh > 0 && ((ow > oh) == landscape);
+        if (!initialNormal) androidPresentDisplayBackdrop();
+        int generation = 0;
+        if (androidApplyDisplayMode(landscape, immersive, &generation)) {
+            gLastAndroidDisplayMode = mode;
+            gLastOrientMode = landscape ? 1 : 0;
+            SDL_SetHint(SDL_HINT_ORIENTATIONS, landscape ? "LandscapeLeft LandscapeRight" : "Portrait");
+            if (!initialNormal) {
+                resetHudPointerState();
+                gAndroidDisplayGate = true;
+                gAndroidDisplayGateMode = mode;
+                gAndroidDisplayGateGeneration = generation;
+                gAndroidDisplayGateStartNs = SDL_GetTicksNS();
+                gAndroidDisplayGateCallbackNs = 0;
+                gAndroidDisplayGateHaveCallback = false;
+                gAndroidDisplaySettleSeen = gAndroidDisplaySettleSeq.load(std::memory_order_acquire);
+            }
+        }
+    }
+    if (gAndroidDisplayGate) {
+        unsigned seq = gAndroidDisplaySettleSeq.load(std::memory_order_acquire);
+        if (seq != gAndroidDisplaySettleSeen) {
+            gAndroidDisplaySettleSeen = seq;
+            int generation = gAndroidDisplaySettleGeneration.load(std::memory_order_relaxed);
+            int settledMode = gAndroidDisplaySettleMode.load(std::memory_order_relaxed);
+            if (generation == gAndroidDisplayGateGeneration && settledMode == gAndroidDisplayGateMode) {
+                gAndroidDisplayGateHaveCallback = true;
+                gAndroidDisplayGateCallbackNs = SDL_GetTicksNS();
+            }
+        }
+        Uint64 nowNs = SDL_GetTicksNS();
+        bool release = false;
+        if (gAndroidDisplayGateHaveCallback) {
+            int ow = 0, oh = 0;
+            if (REN) SDL_GetRenderOutputSize(REN, &ow, &oh);
+            const bool wantLandscape = (gAndroidDisplayGateMode & 1) != 0;
+            const bool frameMatches = ow > 0 && oh > 0 && ((ow > oh) == wantLandscape);
+            if (frameMatches) release = true;
+            else if ((nowNs - gAndroidDisplayGateCallbackNs) > 500000000ULL) release = true;
+        }
+        if ((nowNs - gAndroidDisplayGateStartNs) > 3000000000ULL) release = true;
+        if (release) {
+            gAndroidDisplayGate = false;
+            gAndroidDisplayGateHaveCallback = false;
+            return false;
+        }
+        return true;
+    }
+    return false;
+#else
+    const int wantLandscape = landscape ? 1 : 0;
     if (wantLandscape != gLastOrientMode) {
         gLastOrientMode = wantLandscape;
         SDL_SetHint(SDL_HINT_ORIENTATIONS, wantLandscape ? "LandscapeLeft LandscapeRight" : "Portrait");
     }
+    return false;
+#endif
+}
+
+static bool displayTransitionPending() {
+#if defined(SDL_PLATFORM_ANDROID)
+    return gAndroidDisplayGate;
+#else
+    return false;
+#endif
 }
 
 // Keep the window covering the whole X11 screen/display. Xvnc's framebuffer can
@@ -256,7 +534,7 @@ struct FontFam {
         TTF_Font* f = mainPath.empty() ? nullptr : TTF_OpenFont(mainPath.c_str(), (float)px);
         if (!f && !mainPath.empty()) SDL_Log("TTF_OpenFont('%s') failed: %s", mainPath.c_str(), SDL_GetError());
         if (f) {
-            TTF_SetFontHinting(f, TTF_HINTING_LIGHT);   // even glyph advances, crisp but not ragged
+            TTF_SetFontHinting(f, TTF_HINTING_NORMAL);   // even glyph advances, crisp but not ragged
             if (bold) { TTF_SetFontStyle(f, TTF_STYLE_BOLD); }   // regular-weight system fonts look thin on dark UI
         }
         sizes[px] = f;
@@ -265,13 +543,13 @@ struct FontFam {
     TTF_Font* getDeva(int px) {
         auto it = devaSizes.find(px);
         if (it != devaSizes.end()) return it->second;
-        TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT,
+        TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL,
                                                     devaPath.empty() ? nullptr : devaPath.c_str());
         devaSizes[px] = df;
         return df;
     }
 };
-static FontFam FF[2];  // 0 = UI, 1 = mono
+static FontFam FF[4];  // 0 = UI (bold), 1 = mono, 2 = UI regular, 3 = UI italic
 
 static std::string firstExisting(const std::vector<const char*>& l) {
     for (auto p : l) { if (SDL_IOStream* io = SDL_IOFromFile(p, "rb")) { SDL_CloseIO(io); return p; } }
@@ -303,6 +581,7 @@ static void setupFonts(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--deva")) deva = argv[i + 1];
     }
     if (ui.empty()) ui = firstExisting({
+        "fonts/NotoSans-Bold.ttf",
         "fonts/Inter-Bold.ttf", "fonts/Inter-SemiBold.ttf", "fonts/Inter.ttf",
         "/system/fonts/Roboto-Bold.ttf", "/system/fonts/Roboto-Medium.ttf", "/system/fonts/Roboto-Regular.ttf",
         "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf",
@@ -312,6 +591,23 @@ static void setupFonts(int argc, char** argv) {
     if (ui.empty()) ui = scanFonts("Roboto", {"Mono", "Condensed", "Slab", "Serif"});
     if (ui.empty()) ui = scanFonts("NotoSans-", {"Serif", "Mono"});
     if (ui.empty()) ui = scanFonts("DroidSans", {"Mono", "Fallback"});
+    std::string regular, italic;
+    if (regular.empty()) regular = firstExisting({
+        "fonts/NotoSans-Regular.ttf", "fonts/Inter-Regular.ttf", "fonts/Inter.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf"});
+    if (regular.empty()) regular = ui;
+    if (italic.empty()) italic = firstExisting({
+        "fonts/NotoSans-Italic.ttf", "fonts/Inter-Italic.ttf",
+        "/system/fonts/Roboto-Italic.ttf",
+        "C:/Windows/Fonts/segoeuiit.ttf", "C:/Windows/Fonts/ariali.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "/Library/Fonts/Arial Italic.ttf"});
+    if (italic.empty()) italic = regular;
     if (mono.empty()) mono = firstExisting({
         "fonts/JetBrainsMono-Bold.ttf", "/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf", "C:/Windows/Fonts/consolab.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
@@ -329,9 +625,11 @@ static void setupFonts(int argc, char** argv) {
     if (deva.empty()) deva = scanFonts("Mukta", {});
     auto heavy = [](std::string p) { for (auto& c : p) if (c >= 'A' && c <= 'Z') c += 32; return p.find("bold") != std::string::npos || p.find("medium") != std::string::npos || p.find("black") != std::string::npos; };
     FF[0].bold = !heavy(ui); FF[1].bold = !heavy(mono);
-    FF[0].mainPath = ui;   FF[0].devaPath = deva;
-    FF[1].mainPath = mono; FF[1].devaPath = deva;
-    SDL_Log("Fonts -> ui:'%s' mono:'%s' deva:'%s'", ui.c_str(), mono.c_str(), deva.c_str());
+    FF[0].mainPath = ui;      FF[0].devaPath = deva;
+    FF[1].mainPath = mono;    FF[1].devaPath = deva;
+    FF[2].bold = false;       FF[2].mainPath = regular; FF[2].devaPath = deva;
+    FF[3].bold = false;       FF[3].mainPath = italic;  FF[3].devaPath = deva;
+    SDL_Log("Fonts -> ui:'%s' regular:'%s' italic:'%s' mono:'%s' deva:'%s'", ui.c_str(), regular.c_str(), italic.c_str(), mono.c_str(), deva.c_str());
     if (ui.empty()) SDL_Log("WARNING: no UI font found - using built-in debug font. Use --font or ./fonts (assets/fonts on Android)");
     if (deva.empty()) SDL_Log("WARNING: no Devanagari font found - Hindi keys will show boxes. Use --deva or put NotoSansDevanagari-*.ttf in ./fonts");
 }
@@ -348,7 +646,7 @@ static TextTex& tex(int fam, int px, const std::string& s) {
     TTF_Font* df = FF[fam].getDeva(px);
     if ((f || df) && !s.empty()) {
         SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
-        if (sf) { tt.t = SDL_CreateTextureFromSurface(REN, sf); tt.w = sf->w; tt.h = sf->h; SDL_DestroySurface(sf); }
+        if (sf) { tt.t = SDL_CreateTextureFromSurface(REN, sf); tt.w = sf->w; tt.h = sf->h; SDL_DestroySurface(sf); if (tt.t) SDL_SetTextureScaleMode(tt.t, SDL_SCALEMODE_NEAREST); }
     }
     if (!f && !df && !s.empty()) { tt.dbg = true; tt.w = (int)s.size() * px; tt.h = px; }
     return tcache.emplace(key, tt).first->second;
@@ -1103,7 +1401,7 @@ static void modeArt(int kind, float x, float y, float w, float h, float tt, floa
 // ---- minimal action cards (animate only when hovered / clicked) ----
 static void createCard(float x, float y, float w, float h, float tt, float hv, float act) {
     const float s = SC; const Shape& sh = shapeRR(x, y, w, h, 14 * s); CardStyle st;
-    st.top = hx(0x6B4E16, .68f); st.bot = hx(0x2E1F08, .82f); st.border = hx(0xFACC15, .45f); st.hot = hx(0xFDE68A, .8f); st.ambient = hx(0xFACC15); st.ambK = .10f * hv; st.gloss = .05f; st.hairline = false;
+    st.top = hx(0x473007, .96f); st.bot = hx(0x181003, .98f); st.border = hx(0xFACC15, .74f); st.hot = hx(0xFEF08A, .95f); st.ambient = hx(0xFACC15); st.ambK = .12f * hv; st.bw = 1.5f; st.gloss = .06f; st.hairline = false;
     drawCard(sh, st, hv, hv > .02f ? std::fmod(gT * 1.2f, 1.f) : 0.f);
     const Shape* old = gClip; gClip = &sh;
     float cx = x + w / 2, cy = y + h * .34f, R = std::min(w * .17f, h * .23f); Col dk = hx(0xFDE68A);
@@ -1127,11 +1425,11 @@ static void miniFlag(float px, float py, float cs, float tt) {
 }
 static void raceCard(float x, float y, float w, float h, float tt, float hv, float act) {
     (void)act; const float s = SC; const Shape& sh = shapeRR(x, y, w, h, 14 * s); CardStyle st;
-    st.top = hx(0x6E2C12, .68f); st.bot = hx(0x2E1208, .82f); st.border = hx(0xFB923C, .45f); st.hot = hx(0xFDBA74, .8f); st.ambient = hx(0xFB923C); st.ambK = .10f * hv; st.gloss = .05f; st.hairline = false;
+    st.top = hx(0x4B1620, .96f); st.bot = hx(0x19070B, .98f); st.border = hx(0xFB7185, .74f); st.hot = hx(0xFDBA74, .95f); st.ambient = hx(0xFB7185); st.ambK = .12f * hv; st.bw = 1.5f; st.gloss = .06f; st.hairline = false;
     drawCard(sh, st, hv, hv > .02f ? std::fmod(gT * 1.2f + .5f, 1.f) : 0.f);
     const Shape* old = gClip; gClip = &sh;
     float ry = y + h * .48f, rx0 = x + 12 * s, rx1 = x + w - 12 * s; float flagX = x + w - 24 * s;
-    fillRR(rx0, ry, rx1 - rx0, 5 * s, 2.5f * s, A(hx(0x94A3B8), .45f));
+    fillRR(rx0, ry, rx1 - rx0, 5 * s, 2.5f * s, A(hx(0xCBD5E1), .65f));
     float off = std::fmod(tt * 40.f * s, 12 * s);
     for (float dx = -off; dx < rx1 - rx0 - 8 * s; dx += 12 * s) { float a = rx0 + 4 * s + std::max(dx, 0.f), b = rx0 + 4 * s + dx + 6 * s; if (b > a && b < rx1 - 4 * s) line(a, ry + 2.5f * s, b, ry + 2.5f * s, 1.1f * s, hx(0xFDE047, .9f), false); }
     float p = std::fmod(tt * .34f, 1.f), carW = 24 * s, carH = 9.5f * s, cx = lerpf(rx0 + 2 * s, flagX - carW - 6 * s, p), al = p > .88f ? (1 - p) / .12f : 1.f, cy = ry - carH + 3 * s;
@@ -1151,8 +1449,8 @@ static void tintCard(float x, float y, float w, float h, float r, Col top, Col b
 }
 static void statGlass(float x, float y, float w, float h, float r, float hvv) {   // STREAK / TOTAL HOURS / TESTS base
     const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st;
-    st.top = hx(0x182235, .78f); st.bot = hx(0x0F172A, .84f); st.border = hx(0xFFFFFF, .14f); st.hot = hx(0xFFFFFF, .30f);
-    st.ambient = hx(0, 0); st.ambK = 0.f; st.bw = 1.2f; st.gloss = .05f; st.hairline = false;
+    st.top = hx(0x121B32, .95f); st.bot = hx(0x090F1E, .97f); st.border = hx(0x526EA6, .52f); st.hot = hx(0x93C5FD, .72f);
+    st.ambient = hx(0, 0); st.ambK = 0.f; st.bw = 1.35f; st.gloss = .06f; st.hairline = false;
     drawCard(sh, st, hvv, 0.f);
 }
 static void iconFlame(float cx, float cy, float u, Col c) {
@@ -1255,6 +1553,19 @@ static int topHit(float mx, float my) {
 static float mx = -9999, my = -9999; static bool mouseDown = false;
 static int hoverId = -1, prevHover = -1, pressedId = -1;
 static std::unordered_map<int, float> hovA;
+// Drop any half-finished touch/drag when an Android display-mode transition
+// gates input; the matching finger-up may be discarded while we wait for the
+// new orientation, so stale pressed/drag state must not leak into the next screen.
+static void resetHudPointerState() {
+    mx = my = -9999.f;
+    mouseDown = false;
+    hoverId = prevHover = pressedId = -1;
+    gPhoneDragging = false;
+    gPhoneDragMoved = false;
+    gPhoneDragVel = 0.f;
+    gPhoneLastMoveNs = 0;
+    for (float& v : gPhoneScrollVel) v = 0.f;
+}
 static float hv(int id) { return hovA[id]; }
 
 static int  lang = 0, range = 0;
@@ -1276,7 +1587,6 @@ static const ModeDef MODES[6] = {
     {"Instant Sprint", "Jump straight into fast typing", 0x0E7490, 0x38D6F5}, {"Typing Test", "Standard speed benchmark", 0x047857, 0x34D399},
     {"Learn Typing", "Row-wise muscle memory", 0xB45309, 0xFBBF24},           {"Practice for Exam", "Strict exam simulation", 0xBE123C, 0xFB7185},
     {"Custom Typing Test", "Practice your own text", 0x4338CA, 0x818CF8},    {"Typing Game", "Reflex & burst arcade", 0x7E22CE, 0xC084FC}};
-static float toastTimer = 0, toastShow = 0; static std::string toastMsg;
 static float modeAct[6] = {}, modeT[6] = {}, modeClick[6] = {}, dualAct[2] = {}, dualT[2] = {}, dualClick[2] = {};   // icons animate only when active
 static SDL_Texture* gamePanelTex = nullptr; static int gamePanelW = 0, gamePanelH = 0;
 static SDL_FRect gamePanelRect{0, 0, 0, 0};
@@ -1292,7 +1602,8 @@ static void hudReviewPanelGeom(int fw, int fh, int& px, int& py, int& pw, int& p
     float s = clampf(std::min(w / 1280.f, h / 720.f), 0.45f, 4.f);
     float padX = 20 * s, padY = 14 * s, gap = 18 * s;
     float fr = (w - 2 * padX - 2 * gap) / 3.f;
-    float w1 = fr * .72f, w2 = fr * 1.33f, w3 = fr * .95f;
+    const bool compactW = (w < 1200.f);
+    float w1 = fr * .72f, w2 = fr * (compactW ? 1.29f : 1.33f), w3 = fr * (compactW ? .99f : .95f);
     float x1 = padX, x2 = x1 + w1 + gap, x3 = x2 + w2 + gap, y0 = padY, Hc = h - 2 * padY;
     float gx = x2, gy = y0, gw = (x3 + w3) - x2, gh = Hc;
     px = (int)std::lround(gx + 2 * s);
@@ -1355,7 +1666,7 @@ static void drawRoundedTargetPanel(SDL_Texture*& tex, int& tw, int& th, const SD
         flushGeom();
     }
 }
-static void showToast(const std::string& m) { toastMsg = m; toastTimer = 2.2f; }
+static void showToast(const std::string&) {}   // transient HUD toast overlays are intentionally disabled
 static void resetInspect() { inspId = ID_KEY + 2 * 20 + 4; }
 
 static void openEmbeddedReview(const TypingBackend::SessionResult& sr) {
@@ -1656,8 +1967,8 @@ static void heatCols(const KeymapHeatmap::KeySpec& k, const KeymapHeatmap::KeySt
 // dark translucent glass panel (matches the target dashboard): blends with the aurora/grid background behind it
 static void glassPanel(float x, float y, float w, float h, float r, Col ambient, float ambK) {
     const Shape& sh = shapeRR(x, y, w, h, r); CardStyle st;
-    st.top = hx(0x182235, .78f); st.bot = hx(0x0F172A, .84f); st.border = hx(0xFFFFFF, .14f); st.hot = hx(0xFFFFFF, .3f);
-    st.ambient = ambient; st.ambK = ambK; st.bw = 1.2f; st.gloss = .06f; st.hairline = false; drawCard(sh, st, 0, 0);
+    st.top = hx(0x111A30, .95f); st.bot = hx(0x090F1E, .97f); st.border = hx(0x526EA6, .52f); st.hot = hx(0x93C5FD, .70f);
+    st.ambient = ambient; st.ambK = ambK; st.bw = 1.35f; st.gloss = .06f; st.hairline = false; drawCard(sh, st, 0, 0);
 }
 
 // ============================================================================
@@ -1693,11 +2004,11 @@ static void drawBackground(float s, float t) {
         for (int r = 0; r + 1 < NR; r++) for (int i = 0; i < SEG; i++) { int j = (i + 1) % SEG, a = 1 + r * SEG, b = 1 + (r + 1) * SEG; tri(oidx, a + i, b + i, b + j); tri(oidx, a + i, b + j, a + j); }
     }
     struct Orb { float cx, cy, size, op, delay; Col c; };
-    // target palette: deep plum-burgundy (left) -> midnight navy-indigo (centre) -> muted ocean-teal (right / lower-right)
-    const Orb orbs[5] = {{W * .20f, H * .32f, 1150, .62f, 0, hx(0x5A1838)}, {W * .56f, H * .74f, 1000, .55f, 6, hx(0x24407F)},
-                         {W * .90f, H * .82f, 1100, .60f, 3, hx(0x127585)},
-                         {W * .94f, H * .08f, 900, .50f, 9, hx(0x2D3A9E)},     // upper-right: muted indigo-blue / cyan-violet wash
-                         {W * .06f, H * .94f, 900, .50f, 4, hx(0x155E55)}};    // lower-left: muted emerald-teal / plum-indigo wash
+    // deep midnight space backdrop with restrained corner accents (keeps black point rich and non-hazy)
+    const Orb orbs[5] = {{W * .16f, H * .28f, 760, .20f, 0, hx(0x5A1838)}, {W * .56f, H * .72f, 700, .16f, 6, hx(0x1E3A8A)},
+                         {W * .90f, H * .84f, 780, .20f, 3, hx(0x0E7490)},
+                         {W * .94f, H * .08f, 660, .18f, 9, hx(0x312E81)},
+                         {W * .06f, H * .94f, 680, .18f, 4, hx(0x0F524B)}};
     static std::vector<SDL_Vertex> ov;
     for (const Orb& o : orbs) {
         float u = std::fmod((t + o.delay) / 14.f, 2.f); if (u > 1) u = 2 - u; u = u * u * (3 - 2 * u);     // ease-in-out alternate
@@ -1730,18 +2041,65 @@ static void drawBackgroundCached(float s) {
     else { float oldA = gA; gA = 1.f; drawBackground(s, 0.f); gA = oldA; }
 }
 
-static void drawPart1ProfileCard(float x, float y, float w, float hh, float t, float s) {
+static void drawPart1ProfileCard(float x, float y, float w, float hh, float t, float s, bool phoneStyle = false) {
     auto F = [&](float px) { return FS(px); };
+    if (phoneStyle) {
+        // Phone home header: cardless header directly on the dark background —
+        // "Hi <name>" with a subtitle, and a squircle profile button (icon only)
+        // with an unread notification badge.
+        std::string profName = ProfilePage::Embed::userName();
+        if (profName.empty()) profName = "User";
+        float btnS = 46 * s, btnX = x + w - btnS, btnY = y + (hh - btnS) * 0.5f;
+        float btnHv = hv(ID_PROFILE_BTN);
+        float pulse = .5f + .5f * std::sin(t * 3.1f);
+
+        float tx = x + 2 * s;
+        float tmax = btnX - tx - 14 * s;
+        text(std::string("Hi ") + profName, tx, y + hh * 0.5f - 8.5f * s, F(21.5f), WHITE, 0, 0, tmax);
+        text("Let's boost your typing speed", tx, y + hh * 0.5f + 11.5f * s, F(11.2f), hx(0xCBD5E1, .92f), 3, 0, tmax);
+
+        const Shape& bsh = shapeRR(btnX, btnY, btnS, btnS, 15.5f * s);
+        shapeGlow(bsh, 12 * s, NEON, .10f + .20f * btnHv + .04f * pulse, 0.f);
+        sFillV(bsh, mixc(hx(0x16243F, .98f), hx(0x103A36, .98f), btnHv * .55f), hx(0x080D1D, 1.f));
+        sStroke(bsh, 1.4f * s, mixc(hx(0x6488BE, .70f), hx(0x5EEAD4, .98f), .25f + .70f * btnHv));
+        {   // subtle top gloss inside the squircle silhouette
+            Shape gl = shapeClipRect(bsh, btnX - 1, btnY - 1, btnX + btnS + 1, btnY + btnS * .5f);
+            if (gl.cnt >= 3) shapeFill(gl, linG(0, btnY, 0, btnY + btnS * .5f, A(WHITE, .10f + .05f * btnHv), A(WHITE, 0)), false);
+        }
+        float icx = btnX + btnS * 0.5f, icy = btnY + btnS * 0.5f;
+        Col itop = mixc(hx(0xDDE9FF), hx(0xFFFFFF), .15f + .45f * btnHv);
+        Col ibot = mixc(hx(0x9CB6DC), hx(0xCCFBF1), .15f + .50f * btnHv);
+        radial(icx, icy - 2 * s, btnS * .40f, ibot, .08f + .08f * btnHv);
+        float hr = btnS * 0.145f, hcy = icy - btnS * 0.15f;
+        fillRRGrad(icx - hr, hcy - hr, 2 * hr, 2 * hr, hr, itop, ibot);
+        float bwid = btnS * 0.54f, bhgt = btnS * 0.27f;
+        fillRRGrad(icx - bwid * .5f, icy + btnS * 0.045f, bwid, bhgt, bhgt * .5f, itop, ibot);
+
+        int unread = ProfilePage::Embed::unreadCount();
+        if (unread > 0) {
+            std::string ustr = unread > 99 ? "99+" : std::to_string(unread);
+            float bpx = F(10.f), bh = 17.5f * s;
+            float bw = std::max(bh, textW(ustr, bpx) + 8.5f * s);
+            float bx = btnX + btnS - bw * 0.78f, by = btnY - bh * 0.24f;
+            radial(bx + bw * .5f, by + bh * .5f, bh * 1.25f, hx(0xEF4444), .28f * (.75f + .25f * pulse));
+            fillRRGrad(bx, by, bw, bh, bh * .5f, hx(0xF87171), hx(0xDC2626));
+            strokeRR(bx, by, bw, bh, bh * .5f, 1.15f * s, hx(0xFFFFFF, .55f));
+            text(ustr, bx + bw * .5f, by + bh * .5f, bpx, WHITE, 0, 1);
+        }
+        addHit(ID_PROFILE_BTN, btnX, btnY, btnS, btnS);
+        return;
+    }
     float profHv = std::max(hv(ID_PROFILE), hv(ID_PROFILE_BTN));
     float btnHv = hv(ID_PROFILE_BTN);
     bool profOpen = ProfilePage::Embed::isOpen();
     if (profOpen) profHv = std::max(profHv, 0.85f);
-    {   // profile card: dark glass, own silhouette
+    {   // profile card: crisp obsidian glass, high-contrast rim
         const Shape& sh = shapeRR(x, y, w, hh, 15 * s); CardStyle st;
-        st.top = hx(0x1B1638, .9f); st.bot = hx(0x0E0B22, .92f);
-        st.border = profOpen ? hx(0x34D399, .55f) : hx(0xFFFFFF, .18f);
-        st.hot = profOpen ? hx(0x34D399, .75f) : hx(0xFFFFFF, .3f);
-        st.ambient = NEON; st.ambK = profOpen ? .22f : .12f;
+        st.top = hx(0x141736, .96f); st.bot = hx(0x0A0C1E, .98f);
+        st.border = profOpen ? hx(0x34D399, .78f) : hx(0x526EA6, .56f);
+        st.hot = profOpen ? hx(0x34D399, .92f) : hx(0x93C5FD, .72f);
+        st.ambient = NEON; st.ambK = profOpen ? .24f : .12f;
+        st.bw = 1.4f;
         drawCard(sh, st, profHv, 0);
     }
     std::string profName = ProfilePage::Embed::userName();
@@ -1758,9 +2116,9 @@ static void drawPart1ProfileCard(float x, float y, float w, float hh, float t, f
     circle(acx + ar * .74f, acy + ar * .74f, 5 * s, hx(0x120E2A)); circle(acx + ar * .74f, acy + ar * .74f, 3.3f * s, A(NEON, .75f + .25f * pulse));
 
     int unread = ProfilePage::Embed::unreadCount();
-    float ppx_lbl = F(9.8f), ptw = textW("Profile", ppx_lbl, 0);
+    float ppx_lbl = F(10.8f), ptw = textW("Profile", ppx_lbl, 0);
     std::string ustr = unread > 99 ? "99+" : std::to_string(unread);
-    float bpx = F(8.4f), bw = unread > 0 ? std::max(16 * s, textW(ustr, bpx, 1) + 9 * s) : 0.f, bh = 16 * s;
+    float bpx = F(9.8f), bw = unread > 0 ? std::max(16 * s, textW(ustr, bpx, 1) + 9 * s) : 0.f, bh = 17 * s;
     float pillW = (unread > 0) ? (10 * s + ptw + 6 * s + bw + 5 * s) : (12 * s + ptw + 12 * s);
     float pillH = 24 * s, ppx = x + w - 11 * s - pillW, ppy = acy - pillH / 2;
     if (btnHv > 0.02f || profOpen) radial(ppx + pillW / 2, acy, pillW * .75f, NEON, 0.14f * std::max(btnHv, profOpen ? .7f : 0.f));
@@ -1778,7 +2136,9 @@ static void drawPart1ProfileCard(float x, float y, float w, float hh, float t, f
     }
     float tx = acx + ar + 13 * s, tmax = ppx - tx - 8 * s;
     text(std::string("Hi ") + profName, tx, acy - 8 * s, F(15), WHITE, 0, 0, tmax);
-    text(profOpen ? "Profile Open" : "Typing Maestro Home", tx, acy + 10 * s, F(9.8f), profOpen ? NEON : hx(0xAEBAD3), 0, 0, tmax);
+    const char* homeSub = profOpen ? "Profile Open"
+                                   : (tmax >= textW("Typing Maestro Home", F(10.4f), 0) + 2 * s ? "Typing Maestro Home" : "Maestro Home");
+    text(homeSub, tx, acy + 10 * s, F(10.4f), profOpen ? NEON : hx(0xCBD5E1), 0, 0, tmax);
     addHit(ID_PROFILE, x, y, w, hh);
     addHit(ID_PROFILE_BTN, ppx, ppy, pillW, pillH);
 }
@@ -1786,12 +2146,16 @@ static void drawPart1ProfileCard(float x, float y, float w, float hh, float t, f
 static void drawPart1SectionTitle(float x, float ty_, float w, float s) {
     auto F = [&](float px) { return FS(px); };
     circle(x + 5 * s, ty_, 2.2f * s, NEON); radial(x + 5 * s, ty_, 8 * s, NEON, .3f);
-    float tw_ = text("TRAINING MODES", x + 12 * s, ty_, F(9.5f), TXT2);
+    float tw_ = text("TRAINING MODES", x + 12 * s, ty_, F(10.8f), TXT2);
     fillRect(x + 12 * s + tw_ + 8 * s, ty_, std::max(0.f, w - (12 * s + tw_ + 8 * s)), 1, hx(0xFFFFFF, .10f));
 }
 
-static float drawPart1ModesAndDual(float x, float y, float w, float mh, float mgap, float dualGap, float dualH, float t, float s) {
+static float drawPart1ModesAndDual(float x, float y, float w, float mh, float mgap, float dualGap, float dualH, float t, float s, bool phoneCompact = false) {
     auto F = [&](float px) { return FS(px); };
+    // Phone layout keeps the previous compact mode-row width (5% narrower,
+    // centered) while the Online/Race cards stay at their current smaller size.
+    float cardW = phoneCompact ? w * 0.95f : w;
+    float cardX = x + (w - cardW) * 0.5f;
     for (int i = 0; i < 6; i++) {
         const ModeDef& m = MODES[i]; float hvv = hv(ID_MODE + i);
         if ((i == 5 && TypingArcade::Embed::isOpen()) ||
@@ -1801,41 +2165,64 @@ static float drawPart1ModesAndDual(float x, float y, float w, float mh, float mg
             (i == 1 && TypingTestSetup::isConfigOpen()))
             hvv = std::max(hvv, 0.85f);
         float dx = 3 * s * hvv; Col accent = hx(m.glow);
-        {   // light card, own silhouette
-            const Shape& sh = shapeRR(x + dx, y, w, mh, 15 * s); CardStyle st;
-            st.top = hx(0xEEF2F6, .86f); st.bot = A(mixc(hx(0xDCE3EC), accent, .10f + .12f * hvv), .86f); st.border = hx(0x8E97AE, .85f); st.hot = accent; st.ambient = accent;
-            st.gloss = 0; st.hairline = false; st.bw = 1.4f; drawCard(sh, st, hvv, hvv > .02f ? std::fmod(t * 1.3f, 1.f) : 0.f);
+        {   // crisp solid porcelain card with accent-tinted bottom & sharp rim
+            const Shape& sh = shapeRR(cardX + dx, y, cardW, mh, 15 * s); CardStyle st;
+            st.top = hx(0xFFFFFF, .99f); st.bot = A(mixc(hx(0xECF2FC), accent, .14f + .14f * hvv), .99f); st.border = A(mixc(hx(0x94A3B8), accent, .52f), .95f); st.hot = accent; st.ambient = accent;
+            st.gloss = 0; st.hairline = false; st.bw = 1.6f; drawCard(sh, st, hvv, hvv > .02f ? std::fmod(t * 1.3f, 1.f) : 0.f);
         }
         float th_ = mh - 16 * s, tw2 = th_ * 1.55f;
-        modeArt(i, x + dx + 8 * s, y + 8 * s, tw2, th_, modeT[i], modeAct[i]);
-        float tx2 = x + dx + 8 * s + tw2 + 12 * s, mw = x + dx + w - tx2 - 24 * s;
+        modeArt(i, cardX + dx + 8 * s, y + 8 * s, tw2, th_, modeT[i], modeAct[i]);
+        float tx2 = cardX + dx + 8 * s + tw2 + 12 * s, mw = cardX + dx + cardW - tx2 - 24 * s;
         text(m.title, tx2, y + mh / 2 - F(6.5f), F(12.5f), hx(m.titleCol), 0, 0, mw);
-        text(m.sub, tx2, y + mh / 2 + F(6.5f), F(9.6f), hx(0x334155), 0, 0, mw);
-        text("\xE2\x80\xBA", x + dx + w - 11 * s + 3 * s * hvv, y + mh / 2, F(16), mixc(VIOLET, accent, hvv), 0, 2);
-        addHit(ID_MODE + i, x, y, w, mh);
+        text(m.sub, tx2, y + mh / 2 + F(6.5f), F(10.6f), hx(0x1E293B), phoneCompact ? 2 : 0, 0, mw);
+        text("\xE2\x80\xBA", cardX + dx + cardW - 11 * s + 3 * s * hvv, y + mh / 2, F(16), mixc(hx(m.titleCol), accent, .25f + .5f * hvv), 0, 2);
+        addHit(ID_MODE + i, cardX, y, cardW, mh);
         y += mh + mgap;
     }
     y += dualGap - mgap;
     float cw = (w - 8 * s) / 2;
+    float dualW = phoneCompact ? cw * 0.81f : cw;   // phone: additional 10% reduction
+    float pairGap = phoneCompact ? 12 * s : 8 * s;
+    float startX = phoneCompact ? x + (w - (dualW * 2 + pairGap)) * 0.5f : x;
     for (int i = 0; i < 2; i++) {
-        float cx = x + i * (cw + 8 * s), lift = -1.5f * s * hv(ID_SOLID + i);
+        float cx = phoneCompact ? startX + i * (dualW + pairGap) : x + i * (cw + 8 * s);
+        float lift = -1.5f * s * hv(ID_SOLID + i);
         float hvc = (i == 0 && OnlineTestHub::isFullscreenOpen()) ? std::max(hv(ID_SOLID + i), 0.85f) : hv(ID_SOLID + i);
-        if (i == 0) createCard(cx, y + lift, cw, dualH, dualT[0], hvc, dualAct[0]);
-        else raceCard(cx, y + lift, cw, dualH, dualT[1], hv(ID_SOLID + 1), dualAct[1]);
-        addHit(ID_SOLID + i, cx, y, cw, dualH);
+        if (i == 0) createCard(cx, y + lift, dualW, dualH, dualT[0], hvc, dualAct[0]);
+        else raceCard(cx, y + lift, dualW, dualH, dualT[1], hv(ID_SOLID + 1), dualAct[1]);
+        addHit(ID_SOLID + i, cx, y, dualW, dualH);
     }
     return y + dualH;
 }
 
-static float drawPart2HeaderAndFilter(float x, float y, float w, float t, float s) {
+static float drawPart2HeaderAndFilter(float x, float y, float w, float t, float s, bool phoneStyle = false) {
     auto F = [&](float px) { return FS(px); };
-    float tw1 = text("Telemetry", x, y + 11 * s, F(18), WHITE);
-    text(" Analytics", x + tw1, y + 11 * s, F(18), mixc(WHITE, CYAN, .75f));
-    circle(x + 4 * s, y + 31 * s, 2.2f * s * (.85f + .15f * std::sin(t * 4)), NEON); radial(x + 4 * s, y + 31 * s, 8 * s, NEON, .3f);
-    text(SUBTITLE[lang], x + 12 * s, y + 31 * s, F(10), TXT2, 0, 0, w - 12 * s);
-    y += 48 * s;
+    if (phoneStyle) {
+        // Phone heading: compact glass icon tile + two-tone title + live subtitle.
+        float bd = 31 * s, bx = x + 0.5f * s, by = y + 1 * s;
+        const Shape& bsh = shapeRR(bx, by, bd, bd, 9 * s);
+        shapeGlow(bsh, 10 * s, hx(0x38BDF8), .22f, 0.f);
+        sFillV(bsh, hx(0x1D4ED8, .92f), hx(0x0F172A, .96f));
+        sStroke(bsh, 1.15f * s, hx(0x7DD3FC, .55f));
+        fillRR(bx + 6.6f * s, by + 15.8f * s, 4.1f * s, 8.6f * s, 1.4f * s, hx(0x93C5FD));
+        fillRR(bx + 13.2f * s, by + 9.4f * s, 4.1f * s, 15.0f * s, 1.4f * s, hx(0x38BDF8));
+        fillRR(bx + 19.8f * s, by + 12.6f * s, 4.1f * s, 11.8f * s, 1.4f * s, hx(0x67E8F9));
+        float tx = bx + bd + 10 * s, titleY = y + 13.5f * s;
+        float tw1 = text("Telemetry", tx, titleY, F(18.5f), WHITE);
+        text(" Analytics", tx + tw1, titleY, F(18.5f), hx(0x7DD3FC));
+        float subY = y + 32 * s, pulse = .82f + .18f * std::sin(t * 4.f);
+        circle(tx + 3 * s, subY, 2.2f * s * pulse, NEON); radial(tx + 3 * s, subY, 8 * s, NEON, .28f);
+        text(SUBTITLE[lang], tx + 10 * s, subY, F(10.8f), TXT2, 0, 0, w - (tx - x) - 10 * s);
+        y += 47 * s;
+    } else {
+        float tw1 = text("Telemetry", x, y + 11 * s, F(18), WHITE);
+        text(" Analytics", x + tw1, y + 11 * s, F(18), mixc(WHITE, CYAN, .75f));
+        circle(x + 4 * s, y + 31 * s, 2.2f * s * (.85f + .15f * std::sin(t * 4)), NEON); radial(x + 4 * s, y + 31 * s, 8 * s, NEON, .3f);
+        text(SUBTITLE[lang], x + 12 * s, y + 31 * s, F(10.8f), TXT2, 0, 0, w - 12 * s);
+        y += 48 * s;
+    }
     float ch = 36 * s; shadow(x, y, w, ch, 10 * s, .5f);
-    gcard(x, y, w, ch, 10 * s, hx(0x182235, .85f), hx(0x0F172A, .9f), hx(0x334155), 1.2f);
+    gcard(x, y, w, ch, 10 * s, hx(0x131D34, .96f), hx(0x0B1120, .98f), hx(0x4C6599, .70f), 1.35f);
     static const std::vector<std::string> ln = {"English", "Hindi"}, rn = {"7D", "30D", "ALL"};
     float tpx = F(10), gh = 28 * s;
     if (segWidth(ln, tpx) + segWidth(rn, tpx) + 24 * s > w) tpx = F(8.6f);
@@ -1849,33 +2236,38 @@ static float drawPart2HeaderAndFilter(float x, float y, float w, float t, float 
 static void drawPart2AvgWpmCard(float x, float y, float w, float h, float t, float s) {
     auto F = [&](float px) { return FS(px); };
     float pad = 11 * s;
-    tintCard(x, y, w, h, 15 * s, hx(0x1E3A8A, .62f), hx(0x0F172A, .78f), hx(0x3B82F6, .50f));
-    text("AVG WPM", x + pad, y + 15 * s, F(9.2f), hx(0xE2E8F0));
-    { float nw = text(fmt("%d", (int)std::lround(cur.wpm)), x + pad, y + 41 * s, F(28), hx(0x60A5FA), 1, 0, w * .42f); text("WPM", x + pad + nw + 5 * s, y + 46 * s, F(11), hx(0x60A5FA)); }
-    std::string pk = fmt("Peak: %d WPM", (int)std::lround(cur.peak)); float pw = std::min(textW(pk, F(9), 1) + 10 * s, w * .48f);
+    tintCard(x, y, w, h, 15 * s, hx(0x172D6B, .94f), hx(0x0B1328, .97f), hx(0x3B82F6, .74f));
+    text("AVG WPM", x + pad, y + 15 * s, F(9.8f), hx(0xE2E8F0));
+    { float numY = y + std::min(41 * s, h * 0.50f); float nw = text(fmt("%d", (int)std::lround(cur.wpm)), x + pad, numY, F(28), hx(0x60A5FA), 1, 0, w * .42f); text("WPM", x + pad + nw + 5 * s, numY + 5 * s, F(11), hx(0x60A5FA)); }
+    std::string pk = fmt("Peak: %d WPM", (int)std::lround(cur.peak)); float pw = std::min(textW(pk, F(9.4f), 1) + 10 * s, w * .48f);
     fillRR(x + pad, y + h - 10 * s - 15 * s, pw, 15 * s, 5 * s, hx(0x0F172A, .7f));
-    text(pk, x + pad + 5 * s, y + h - 10 * s - 7.5f * s, F(9), hx(0xBFDBFE), 1, 0, pw - 8 * s);
+    text(pk, x + pad + 5 * s, y + h - 10 * s - 7.5f * s, F(9.4f), hx(0xBFDBFE), 1, 0, pw - 8 * s);
     float gw = std::min(62 * s, w * .30f), gh2 = gw * .82f; trendIcon(x + w - pad - gw, y + h - pad - gh2 - 1 * s, gw, gh2, t, hx(0x93C5FD));
 }
 
 static void drawPart2KeystrokesCard(float bx, float y, float wb, float h, float t, float s) {
     auto F = [&](float px) { return FS(px); };
     float pad = 11 * s;
-    tintCard(bx, y, wb, h, 15 * s, hx(0x5B2133, .62f), hx(0x26101B, .78f), hx(0xF43F5E, .42f));
-    text("KEYSTROKES", bx + pad, y + 15 * s, F(9.2f), hx(0xF1D5DA), 0, 0, wb * .5f);
-    std::string kp = fmt("%d/m", (int)std::lround(cur.kpm)); float kw = std::min(textW(kp, F(9), 1) + 10 * s, wb * .4f);
+    tintCard(bx, y, wb, h, 15 * s, hx(0x4A1828, .94f), hx(0x1D0B12, .97f), hx(0xF43F5E, .68f));
+    text("KEYSTROKES", bx + pad, y + 15 * s, F(9.8f), hx(0xF1D5DA), 0, 0, wb * .5f);
+    std::string kp = fmt("%d/m", (int)std::lround(cur.kpm)); float kw = std::min(textW(kp, F(9.5f), 1) + 10 * s, wb * .4f);
     fillRR(bx + wb - pad - kw, y + 15 * s - 7 * s, kw, 14 * s, 4 * s, hx(0x7F2A3C, .55f));
-    text(kp, bx + wb - pad - kw / 2, y + 15 * s, F(9), hx(0xF87171), 1, 1, kw - 6 * s);
-    text(fmt("%d", (int)std::lround(cur.ks)), bx + pad, y + 42 * s, F(24), hx(0xF87171), 1, 0, wb * .55f);
-    text(fmt("%d%% Clean hits", (int)std::lround(cur.clean)), bx + pad, y + h - 12 * s, F(9.2f), hx(0xE2B4BA), 1, 0, wb * .55f);
-    float gw = std::min(56 * s, wb * .3f), gh2 = gw * .62f; keysIcon(bx + wb - pad - gw, y + h - pad - gh2, gw, gh2, t);
+    text(kp, bx + wb - pad - kw / 2, y + 15 * s, F(9.5f), hx(0xF87171), 1, 1, kw - 6 * s);
+    bool tight = h < 80 * s;   // phone's shorter full-width Keystrokes card
+    float numPx = tight ? clampf((h / s) * 0.34f, 20.f, 24.f) : 24.f;
+    text(fmt("%d", (int)std::lround(cur.ks)), bx + pad, tight ? y + h * 0.56f : y + 42 * s, F(numPx), hx(0xF87171), 1, 0, wb * .55f);
+    text(fmt("%d%% Clean hits", (int)std::lround(cur.clean)), bx + pad, tight ? y + h - 9.5f * s : y + h - 12 * s, F(9.0f), hx(0xE2B4BA), 1, 0, wb * .62f);
+    float gw = std::min(56 * s, wb * .3f), gh2 = tight ? std::max(16 * s, std::min(gw * .62f, h - 36 * s)) : gw * .62f;
+    keysIcon(bx + wb - pad - gw, y + h - pad - gh2, gw, gh2, t);
 }
 
-static void drawPart2AccuracyCard(float bx, float y, float wc, float h, float t, float s, bool wideCard = false) {
+static void drawPart2AccuracyCard(float bx, float y, float wc, float h, float t, float s, bool wideCard = false, bool compactHalf = false) {
     auto F = [&](float px) { return FS(px); };
     float pad = 11 * s;
-    tintCard(bx, y, wc, h, 15 * s, hx(0x164E43, .62f), hx(0x0B2524, .78f), hx(0x34D399, .42f));
-    float dim = std::min(h - 14 * s, 66 * s), cx = bx + wc - pad - dim / 2 - 3 * s, cy = y + h / 2, rc = dim * .38f, th = dim * .11f;
+    tintCard(bx, y, wc, h, 15 * s, hx(0x103D35, .94f), hx(0x081C1B, .97f), hx(0x34D399, .68f));
+    float dim = compactHalf ? std::min(h - 18 * s, 54 * s) : std::min(h - 14 * s, 66 * s);
+    float cx = compactHalf ? (bx + wc - pad - dim * .585f) : (bx + wc - pad - dim / 2 - 3 * s);
+    float cy = y + h / 2, rc = dim * .38f, th = dim * .11f;
     Col mint = hx(0x6EE7B7), mintL = hx(0xD1FAE5);
     for (int i = 0; i < 28; i++) { float a = i * 2 * PI / 28 + t * .35f; line(cx + std::cos(a) * (rc + th * 1.2f), cy + std::sin(a) * (rc + th * 1.2f), cx + std::cos(a) * (rc + th * 1.9f), cy + std::sin(a) * (rc + th * 1.9f), 1.2f * s, A(mintL, i % 4 == 0 ? .7f : .28f), false); }
     annulus(cx, cy, rc - th / 2, rc + th / 2, 0, 2 * PI, [](float) { return hx(0x0B2524, .55f); });
@@ -1888,13 +2280,23 @@ static void drawPart2AccuracyCard(float bx, float y, float wc, float h, float t,
     ringC(cx, cy, dim * .2f, 1.3f * s, A(WHITE, .85f)); ringC(cx, cy, dim * (.08f + .05f * tp_), 1.2f * s, A(mint, .9f)); circle(cx, cy, 1.8f * s, WHITE);
     line(cx - dim * .27f, cy, cx - dim * .13f, cy, 1.2f * s, A(WHITE, .8f), false); line(cx + dim * .13f, cy, cx + dim * .27f, cy, 1.2f * s, A(WHITE, .8f), false);
     line(cx, cy - dim * .27f, cx, cy - dim * .13f, 1.2f * s, A(WHITE, .8f), false); line(cx, cy + dim * .13f, cx, cy + dim * .27f, 1.2f * s, A(WHITE, .8f), false);
-    float txx = bx + pad, mw = cx - dim / 2 - 10 * s - txx;
+    float txx = bx + pad, mw = cx - dim * (compactHalf ? .585f : .5f) - 10 * s - txx;
     if (wideCard) {
-        text("ACCURACY", txx, y + 16 * s, F(9.4f), hx(0xB7E4D3), 0, 0, mw);
+        text("ACCURACY", txx, y + 16 * s, F(9.8f), hx(0xB7E4D3), 0, 0, mw);
         text(fmt("%d%%", (int)std::lround(cur.acc)), txx, y + h * .52f, F(28), mint, 1, 0, mw);
-        text(fmt("Consistency %d%%  |  Error %.1f%%", (int)std::lround(cur.cons), cur.err), txx, y + h - 13 * s, F(9.2f), hx(0xA7F3D0, .85f), 0, 0, mw);
+        text(fmt("Consistency %d%%  |  Error %.1f%%", (int)std::lround(cur.cons), cur.err), txx, y + h - 13 * s, F(9.6f), hx(0xA7F3D0, .85f), 0, 0, mw);
+    } else if (compactHalf) {
+        text("ACCURACY", txx, y + 15 * s, F(9.8f), hx(0xB7E4D3), 0, 0, mw);
+        text(fmt("%d%%", (int)std::lround(cur.acc)), txx, y + std::min(41 * s, h * 0.50f), F(28), mint, 1, 0, mw);
+        std::string sub = fmt("Cons %d%%", (int)std::lround(cur.cons));
+        float sw = std::min(textW(sub, F(9.8f), 1) + 10 * s, mw);
+        if (sw > 22 * s) {
+            fillRR(txx, y + h - 10 * s - 15 * s, sw, 15 * s, 5 * s, hx(0x0B2524, .70f));
+            text(sub, txx + 5 * s, y + h - 10 * s - 7.5f * s, F(9.8f), hx(0xA7F3D0), 1, 0, sw - 8 * s);
+        }
     } else {
-        text("ACCURACY", txx, y + h * .70f, F(9.2f), hx(0xB7E4D3), 0, 0, mw);
+        const char* accLbl = (mw >= textW("ACCURACY", F(9.0f), 0)) ? "ACCURACY" : "ACC.";
+        text(accLbl, txx, y + h * .70f, F(9.0f), hx(0xB7E4D3), 0, 0, mw);
         text(fmt("%d%%", (int)std::lround(cur.acc)), txx, y + h * .40f, F(26), mint, 1, 0, mw);
     }
 }
@@ -1905,29 +2307,29 @@ static float drawPart2CurveCard(float x, float y, float w, float chartH, float s
     glassPanel(x, y, w, cardH, 15 * s, hx(0x38BDF8), 0.f);
     text("WPM & Accuracy Curve", x + p, y + 18 * s, F(12), WHITE, 0, 0, w * .52f);
     float lx = x + w - p;
-    float aw = textW("Accuracy", F(9.5f), 1); text("Accuracy", lx, y + 18 * s, F(9.5f), hx(0xB6C6DA), 1, 2);
+    float aw = textW("Accuracy", F(10.6f), 1); text("Accuracy", lx, y + 18 * s, F(10.6f), hx(0xB6C6DA), 1, 2);
     fillRR(lx - aw - 14 * s, y + 18 * s - 1.5f * s, 9 * s, 3 * s, 1.5f * s, hx(0x6EE7B7));
-    float lx2 = lx - aw - 14 * s - 12 * s, ww = textW("WPM", F(9.5f), 1); text("WPM", lx2, y + 18 * s, F(9.5f), hx(0xB6C6DA), 1, 2);
+    float lx2 = lx - aw - 14 * s - 12 * s, ww = textW("WPM", F(10.6f), 1); text("WPM", lx2, y + 18 * s, F(10.6f), hx(0xB6C6DA), 1, 2);
     fillRR(lx2 - ww - 14 * s, y + 18 * s - 1.5f * s, 9 * s, 3 * s, 1.5f * s, hx(0x38BDF8));
 
     float cx = x + p, cy = y + 32 * s, cw = w - 2 * p;
-    fillRRGrad(cx, cy, cw, chartH, 9 * s, hx(0x060B18, .55f), hx(0x0A1426, .55f)); strokeRR(cx, cy, cw, chartH, 9 * s, 1, A(WHITE, .10f));
+    fillRRGrad(cx, cy, cw, chartH, 9 * s, hx(0x050914, .92f), hx(0x091122, .92f)); strokeRR(cx, cy, cw, chartH, 9 * s, 1.2f, A(WHITE, .16f));
     float ip = 8 * s, ix0 = cx + ip, iw = cw - 2 * ip, iy0 = cy + ip, ih0 = chartH - 2 * ip;
     auto MX = [&](float X) { return ix0 + X / 600.f * iw; };
     auto MY = [&](float Y) { return iy0 + Y / 96.f * ih0; };
-    for (float gy : {0.f, 24.f, 48.f, 72.f, 96.f}) line(ix0, MY(gy), ix0 + iw, MY(gy), 1.f, hx(0xFFFFFF, .07f), false);
-    for (int k = 0; k <= 6; k++) line(MX(k * 100.f), iy0, MX(k * 100.f), iy0 + ih0, 1.f, hx(0xFFFFFF, .05f), false);
+    for (float gy : {0.f, 24.f, 48.f, 72.f, 96.f}) line(ix0, MY(gy), ix0 + iw, MY(gy), 1.f, hx(0xFFFFFF, .11f), false);
+    for (int k = 0; k <= 6; k++) line(MX(k * 100.f), iy0, MX(k * 100.f), iy0 + ih0, 1.f, hx(0xFFFFFF, .08f), false);
     static std::vector<P2> wp, ap; wp.clear(); ap.clear();
     for (int i = 0; i < 8; i++) { wp.push_back({MX(CURVE_X[i]), MY(curY[i])}); ap.push_back({MX(CURVE_X[i]), MY(accCurveY[i])}); }
     {
         static std::vector<SDL_Vertex> v; static std::vector<int> id; v.clear(); id.clear(); float bot = iy0 + ih0, top = MY(10);
-        for (int i = 0; i < 8; i++) { float a = .15f * clampf(1.f - (wp[i].y - top) / (bot - top) * .9f, 0, 1); v.push_back(vtx(wp[i].x, wp[i].y, hx(0x38BDF8, a))); v.push_back(vtx(wp[i].x, bot, hx(0x38BDF8, 0))); }
+        for (int i = 0; i < 8; i++) { float a = .22f * clampf(1.f - (wp[i].y - top) / (bot - top) * .9f, 0, 1); v.push_back(vtx(wp[i].x, wp[i].y, hx(0x38BDF8, a))); v.push_back(vtx(wp[i].x, bot, hx(0x38BDF8, 0))); }
         for (int i = 0; i < 7; i++) { int b = 2 * i; tri(id, b, b + 1, b + 2); tri(id, b + 1, b + 3, b + 2); }
         geom(v, id);
     }
     float prog = easeExpo(curveClock / 0.85f);
-    polyline(ap, 1.8f * s, hx(0x6EE7B7, .75f), prog);
-    polyline(wp, 2.2f * s, hx(0x38BDF8, .85f), prog);
+    polyline(ap, 2.2f * s, hx(0x34D399, .95f), prog);
+    polyline(wp, 2.6f * s, hx(0x38BDF8, 1.0f), prog);
     const int mk[3] = {2, 4, 6}; Col mc[3] = {hx(0x38BDF8), hx(0x38BDF8), hx(0x7DD3FC)}; float mr[3] = {3.0f, 3.0f, 3.8f};
     for (int i = 0; i < 3; i++) { circle(wp[mk[i]].x, wp[mk[i]].y, mr[i] * s, mc[i]); circle(wp[mk[i]].x, wp[mk[i]].y, (mr[i] - 1.8f) * s, hx(0x071328)); }
 
@@ -1936,7 +2338,9 @@ static float drawPart2CurveCard(float x, float y, float w, float chartH, float s
     std::string vl[3] = {fmt("%.1f", cur.gross), fmt("%d%%", (int)std::lround(cur.cons)), fmt("%.1f%%", cur.err)}; Col vc[3] = {WHITE, hx(0x6EE7B7), hx(0xF87171)};
     for (int i = 0; i < 3; i++) {
         float bx = cx + i * (sw + 6 * s); fillRR(bx, ry, sw, sh, 6 * s, hx(0xFFFFFF, .06f)); fillRR(bx + 3 * s, ry + 5 * s, 2 * s, sh - 10 * s, 1 * s, vc[i]);
-        float vw = text(vl[i], bx + sw - 7 * s, ry + sh / 2, F(9), vc[i], 1, 2, sw * .5f); text(lb[i], bx + 9 * s, ry + sh / 2, F(9), hx(0xB6C6DA), 1, 0, sw - vw - 20 * s);
+        float vw = text(vl[i], bx + sw - 7 * s, ry + sh / 2, F(10.f), vc[i], 1, 2, sw * .5f);
+        const char* lblTxt = (i == 2 && sw - vw - 20 * s < textW(lb[i], F(10.f)) - 2 * s) ? "Errors" : lb[i];
+        text(lblTxt, bx + 9 * s, ry + sh / 2, F(10.f), hx(0xB6C6DA), 1, 0, sw - vw - 20 * s);
     }
     return cardH;
 }
@@ -1975,10 +2379,11 @@ static float drawPart2KeymapDeck(float x, float y, float w, float keyH, float dt
         metric("Miss: ", "--", hx(0x94A3B8)); metric("WPM: ", "--", hx(0x94A3B8)); metric("Acc: ", "--", hx(0x94A3B8));
     }
     float ktMax = rx - (bdx + bdw + 10 * s);
-    if (ktMax >= 36 * s) text("Key Telemetry", bdx + bdw + 8 * s, iy + ih / 2, F(9.5f), hx(0xB6B9E6), 1, 0, ktMax);
+    const char* ktTxt = (ktMax >= textW("Key Telemetry", F(10.2f), 1) + 2 * s) ? "Key Telemetry" : "Telemetry";
+    if (ktMax >= 36 * s) text(ktTxt, bdx + bdw + 8 * s, iy + ih / 2, F(10.2f), hx(0xB6B9E6), 1, 0, ktMax);
 
     float chY = y + 78 * s, kg = 3 * s, chH = 4 * keyH + 3 * kg + 10 * s, chX = x + p, chW = w - 2 * p;
-    fillRRGrad(chX, chY, chW, chH, 10 * s, hx(0x0B101E, .85f), hx(0x0B101E, .85f)); strokeRR(chX, chY, chW, chH, 10 * s, 1.2f, hx(0x334155, .85f));
+    fillRRGrad(chX, chY, chW, chH, 10 * s, hx(0x070B16, .96f), hx(0x070B16, .96f)); strokeRR(chX, chY, chW, chH, 10 * s, 1.35f, hx(0x475A80, .85f));
     float rowW = chW - 10 * s;
     for (int r = 0; r < KeymapHeatmap::NUM_ROWS; r++) {
         const auto& row = KeymapHeatmap::rowLayout(lang, shIdx, r);
@@ -2022,8 +2427,8 @@ static float drawPart3HeaderAndGoal(float x, float y, float w, float t, float s)
     shadow(x, y, w, sh_, 10 * s, .5f); gcard(x, y, w, sh_, 10 * s, hx(0x182235, .85f), hx(0x0F172A, .9f), hx(0x334155), 1.2f);
     float lw0 = text("Daily goal", x + 12 * s, y + sh_ / 2, F(10), WHITE);
     int dgMin = gLiveHS.todayMin;
-    std::string gt = fmt("%d / %d min", dgMin, gLiveHS.goalMin); float gtw = textW(gt, F(9.5f), 1);
-    text(gt, x + w - 12 * s, y + sh_ / 2, F(9.5f), hx(0xE2E8F0), 1, 2);
+    std::string gt = fmt("%d / %d min", dgMin, gLiveHS.goalMin); float gtw = textW(gt, F(10.5f), 1);
+    text(gt, x + w - 12 * s, y + sh_ / 2, F(10.5f), hx(0xE2E8F0), 1, 2);
     float bx0 = x + 12 * s + lw0 + 12 * s, bx1 = x + w - 12 * s - gtw - 12 * s, bw = std::max(10.f, bx1 - bx0), bh2 = 8 * s, by2 = y + sh_ / 2 - bh2 / 2;
     fillRR(bx0, by2, bw, bh2, bh2 / 2, hx(0xFFFFFF, .12f));
     float goalFrac = clampf((float)dgMin / std::max(1, gLiveHS.goalMin), 0.f, 1.f);
@@ -2037,27 +2442,27 @@ static void drawPart3HeroCards(float x3, float y, float w3, float heroH, float g
     float cw3 = (w3 - 2 * g8) / 3.f; int stk = gLiveHS.streakDays;
     {
         float x = x3, h_ = hv(ID_VIEWALL); statGlass(x, y, cw3, heroH, 16 * s, h_);
-        text("STREAK", x + cw3 / 2, y + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1);
+        text("STREAK", x + cw3 / 2, y + 14 * s, F(10.5f), hx(0xE2E8F0), 0, 1);
         iconFlame(x + cw3 / 2, y + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xF87171));
         text(fmt("%d Days", stk), x + cw3 / 2, y + heroH * .68f, F(17), WHITE, 0, 1, cw3 - 8 * s);
-        text("View All", x + cw3 / 2, y + heroH - 12 * s, F(9.4f), mixc(hx(0xB4C0D6), WHITE, h_), 0, 1, cw3 - 8 * s);
+        text("View All", x + cw3 / 2, y + heroH - 12 * s, F(10.5f), mixc(hx(0xB4C0D6), WHITE, h_), 0, 1, cw3 - 8 * s);
         addHit(ID_VIEWALL, x, y, cw3, heroH);
     }
     {
         float x = x3 + cw3 + g8, lift = -1.5f * s * hv(ID_HOURS), yy = y + lift;
         statGlass(x, yy, cw3, heroH, 16 * s, hv(ID_HOURS));
-        text("TOTAL HOURS", x + cw3 / 2, yy + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1, cw3 - 8 * s);
+        text("TOTAL HOURS", x + cw3 / 2, yy + 14 * s, F(10.5f), hx(0xE2E8F0), 0, 1, cw3 - 8 * s);
         iconClock(x + cw3 / 2, yy + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xE2E8F0));
         text(fmt("%.1fh", gLiveHS.totalHours), x + cw3 / 2, yy + heroH * .68f, F(17), WHITE, 0, 1, cw3 - 8 * s);
-        text("Practiced", x + cw3 / 2, yy + heroH - 12 * s, F(9.4f), hx(0xB4C0D6), 0, 1, cw3 - 8 * s); addHit(ID_HOURS, x, y, cw3, heroH);
+        text("Practiced", x + cw3 / 2, yy + heroH - 12 * s, F(10.5f), hx(0xB4C0D6), 0, 1, cw3 - 8 * s); addHit(ID_HOURS, x, y, cw3, heroH);
     }
     {
         float x = x3 + 2 * (cw3 + g8), lift = -2.f * s * hv(ID_TESTS), yy = y + lift;
         statGlass(x, yy, cw3, heroH, 16 * s, hv(ID_TESTS));
-        text("TESTS", x + cw3 / 2, yy + 14 * s, F(9.4f), hx(0xE2E8F0), 0, 1);
+        text("TESTS", x + cw3 / 2, yy + 14 * s, F(10.5f), hx(0xE2E8F0), 0, 1);
         iconChecklist(x + cw3 / 2, yy + heroH * .40f, std::min(14 * s, cw3 * .11f), hx(0xE2E8F0));
         text(fmt("%zu", TestHistoryPage::Embed::records().size()), x + cw3 / 2, yy + heroH * .68f, F(17), WHITE, 0, 1);
-        text("Tests", x + cw3 / 2, yy + heroH - 12 * s, F(9.4f), hx(0xB4C0D6), 0, 1);
+        text("Tests", x + cw3 / 2, yy + heroH - 12 * s, F(10.5f), hx(0xB4C0D6), 0, 1);
         addHit(ID_TESTS, x, y, cw3, heroH);
     }
 }
@@ -2066,7 +2471,7 @@ static void drawPart3ProgressGraph(float x3, float y, float w3, float chartH3, f
     auto F = [&](float px) { return FS(px); };
     glassPanel(x3, y, w3, chartH3, 15 * s, hx(0x94A3B8), 0.f);
     float px_ = 11 * s, py_ = 9 * s;
-    text("Progress Graph", x3 + px_, y + py_ + 8 * s, F(11.5f), WHITE, 0, 0, w3 * .55f); text("Last 20 sessions", x3 + w3 - px_, y + py_ + 8 * s, F(9.5f), TXT2, 0, 2);
+    text("Progress Graph", x3 + px_, y + py_ + 8 * s, F(11.5f), WHITE, 0, 0, w3 * .55f); text("Last 20 sessions", x3 + w3 - px_, y + py_ + 8 * s, F(10.4f), TXT2, 0, 2);
     float wTop = y + py_ + 16 * s + 6 * s, wBot = y + chartH3 - py_, innerW = w3 - 2 * px_, cg = 2.5f * s;
     float colW = (innerW - 19 * cg) / 20.f, barMaxH = (wBot - wTop) - 11 * s - 4 * s, base = wBot - 11 * s - 2 * s;
     fillRect(x3 + px_, wBot, innerW, 1, hx(0xFFFFFF, .10f));
@@ -2078,11 +2483,11 @@ static void drawPart3ProgressGraph(float x3, float y, float w3, float chartH3, f
         float cx = x3 + px_ + i * (colW + cg), grow = easeExpo((barAnimClock - i * .015f) / .4f), hvv = hv(ID_BAR + i), bw = std::min(7.5f * s, colW * .7f), bx = cx + (colW - bw) / 2;
         float bh = std::max((float)wv / (float)maxBar * barMaxH * grow, wv == 0 ? 6 * s * grow : 0.f), by = base - bh - 2 * s * hvv;
         if (bh > .5f) {
-            if (wv == 0) fillRR(bx, by, bw, bh, bw / 2, hx(0xFFFFFF, .10f));
-            else fillRRGrad(bx, by, bw, bh, 2.5f * s, mixc(hx(0xCBD5E1), hx(0x38BDF8), hvv), mixc(hx(0x94A3B8), hx(0x0284C7), hvv));
+            if (wv == 0) fillRR(bx, by, bw, bh, bw / 2, hx(0xFFFFFF, .16f));
+            else fillRRGrad(bx, by, bw, bh, 2.5f * s, mixc(hx(0x38BDF8), hx(0x7DD3FC), hvv), mixc(hx(0x2563EB), hx(0x0284C7), hvv));
         }
         bool showLbl = (colW >= 18 * s) || (i % 2 == 0) || (i == 19) || (hoverId == ID_BAR + i);
-        if (showLbl) text(fmt("%d", wv), cx + colW / 2, wBot - 5 * s, (wv >= 100) ? F(6.8f) : F(8.0f), wv ? hx(0xCBD5E1) : hx(0x94A3B8, .6f), 1, 1, colW * (colW >= 18 * s ? 1.f : 1.9f));
+        if (showLbl) text(fmt("%d", wv), cx + colW / 2, wBot - 5 * s, (wv >= 100) ? F(6.8f) : F(8.0f), wv ? hx(0xF1F5F9) : hx(0x94A3B8, .75f), 1, 1, colW * (colW >= 18 * s ? 1.f : 1.9f));
         addHit(ID_BAR + i, cx, wTop, colW, wBot - wTop); if (hoverId == ID_BAR + i) hoverBar = i;
     }
     if (hoverBar >= 0) {
@@ -2093,7 +2498,12 @@ static void drawPart3ProgressGraph(float x3, float y, float w3, float chartH3, f
     }
 }
 
-static float drawPart3RecentTests(float x3, float y, float w3, float cardH, int maxShow, float s) {
+static std::string dateOnlyStr(const std::string& s) {
+    size_t sp = s.find(' ');
+    return sp == std::string::npos ? s : s.substr(0, sp);
+}
+
+static float drawPart3RecentTests(float x3, float y, float w3, float cardH, int maxShow, float s, bool phoneLayout = false) {
     auto F = [&](float px) { return FS(px); };
     text("Recent Tests", x3, y + 9 * s, F(12), WHITE);
     float vaw = textW("View All >", F(10)), vh = hv(ID_RECALL);
@@ -2104,45 +2514,54 @@ static float drawPart3RecentTests(float x3, float y, float w3, float cardH, int 
     if (recentCount == 0) {
         float emptyH = std::max(cardH * 2.2f, 120 * s);
         const Shape& sh = shapeRR(x3, y, w3, emptyH, 14 * s); CardStyle st;
-        st.top = hx(0x16263A, .76f); st.bot = hx(0x0E1B2B, .82f); st.border = hx(0x38BDF8, .20f); st.hot = hx(0x38BDF8, .20f);
-        st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.2f; st.gloss = .04f; st.hairline = false;
+        st.top = hx(0x111D33, .95f); st.bot = hx(0x0A1222, .97f); st.border = hx(0x38BDF8, .42f); st.hot = hx(0x38BDF8, .55f);
+        st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.35f; st.gloss = .05f; st.hairline = false;
         drawCard(sh, st, 0.0f, 0.0f);
         text("No tests recorded yet", x3 + w3 / 2, y + emptyH * .42f, F(12.5f), WHITE, 0, 1, w3 - 24 * s);
         text("Finish any Typing Test, Exam, or Sprint to view reviews & progress", x3 + w3 / 2, y + emptyH * .62f, F(9.2f), TXT2, 0, 1, w3 - 24 * s);
         return y + emptyH;
     }
+    // Phone cards may be a bit shorter to fit without scrolling, so compress their internal rows proportionally.
+    const float r1Off = phoneLayout ? std::min(21 * s, cardH * .26f) : 21 * s;
+    const float divOff = phoneLayout ? std::min(39 * s, cardH * .48f) : 39 * s;
+    const float lblOff = phoneLayout ? std::min(49 * s, cardH * .61f) : 49 * s;
+    const float valOff = phoneLayout ? std::min(62 * s, cardH * .77f) : 62 * s;
     for (int i = 0; i < recentCount; i++) {
         const auto& rec = recs[i];
         float hvv = hv(ID_REVIEW + i);
         {   const Shape& sh = shapeRR(x3, y, w3, cardH, 14 * s); CardStyle st;
-            st.top = hx(0x16263A, .82f); st.bot = hx(0x0E1B2B, .86f); st.border = hx(0x38BDF8, .22f); st.hot = hx(0x38BDF8, .22f);
-            st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.2f; st.gloss = .04f; st.hairline = false;
+            st.top = phoneLayout ? hx(0x172640, 1.f) : hx(0x111D33, .95f);
+            st.bot = phoneLayout ? hx(0x101A2E, 1.f) : hx(0x0A1222, .97f);
+            st.border = hx(0x38BDF8, .45f); st.hot = hx(0x38BDF8, .65f);
+            st.ambient = hx(0, 0); st.ambK = 0.0f; st.flatBorder = true; st.bw = 1.35f; st.gloss = phoneLayout ? 0.f : .05f; st.hairline = false;
             drawCard(sh, st, 0.0f, 0.0f); }
-        float r1 = y + 21 * s, rbw = textW("Review >", F(9.5f)) + 20 * s, rbh = 22 * s, rbx = x3 + w3 - 12 * s - rbw, rby = r1 - rbh / 2;
-        text(rec.mode, x3 + 14 * s, r1, F(13.5f), WHITE, 0, 0, rbx - x3 - 24 * s);
+        float r1 = y + r1Off, rbw = textW("Review >", F(10.5f)) + 20 * s, rbh = 22 * s, rbx = x3 + w3 - 12 * s - rbw, rby = r1 - rbh / 2;
+        text(rec.mode, x3 + 14 * s, r1, F(phoneLayout ? 12.0f : 13.5f), WHITE, phoneLayout ? 2 : 0, 0, rbx - x3 - 24 * s);
         if (hvv > .02f) glowRR(rbx, rby, rbw, rbh, rbh / 2, hx(0x38BDF8), 5 * s, .22f * hvv);
         fillRRGrad(rbx, rby, rbw, rbh, rbh / 2,
                    mixc(hx(0x0D3449, .94f), hx(0x155E75, .98f), hvv),
                    mixc(hx(0x0A2637, .94f), hx(0x0C4A6E, .98f), hvv));
         strokeRR(rbx, rby, rbw, rbh, rbh / 2, 1.1f * s, mixc(hx(0x38BDF8, .62f), hx(0x7DD3FC, .95f), hvv));
-        text("Review >", rbx + rbw / 2, rby + rbh / 2, F(9.5f), mixc(hx(0xBAE6FD), WHITE, hvv * .75f), 0, 1);
-        line(x3 + 14 * s, y + 39 * s, x3 + w3 - 14 * s, y + 39 * s, 1.f, hx(0xFFFFFF, .12f), false);
+        text("Review >", rbx + rbw / 2, rby + rbh / 2, F(10.5f), mixc(hx(0xBAE6FD), WHITE, hvv * .75f), 0, 1);
+        line(x3 + 14 * s, y + divOff, x3 + w3 - 14 * s, y + divOff, 1.f, hx(0xFFFFFF, .12f), false);
         const float innerW = w3 - 28 * s;
         const float colFrac[4] = {0.18f, 0.25f, 0.23f, 0.34f};
         const char* lbl[4] = {"WPM", "ACCURACY", "DURATION", "DATE"};
         float cx = x3 + 14 * s;
         for (int c = 0; c < 4; c++) {
             float cw = innerW * colFrac[c];
-            text(lbl[c], cx, y + 49 * s, F(8.4f), TXT2, 0, 0, cw - 3 * s);
-            if (c == 0) text(rec.wpm, cx, y + 62 * s, F(11.5f), hx(0x7DD3FC), 1, 0, cw - 4 * s);
+            text(lbl[c], cx, y + lblOff, F(9.8f), TXT2, 0, 0, cw - 3 * s);
+            if (c == 0) text(rec.wpm, cx, y + valOff, F(11.5f), hx(0x7DD3FC), 1, 0, cw - 4 * s);
             else if (c == 1) {
                 Col ac2 = rec.acc >= 90 ? hx(0x34D399) : rec.acc >= 85 ? hx(0x38BDF8) : hx(0xF0A868);
-                text(fmt("%d%%", rec.acc), cx, y + 62 * s, F(11.5f), ac2, 1, 0, cw - 4 * s);
-            } else text(c == 2 ? rec.dur : rec.date, cx, y + 62 * s, F(11.5f), WHITE, 1, 0, cw - 2 * s);
+                text(fmt("%d%%", rec.acc), cx, y + valOff, F(11.5f), ac2, 1, 0, cw - 4 * s);
+            } else text(c == 2 ? rec.dur : (phoneLayout ? dateOnlyStr(rec.date) : rec.date), cx, y + valOff, F(11.5f), WHITE, 1, 0, cw - 2 * s);
             cx += cw;
         }
         addHit(ID_REVIEW + i, rbx, rby, rbw, rbh);
-        y += cardH + 6 * s;
+        float cardBottom = y + cardH;
+        y = cardBottom + 6 * s;
+        if (i == recentCount - 1) return cardBottom;
     }
     return y;
 }
@@ -2151,12 +2570,12 @@ static void drawPhoneBottomNav(float navX, float navY, float navW, float navH, f
     auto F = [&](float px) { return FS(px); };
     const Shape& barSh = shapeRR(navX, navY, navW, navH, 22 * s);
     CardStyle bst;
-    bst.top = hx(0x162036, .94f); bst.bot = hx(0x0B1020, .97f);
-    bst.border = hx(0xFFFFFF, .16f); bst.hot = hx(0xFFFFFF, .28f);
-    bst.ambient = hx(0x38BDF8); bst.ambK = .06f; bst.bw = 1.2f; bst.gloss = .06f; bst.hairline = true;
+    bst.top = hx(0x131D36, .97f); bst.bot = hx(0x070B18, .99f);
+    bst.border = hx(0x526EA6, .58f); bst.hot = hx(0x93C5FD, .75f);
+    bst.ambient = hx(0x38BDF8); bst.ambK = .10f; bst.bw = 1.35f; bst.gloss = .075f; bst.hairline = true;
     drawCard(barSh, bst, 0.f, 0.f);
 
-    const float pad = 6 * s;
+    const float pad = 5.5f * s;
     const float slotW = (navW - 2 * pad) / 3.f;
     const float pillH = navH - 2 * pad;
     const float pillX = navX + pad + gPhoneTabAnim * slotW;
@@ -2167,35 +2586,43 @@ static void drawPhoneBottomNav(float navX, float navY, float navW, float navH, f
     int i1 = std::clamp(i0 + 1, 0, 2);
     Col activeCol = mixc(tabAccent[i0], tabAccent[i1], gPhoneTabAnim - i0);
 
-    const Shape& pillSh = shapeRR(pillX, pillY, slotW, pillH, 16 * s);
-    shapeGlow(pillSh, 12 * s, activeCol, .20f, 0.f);
-    sFillV(pillSh, A(activeCol, .22f), A(mixc(activeCol, hx(0x0F172A), .65f), .28f));
-    sStroke(pillSh, 1.1f * s, A(activeCol, .52f));
+    const Shape& pillSh = shapeRR(pillX, pillY, slotW, pillH, pillH * .46f);
+    shapeGlow(pillSh, 14 * s, activeCol, .24f, 0.f);
+    sFillV(pillSh, A(activeCol, .24f), A(mixc(activeCol, hx(0x0B1020), .56f), .34f));
+    {   // top gloss clipped strictly to the pill silhouette
+        Shape gl = shapeClipRect(pillSh, pillX - 1, pillY - 1, pillX + slotW + 1, pillY + pillH * .56f);
+        if (gl.cnt >= 3) shapeFill(gl, linG(0, pillY, 0, pillY + pillH * .56f, A(WHITE, .12f), A(WHITE, 0)), false);
+    }
+    sStroke(pillSh, 1.25f * s, A(activeCol, .62f));
 
     static const char* kLabels[3] = {"Home", "Analysis", "History"};
     for (int i = 0; i < 3; i++) {
         float sx = navX + pad + i * slotW, scx = sx + slotW * 0.5f;
         float wgt = clampf(1.f - std::fabs(gPhoneTabAnim - (float)i), 0.f, 1.f);
         float hvv = hv(ID_NAV_TAB + i);
-        Col col = mixc(hx(0x94A3B8), WHITE, std::max(wgt, hvv * .45f));
-        Col icoCol = mixc(hx(0x94A3B8), tabAccent[i], std::max(wgt, hvv * .4f));
-        float icx = scx, icy = navY + navH * 0.36f;
+        float act = std::max(wgt, hvv * .50f);
+        Col col = mixc(hx(0xCBD5E1), WHITE, act);
+        Col icoCol = mixc(hx(0xB8C6DC), tabAccent[i], std::max(wgt, hvv * .45f));
+        float icx = scx, icy = navY + navH * 0.375f;
+        if (act > .02f) radial(icx, icy, 21 * s, tabAccent[i], .17f * act);
 
         if (i == 0) {
-            line(icx - 7.5f * s, icy + 0.8f * s, icx, icy - 6.2f * s, 1.8f * s, icoCol);
-            line(icx, icy - 6.2f * s, icx + 7.5f * s, icy + 0.8f * s, 1.8f * s, icoCol);
-            strokeRR(icx - 5.2f * s, icy - 0.3f * s, 10.4f * s, 7.2f * s, 1.5f * s, 1.6f * s, icoCol);
-            fillRR(icx - 1.6f * s, icy + 2.8f * s, 3.2f * s, 3.8f * s, 0.8f * s, icoCol);
+            line(icx - 8.4f * s, icy + 1.0f * s, icx, icy - 6.8f * s, 2.0f * s, icoCol);
+            line(icx, icy - 6.8f * s, icx + 8.4f * s, icy + 1.0f * s, 2.0f * s, icoCol);
+            strokeRR(icx - 5.7f * s, icy - 0.2f * s, 11.4f * s, 8.2f * s, 1.8f * s, 1.8f * s, icoCol);
+            fillRR(icx - 1.8f * s, icy + 3.2f * s, 3.6f * s, 4.4f * s, 1.0f * s, icoCol);
         } else if (i == 1) {
-            fillRR(icx - 6.6f * s, icy + 1.0f * s, 3.2f * s, 5.8f * s, 1.1f * s, icoCol);
-            fillRR(icx - 1.6f * s, icy - 2.6f * s, 3.2f * s, 9.4f * s, 1.1f * s, icoCol);
-            fillRR(icx + 3.4f * s, icy - 5.8f * s, 3.2f * s, 12.6f * s, 1.1f * s, icoCol);
+            float ab = icy + 6.8f * s;
+            fillRR(icx - 7.6f * s, ab - 6.6f * s, 3.8f * s, 6.6f * s, 1.4f * s, icoCol);
+            fillRR(icx - 1.9f * s, ab - 10.8f * s, 3.8f * s, 10.8f * s, 1.4f * s, icoCol);
+            fillRR(icx + 3.8f * s, ab - 14.4f * s, 3.8f * s, 14.4f * s, 1.4f * s, icoCol);
         } else {
-            ringC(icx, icy + 0.5f * s, 6.2f * s, 1.6f * s, icoCol);
-            line(icx, icy + 0.5f * s, icx, icy - 2.8f * s, 1.5f * s, icoCol);
-            line(icx, icy + 0.5f * s, icx + 3.0f * s, icy + 2.0f * s, 1.5f * s, icoCol);
+            ringC(icx, icy + 0.5f * s, 6.8f * s, 1.9f * s, icoCol);
+            line(icx, icy + 0.5f * s, icx, icy - 3.4f * s, 1.7f * s, icoCol);
+            line(icx, icy + 0.5f * s, icx + 3.6f * s, icy + 2.4f * s, 1.7f * s, icoCol);
+            circle(icx, icy + 0.5f * s, 1.35f * s, icoCol);
         }
-        text(kLabels[i], scx, navY + navH * 0.75f, F(9.2f), col, 0, 1);
+        text(kLabels[i], scx, navY + navH * 0.735f, F(10.5f), col, 0, 1);
         addHit(ID_NAV_TAB + i, sx, navY, slotW, navH);
     }
 }
@@ -2256,11 +2683,11 @@ static void frame(float t, float dt) {
     if (gReviewEmbedded && !ReviewPage::Embed::isOpen()) gReviewEmbedded = false;
     int ow = 0, oh = 0; SDL_GetRenderOutputSize(REN, &ow, &oh); W = (float)ow; H = (float)oh;
     const bool phoneUi = isPhoneUi();
-    updateOrientationHint();
     TypingTestSetup::setSingleColumnMode(phoneUi);
     SC = phoneUi
-        ? clampf(std::min(W / 390.f, H / 760.f), 0.70f, 3.2f)
+        ? clampf(std::min(W / 390.f, H / 760.f), 0.70f, 3.8f)
         : clampf(std::min(W / 1280.f, H / 720.f), 0.45f, 4.f);
+    gUseSmallTabletTextBoost = (!phoneUi && SC < 0.96f && (W <= 1366.f || H <= 800.f));
     const float s = SC; gT = t; shapeCacheTick();
     auto F = [&](float px) { return FS(px); };
 
@@ -2285,6 +2712,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
         InstantSprint::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
         if (InstantSprint::Embed::isOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (TypingRace::Embed::isOpen()) {
@@ -2297,6 +2725,7 @@ static void frame(float t, float dt) {
             ProfilePage::Embed::setUserName(editedRaceName);
         }
         if (TypingRace::Embed::isOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (TypingTestSession::isOpen()) {
@@ -2306,6 +2735,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderClipRect(REN, nullptr);
         TypingTestSession::stepAndDraw(REN, dt, (int)W, (int)H);
         if (TypingTestSession::isOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (NotebookSession::Embed::isOpen()) {
@@ -2315,6 +2745,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderClipRect(REN, nullptr);
         NotebookSession::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
         if (NotebookSession::Embed::isOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (OnlineTestHub::isFullscreenOpen()) {
@@ -2325,6 +2756,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderScale(REN, 1.f, 1.f);
         OnlineTestHub::stepAndDrawFullscreen(REN, dt, (int)W, (int)H);
         if (OnlineTestHub::isFullscreenOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (ExamTyping::Embed::isOpen()) {
@@ -2334,11 +2766,11 @@ static void frame(float t, float dt) {
         SDL_SetRenderClipRect(REN, nullptr);
         ExamTyping::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
         if (ExamTyping::Embed::isOpen()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (ReviewPage::Embed::isOpen() && !gReviewEmbedded) {
         gWasFullscreen = true;
-        updateOrientationHint();
         SDL_SetRenderTarget(REN, nullptr);
         SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
         SDL_SetRenderClipRect(REN, nullptr);
@@ -2372,6 +2804,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderScale(REN, 1.f, 1.f);
         SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
         if (TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) return;
+        if (syncDisplayMode()) return;
     }
 
     if (gWasFullscreen) {
@@ -2430,8 +2863,7 @@ static void frame(float t, float dt) {
     for (int i = 0; i < 6; i++) { float tg2 = hoverId == ID_MODE + i ? 1.f : 0.f; modeClick[i] = std::max(0.f, modeClick[i] - dt * 1.1f); modeAct[i] = smoothTo(modeAct[i], std::max(tg2, std::min(1.5f, modeClick[i])), 12.f, dt); modeT[i] += dt * modeAct[i] * (1.f + modeClick[i]); }
     for (int i = 0; i < 2; i++) { float tg2 = hoverId == ID_SOLID + i ? 1.f : 0.f; dualClick[i] = std::max(0.f, dualClick[i] - dt * 1.1f); dualAct[i] = smoothTo(dualAct[i], std::max(tg2, std::min(1.5f, dualClick[i])), 12.f, dt); dualT[i] += dt * dualAct[i] * (1.f + dualClick[i]); }
     barAnimClock += dt; curveClock += dt;
-    toastTimer -= dt; toastShow = smoothTo(toastShow, toastTimer > 0 ? 1.f : 0.f, 14.f, dt);
-    { std::string ttToast; if (TypingTestSetup::consumeNotification(ttToast)) showToast(ttToast); }
+    { std::string ttToast; TypingTestSetup::consumeNotification(ttToast); }
 
     SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN);
     gA = 1.f;
@@ -2506,7 +2938,7 @@ static void frame(float t, float dt) {
         }
 
         // ---- Phone 3-tab Home with Bottom Navigator ----
-        const float navMargin = 14 * s, navBot = 10 * s, navH = 60 * s;
+        const float navMargin = 14 * s, navBot = 10 * s, navH = 64 * s;
         const float navX = navMargin, navW = W - 2 * navMargin, navY = H - navBot - navH;
         const float padX = 14 * s, contentTop = 10 * s, contentBot = navY - 10 * s;
         const float viewH = std::max(80.f, contentBot - contentTop);
@@ -2528,37 +2960,64 @@ static void frame(float t, float dt) {
 
         if (gPhoneTab == TAB_HOME) {
             float y = sy;
-            float hh = 62 * s;
-            drawPart1ProfileCard(x, y, w, hh, t, s);
-            y += hh + 18 * s;
-            drawPart1SectionTitle(x, y, w, s);
-            y += 14 * s;
-            float mgap = 8 * s, mh = clampf((viewH - hh - 32 * s - 118 * s - 5 * mgap - 14 * s) / 6.f, 54 * s, 74 * s);
-            float dualH = clampf(mh * 1.80f, 102 * s, 128 * s);
-            contentEnd = drawPart1ModesAndDual(x, y, w, mh, mgap, 12 * s, dualH, t, s);
+            float hh = 58 * s;
+            drawPart1ProfileCard(x, y, w, hh, t, s, true);
+            y += hh + 14 * s;
+            float mgap = 8 * s;
+            // Phone-only sizing: mode cards 10% shorter + 7% narrower and
+            // Online Test / Typing Race 10% smaller on all sides (applied on
+            // top of the previous compact phone sizing). No section heading on phone.
+            float baseMh = clampf((viewH - hh - 32 * s - 118 * s - 5 * mgap - 14 * s) / 6.f, 54 * s, 74 * s);
+            float mh = baseMh * 0.90f;
+            float baseDualH = clampf(baseMh * 1.80f, 102 * s, 128 * s);
+            float dualH = baseDualH * 0.81f;
+            float fixedEnd = y + 6 * mh + 5 * mgap + 12 * s + dualH;
+            float slack = std::max(0.f, (sy + viewH - 9 * s) - fixedEnd);
+            float extraGap = clampf(slack * 0.55f / 6.f, 0.f, 8 * s);
+            contentEnd = drawPart1ModesAndDual(x, y, w, mh, mgap + extraGap, 12 * s + extraGap, dualH, t, s, true);
         } else if (gPhoneTab == TAB_ANALYSIS) {
             float y = sy;
-            y = drawPart2HeaderAndFilter(x, y, w, t, s);
-            float mg = 8 * s, halfW = (w - mg) * 0.5f, row1H = 88 * s, row2H = 84 * s;
+            y = drawPart2HeaderAndFilter(x, y, w, t, s, true);
+            float mg = 8 * s, halfW = (w - mg) * 0.5f;
+            float maxEnd = sy + viewH - 9 * s;
+            float avail = std::max(180.f, maxEnd - y);
+            float row1H = clampf(avail * 0.125f, 78 * s, 92 * s);
+            float row2H = clampf(avail * 0.105f, 66 * s, 80 * s);
+            float rem = avail - (row1H + row2H + 3 * mg + 75 * s + 128 * s);
+            float minChartH = 54 * s, minKeyH = 16 * s;
+            float keyH = clampf(w * 0.078f, 24 * s, 32 * s);
+            if (rem - 4 * keyH < minChartH) keyH = clampf((rem - minChartH) / 4.f, minKeyH, keyH);
+            float chartH = clampf(rem - 4 * keyH, minChartH, 150 * s);
             drawPart2AvgWpmCard(x, y, halfW, row1H, t, s);
-            drawPart2KeystrokesCard(x + halfW + mg, y, halfW, row1H, t, s);
+            drawPart2AccuracyCard(x + halfW + mg, y, halfW, row1H, t, s, false, true);
             y += row1H + mg;
-            drawPart2AccuracyCard(x, y, w, row2H, t, s, true);
+            drawPart2KeystrokesCard(x, y, w, row2H, t, s);
             y += row2H + mg;
-            float chartH = 112 * s;
             y += drawPart2CurveCard(x, y, w, chartH, s) + mg;
-            float keyH = clampf(w * 0.082f, 26 * s, 36 * s);
             contentEnd = y + drawPart2KeymapDeck(x, y, w, keyH, dt, s);
         } else {
             float y = sy;
             y = drawPart3HeaderAndGoal(x, y, w, t, s);
-            float g8 = 8 * s, heroH = 108 * s;
+            float g8 = 8 * s, cardGap = 6 * s;
+            float maxEnd = sy + viewH - 9 * s;
+            float rem = std::max(120 * s, maxEnd - y);
+            float heroH = clampf(rem * 0.16f, 84 * s, 104 * s);
+            float chartH3 = clampf(rem * 0.21f, 88 * s, 136 * s);
+            float availCards = rem - (24 * s + 2 * g8) - heroH - chartH3;
+            int recentN = 4;
+            float cardH = 84 * s;
+            if (availCards >= 4 * 74 * s + 3 * cardGap) {
+                recentN = 4;
+                cardH = std::min(84 * s, (availCards - 3 * cardGap) / 4.f);
+            } else {
+                recentN = 3;
+                cardH = clampf((availCards - 2 * cardGap) / 3.f, 72 * s, 84 * s);
+            }
             drawPart3HeroCards(x, y, w, heroH, g8, s);
             y += heroH + g8;
-            float chartH3 = 136 * s;
             drawPart3ProgressGraph(x, y, w, chartH3, s);
             y += chartH3 + g8;
-            contentEnd = drawPart3RecentTests(x, y, w, 84 * s, 5, s);
+            contentEnd = drawPart3RecentTests(x, y, w, cardH, recentN, s, true);
         }
 
         gPhoneScrollMax[gPhoneTab] = std::max(0.f, (contentEnd - sy) + 8 * s - viewH);
@@ -2573,20 +3032,15 @@ static void frame(float t, float dt) {
         if (calOpen > .01f) {
             drawCalendarPopup(0.f, 0.f, std::min(W - 24 * s, 420 * s), H - 36 * s, true, s);
         }
-        if (toastShow > .01f) {
-            gA = toastShow;
-            float maxTw = std::max(80 * s, W - 24 * s);
-            float tw = std::min(textW(toastMsg, F(11.5f)) + 32 * s, maxTw), th = 30 * s, tx = (W - tw) / 2, ty = navY - 10 * s - th + (1 - toastShow) * 80 * s;
-            glowRR(tx, ty, tw, th, th / 2, CYAN, 12 * s, .5f); card(tx, ty, tw, th, th / 2, hx(0x0F0E1F), hx(0x00F2FE, .5f), 1);
-            text(toastMsg, W / 2, ty + th / 2, F(11.5f), WHITE, 0, 1, tw - 20 * s); gA = 1;
-        }
         flushGeom();
         return;
     }
 
     // ---- 3-column desktop/tablet layout ----
     float padX = 20 * s, padY = 14 * s, gap = 18 * s, g8 = 8 * s;
-    float fr = (W - 2 * padX - 2 * gap) / 3.f, w1 = fr * .72f, w2 = fr * 1.33f, w3 = fr * .95f;
+    float fr = (W - 2 * padX - 2 * gap) / 3.f;
+    const bool compactW = (W < 1200.f);
+    float w1 = fr * .72f, w2 = fr * (compactW ? 1.29f : 1.33f), w3 = fr * (compactW ? .99f : .95f);
     float x1 = padX, x2 = x1 + w1 + gap, x3 = x2 + w2 + gap, y0 = padY, Hc = H - 2 * padY;
     const float row2 = y0 + 92 * s;
 
@@ -2743,26 +3197,52 @@ static void frame(float t, float dt) {
         drawCalendarPopup(calAnchorX, calAnchorY, calAnchorW, calMaxH, false, s);
     }
 
-    // ---- toast ----
-    if (toastShow > .01f) {
-        gA = toastShow;
-        float maxTw = std::max(80 * s, W - 24 * s);
-        float tw = std::min(textW(toastMsg, F(12)) + 36 * s, maxTw), th = 32 * s, tx = (W - tw) / 2, ty = H - 14 * s - th + (1 - toastShow) * 80 * s;
-        glowRR(tx, ty, tw, th, th / 2, CYAN, 12 * s, .5f); card(tx, ty, tw, th, th / 2, hx(0x0F0E1F), hx(0x00F2FE, .5f), 1);
-        text(toastMsg, W / 2, ty + th / 2, F(12), WHITE, 0, 1, tw - 22 * s); gA = 1;
-    }
     flushGeom();
+}
+
+static void resetAllRenderAssets() {
+    cardCacheClear();
+    if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
+    if (gamePanelTex) { SDL_DestroyTexture(gamePanelTex); gamePanelTex = nullptr; }
+    if (midPanelTex) { SDL_DestroyTexture(midPanelTex); midPanelTex = nullptr; }
+    if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
+    TypingArcade::Embed::resetAssets();
+    LearnTyping::Embed::resetAssets();
+    TypingRace::Embed::resetAssets();
+    InstantSprint::Embed::resetAssets();
+    TypingTestSession::resetAssets();
+    NotebookSession::Embed::resetAssets();
+    ExamTyping::Embed::resetAssets();
+    ReviewPage::Embed::resetAssets();
+    ExamConfig::Embed::resetAssets();
+    CustomTypingConfig::resetAssets();
+    OnlineTestHub::resetAssets();
+    TestHistoryPage::Embed::resetAssets();
+    TypingTestSetup::resetAssets();
+    ProfilePage::Embed::resetAssets();
+    for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
+    tcache.clear();
 }
 
 // ============================================================================
 //  main
 // ============================================================================
 int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_OPENGL_FORCE_SRGB_FRAMEBUFFER, "skip");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         if (!SDL_Init(SDL_INIT_VIDEO)) { SDL_Log("SDL_Init failed: %s", SDL_GetError()); return 1; }
     }
     if (!TTF_Init()) { SDL_Log("TTF_Init failed: %s", SDL_GetError()); return 1; }
+#if defined(SDL_PLATFORM_ANDROID)
+    // The Android host copies the bundled assets into the app's internal files
+    // directory; make it the working directory so relative paths (paragraph banks,
+    // word database, logo, sound, fonts) resolve with normal file I/O.
+    if (const char* androidFilesDir = SDL_GetAndroidInternalStoragePath()) {
+        if (chdir(androidFilesDir) != 0) SDL_Log("Android chdir('%s') failed", androidFilesDir);
+    }
+    androidDebugLog("main after SDL_Init + chdir");
+#endif
     bool perf = false, fitDisplay = false, resetTelemetryOnStart = false, openGameOnStart = false, openLearnOnStart = false, openRaceOnStart = false, openSprintOnStart = false, openTypingTestOnStart = false, openParaStepOnStart = false, openTypingCustomOnStart = false, openTypingRowOnStart = false, openTypingHiOnStart = false, openTypingAdvOnStart = false, openExamConfigOnStart = false, openExamArOnStart = false, openExamTypingOnStart = false, openTestHistoryOnStart = false, openProfileOnStart = false, openProfileMsgOnStart = false, openProfileFbOnStart = false, openProfileBadgesOnStart = false, openProfilePrivOnStart = false, openReviewOnStart = false, openReviewHiOnStart = false, openReviewEmbeddedOnStart = false, openCustomConfigOnStart = false, openCustomConfigNbOnStart = false, openNotebookOnStart = false, openNotebookHiOnStart = false, openNotebookSampleOnStart = false, openNotebookResultOnStart = false, openOnlineHubOnStart = false, openOnlinePassagesOnStart = false, openOnlineArOnStart = false, openOnlineCreateOnStart = false, startHiOnBoot = false;
     const char* shotPath = nullptr; int shotFrame = 150;
     int cliW = 0, cliH = 0;
@@ -2840,6 +3320,9 @@ int main(int argc, char** argv) {
     if (!SDL_CreateWindowAndRenderer("Typing Maestro - Home", initW, initH, wflags, &WIN, &REN)) {
         SDL_Log("Window/renderer failed: %s", SDL_GetError()); return 1;
     }
+#if defined(SDL_PLATFORM_ANDROID)
+    androidDebugLog("main window+renderer created");
+#endif
     if (fitDisplay && !vncMode && cliW == 0) {
         SDL_SetWindowPosition(WIN, initX, initY);
         SDL_SetWindowSize(WIN, initW, initH);
@@ -2849,7 +3332,7 @@ int main(int argc, char** argv) {
     SDL_RaiseWindow(WIN);
     SDL_SetWindowMinimumSize(WIN, 320, 480);
     W = (float)initW; H = (float)initH;
-    updateOrientationHint();
+    syncDisplayMode();
     bool vsync = vncMode ? false : SDL_SetRenderVSync(REN, 1);   // if VSync is unavailable we cap the frame rate ourselves below
     SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
     FirebaseClient::initialize();
@@ -3122,7 +3605,8 @@ int main(int argc, char** argv) {
 
     bool running = true;
     bool hudSeenFinger = false;
-    Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter(), start = last, nextFitCheck = 0;
+    Uint64 freq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter(), nextFitCheck = 0;
+    double animTime = 0.0;
     while (running) {
         Uint64 fitNow = SDL_GetTicks();
         if (fitDisplay && fitNow >= nextFitCheck) {
@@ -3131,7 +3615,22 @@ int main(int argc, char** argv) {
         }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            if (displayTransitionPending()) {
+                if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING) { running = false; break; }
+                if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) resetAllRenderAssets();
+                continue;
+            }
             SDL_ConvertEventToRenderCoordinates(REN, &e);
+            // SDL synthesizes mouse events for touch input (which == SDL_TOUCH_MOUSEID).
+            // Every screen handles the real SDL_EVENT_FINGER_* events, so drop the
+            // synthetic mouse duplicates here. Otherwise the first touch enters the
+            // mouse drag path with gPhoneFingerId == 0, and the following finger events
+            // (fingerID 1) are ignored, leaving gPhoneDragging stuck and touch dead.
+            if ((e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||
+                ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which == SDL_TOUCH_MOUSEID) ||
+                (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.which == SDL_TOUCH_MOUSEID)) {
+                continue;
+            }
             if (InstantSprint::Embed::isOpen() || TypingRace::Embed::isOpen() ||
                 OnlineTestHub::isFullscreenOpen() ||
                 TypingTestSession::isOpen() || NotebookSession::Embed::isOpen() ||
@@ -3139,26 +3638,7 @@ int main(int argc, char** argv) {
                 TypingArcade::Embed::inFullscreenGame() || LearnTyping::Embed::inFullscreenSession()) {
                 if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING) { running = false; break; }
                 if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
-                    cardCacheClear(); if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
-                    if (gamePanelTex) { SDL_DestroyTexture(gamePanelTex); gamePanelTex = nullptr; }
-                    if (midPanelTex) { SDL_DestroyTexture(midPanelTex); midPanelTex = nullptr; }
-                    if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
-                    TypingArcade::Embed::resetAssets();
-                    LearnTyping::Embed::resetAssets();
-                    TypingRace::Embed::resetAssets();
-                    InstantSprint::Embed::resetAssets();
-                    TypingTestSession::resetAssets();
-                    NotebookSession::Embed::resetAssets();
-                    ExamTyping::Embed::resetAssets();
-                    ReviewPage::Embed::resetAssets();
-                    ExamConfig::Embed::resetAssets();
-                    CustomTypingConfig::resetAssets();
-                    OnlineTestHub::resetAssets();
-                    TestHistoryPage::Embed::resetAssets();
-                    TypingTestSetup::resetAssets();
-                    ProfilePage::Embed::resetAssets();
-                    for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
-                    tcache.clear();
+                    resetAllRenderAssets();
                 }
                 if (e.type == SDL_EVENT_DISPLAY_ORIENTATION || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) {
                     if (fitDisplay) fitWindowToDisplay();
@@ -3375,26 +3855,7 @@ int main(int argc, char** argv) {
                 break;
             case SDL_EVENT_WINDOW_MOUSE_LEAVE: mx = my = -9999; gPhoneDragging = false; break;
             case SDL_EVENT_RENDER_TARGETS_RESET: case SDL_EVENT_RENDER_DEVICE_RESET:   // GPU context lost: drop every cached texture, they are rebuilt on demand
-                cardCacheClear(); if (gBgTex) { SDL_DestroyTexture(gBgTex); gBgTex = nullptr; }
-                if (gamePanelTex) { SDL_DestroyTexture(gamePanelTex); gamePanelTex = nullptr; }
-                if (midPanelTex) { SDL_DestroyTexture(midPanelTex); midPanelTex = nullptr; }
-                if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
-                TypingArcade::Embed::resetAssets();
-                LearnTyping::Embed::resetAssets();
-                TypingRace::Embed::resetAssets();
-                InstantSprint::Embed::resetAssets();
-                TypingTestSession::resetAssets();
-                NotebookSession::Embed::resetAssets();
-                ExamTyping::Embed::resetAssets();
-                ExamConfig::Embed::resetAssets();
-                CustomTypingConfig::resetAssets();
-                OnlineTestHub::resetAssets();
-                TestHistoryPage::Embed::resetAssets();
-                ProfilePage::Embed::resetAssets();
-                ReviewPage::Embed::resetAssets();
-                TypingTestSetup::resetAssets();
-                for (auto& p : tcache) if (p.second.t) SDL_DestroyTexture(p.second.t);
-                tcache.clear(); break;
+                resetAllRenderAssets(); break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (hudSeenFinger && e.button.which == SDL_TOUCH_MOUSEID) break;
                 if (e.button.button == SDL_BUTTON_LEFT) {
@@ -3482,13 +3943,40 @@ int main(int argc, char** argv) {
             default: break;
             }
         }
+        if (!running) break;
         Uint64 now = SDL_GetPerformanceCounter();
         float dt = std::min(0.05f, (float)(now - last) / (float)freq); last = now;
         static double accFrame = 0, accPresent = 0; static int accN = 0, frameNo = 0; static int geom0 = 0;
-        Uint64 f0 = SDL_GetPerformanceCounter();
         FirebaseClient::pollCallbacks();
-        frame((float)(now - start) / (float)freq, dt);
+        // Hold rendering (and keep the transition backdrop on screen) until the
+        // Android activity confirms the target orientation/surface is settled.
+#if defined(SDL_PLATFORM_ANDROID)
+        static int dbgLoop = 0;
+        if (dbgLoop < 3) androidDebugLog(dbgLoop == 0 ? "main loop first syncDisplayMode" : "main loop syncDisplayMode again");
+#endif
+        if (syncDisplayMode()) {
+            SDL_Delay(6);
+            last = SDL_GetPerformanceCounter();
+            continue;
+        }
+#if defined(SDL_PLATFORM_ANDROID)
+        if (dbgLoop < 3) androidDebugLog("main loop before frame");
+#endif
+        animTime += dt;
+        Uint64 f0 = SDL_GetPerformanceCounter();
+        frame((float)animTime, dt);
         Uint64 f1 = SDL_GetPerformanceCounter();
+#if defined(SDL_PLATFORM_ANDROID)
+        if (dbgLoop < 3) { androidDebugLog("main loop after frame"); dbgLoop++; }
+#endif
+        // A screen can open or close inside frame() (embedded session start,
+        // engine close/finish). If that changed the display mode, drop this
+        // stale-orientation frame; syncDisplayMode() already showed the clean
+        // backdrop and the new screen will render after rotation settles.
+        if (syncDisplayMode()) {
+            last = SDL_GetPerformanceCounter();
+            continue;
+        }
         if (shotPath && ++frameNo == shotFrame) { if (SDL_Surface* sf = SDL_RenderReadPixels(REN, nullptr)) { SDL_SaveBMP(sf, shotPath); SDL_DestroySurface(sf); } running = false; }
         SDL_RenderPresent(REN);
         Uint64 f2 = SDL_GetPerformanceCounter();

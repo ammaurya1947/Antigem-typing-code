@@ -862,11 +862,11 @@ static const FontDef FONT_DEFS[F_COUNT] = {
     {18.0f, fthb::STYLE_BOLD,  true},    // F_TIME_V (header TIME pill)
     {17.0f, fthb::STYLE_BOLD,  true},    // F_WPM_V
     {14.0f, fthb::STYLE_BOLD,  true},    // F_ACC_V
-    {6.2f,  fthb::STYLE_BOLD,  false},   // F_PILL_LBL
-    {10.5f, fthb::STYLE_BOLD,  false},   // F_SUBMIT
+    {7.8f,  fthb::STYLE_BOLD,  false},   // F_PILL_LBL
+    {11.8f, fthb::STYLE_BOLD,  false},   // F_SUBMIT
     {18.0f, fthb::STYLE_BOLD,  false},   // F_FONTBTN
     {13.0f, 0, true},  // F_MONO_HALF (placeholder size - rebuilt at runtime to g_fontSize/2)
-    {12.0f, 0,               false},   // F_HINT
+    {13.2f, 0,               false},   // F_HINT
     {15.0f, fthb::STYLE_BOLD,  false}    // F_HEAD
 };
 
@@ -1052,7 +1052,10 @@ private:
             }
 
             a.tex = SDL_CreateTextureFromSurface(g_rd, atlas);
-            if (a.tex) SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+            if (a.tex) {
+                SDL_SetTextureBlendMode(a.tex, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(a.tex, SDL_SCALEMODE_NEAREST);
+            }
             SDL_DestroySurface(atlas);
         }
 
@@ -2450,7 +2453,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
     gEmbedW = std::max(64, fw);
     gEmbedH = std::max(64, fh);
     V.W = gEmbedW; V.H = gEmbedH;
-    V.S = std::max(0.5f, std::min(static_cast<float>(V.H) / REF_H, static_cast<float>(V.W) / 680.0f));
+    V.S = std::max(0.80f, std::min(static_cast<float>(V.H) / 380.0f, static_cast<float>(V.W) / 620.0f));
     V.wdp = V.W / V.S;
     V.hdp = V.H / V.S;
     g_fontSize = FONT_SIZE_DEFAULT;
@@ -2519,23 +2522,10 @@ void close() {
 bool isOpen() { return sOpen; }
 
 static void toggleSoftKeyboardOnCanvasTap(int x, int y) {
-    if (!gEmbedWin || std::strcmp(SDL_GetPlatform(), "Android") != 0) return;
-    if (y > PX(HEADER_H) && x < PX(V.wdp - SIDEBAR_W)) {
-        if (!g_softKbd) {
-            SDL_PropertiesID p = SDL_CreateProperties();
-            if (p) {
-                SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE);
-                SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
-                SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
-                SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false);
-                SDL_StartTextInputWithProperties(gEmbedWin, p);
-                SDL_DestroyProperties(p);
-            } else {
-                SDL_StartTextInput(gEmbedWin);
-            }
-            g_softKbd = true;
-        }
-    }
+    // On-screen keyboard is intentionally blocked during active typing sessions.
+    (void)x;
+    (void)y;
+    g_softKbd = false;
 }
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
@@ -2606,7 +2596,7 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     int W = std::max(64, fw), H = std::max(64, fh);
     gEmbedW = W; gEmbedH = H;
     V.W = W; V.H = H;
-    V.S = std::max(0.5f, std::min(static_cast<float>(H) / REF_H, static_cast<float>(W) / 680.0f));
+    V.S = std::max(0.80f, std::min(static_cast<float>(H) / 380.0f, static_cast<float>(W) / 620.0f));
     V.wdp = W / V.S;
     V.hdp = H / V.S;
 

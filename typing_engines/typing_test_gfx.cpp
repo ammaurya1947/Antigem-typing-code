@@ -79,7 +79,7 @@ TTF_Font* openMemFont(int fbIdx, float px) {
     if (!data.empty()) {
         if (SDL_IOStream* io = SDL_IOFromConstMem(data.data(), data.size())) {
             if (TTF_Font* f = TTF_OpenFontIO(io, true, px)) {
-                TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+                TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
                 return f;
             }
         }
@@ -220,7 +220,7 @@ TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt w
             ent.tex = SDL_CreateTextureFromSurface(cs.ren, sf);
             if (ent.tex) {
                 SDL_SetTextureBlendMode(ent.tex, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_LINEAR);
+                SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_NEAREST);
             }
             ent.w = (float)sf->w;
             ent.h = (float)sf->h;
@@ -338,7 +338,9 @@ void beginFrame(SDL_Renderer* ren, int pw, int ph, float refW, float refH, Canva
     cs.ren = ren;
     cs.pxW = std::max(64, pw);
     cs.pxH = std::max(64, ph);
-    cs.dpScale = std::clamp(std::min((float)cs.pxW / refW, (float)cs.pxH / refH), 0.72f, 3.2f);
+    float effRefW = (cs.pxW < 420 && cs.pxW >= 260) ? std::min(refW, 385.f) : refW;
+    float effRefH = std::min(refH, 460.f);
+    cs.dpScale = std::clamp(std::min((float)cs.pxW / effRefW, (float)cs.pxH / effRefH), 0.86f, 3.6f);
     cs.W = (float)cs.pxW / cs.dpScale;
     cs.H = (float)cs.pxH / cs.dpScale;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);

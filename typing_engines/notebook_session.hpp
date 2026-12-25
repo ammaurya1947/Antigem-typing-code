@@ -20,6 +20,7 @@ namespace Embed {
 void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg);
 void close();
 bool isOpen();
+bool isActiveTyping();
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh);
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh);

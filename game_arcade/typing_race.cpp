@@ -1180,8 +1180,8 @@ static Col mixc(Col a, Col b, float t) {
     return Col{(uint8_t)(a.r + (b.r - a.r) * t), (uint8_t)(a.g + (b.g - a.g) * t), (uint8_t)(a.b + (b.b - a.b) * t), (uint8_t)(a.a + (b.a - a.a) * t)};
 }
 static SDL_FColor fcol(Col c) { return SDL_FColor{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f}; }
-static const Col C_BG0 = {7, 12, 28, 255}, C_BG1 = {14, 30, 66, 255}, C_CYAN = {40, 215, 255, 255}, C_BLUE = {50, 120, 255, 255}, C_WHITE = {236, 245, 255, 255},
-                 C_GREY = {150, 165, 196, 255}, C_GREEN = {70, 230, 130, 255}, C_RED = {255, 84, 94, 255}, C_GOLD = {255, 205, 70, 255};
+static const Col C_BG0 = {4, 8, 20, 255}, C_BG1 = {10, 22, 52, 255}, C_CYAN = {34, 211, 238, 255}, C_BLUE = {59, 130, 246, 255}, C_WHITE = {248, 250, 252, 255},
+                 C_GREY = {194, 208, 232, 255}, C_GREEN = {52, 211, 153, 255}, C_RED = {251, 77, 109, 255}, C_GOLD = {251, 191, 36, 255};
 static uint32_t hash32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 static float frand01(uint32_t& s) { s = hash32(s + 0x9e3779b9U); return (s & 0xFFFFFF) / 16777216.f; }
 
@@ -2200,6 +2200,10 @@ public:
         }
     }
     std::string currentName() const { return cfg.name; }
+    bool activeRaceTyping() const {
+        return screen == SC_RACE && view.mySlot < 4 && !view.haveEnd && !confirmLeave &&
+               !(view.r[view.mySlot].snap.flags & SF_FINISHED);
+    }
     bool consumeEditedName(std::string& out) {
         if (!nameEditedFlag) return false;
         nameEditedFlag = false;
@@ -2302,8 +2306,7 @@ private:
     }
     void syncTextInput() {
         if (!win) return;
-        bool raceTyping = screen == SC_RACE && view.mySlot < 4 && !view.haveEnd && !confirmLeave && !(view.r[view.mySlot].snap.flags & SF_FINISHED);
-        bool want = (screen == SC_HOME && (editName || hm == HM_JOIN)) || raceTyping;
+        bool want = (screen == SC_HOME && (editName || hm == HM_JOIN)) || activeRaceTyping();
         if (want && !textInputOn) { SDL_StartTextInput(win); textInputOn = true; }
         else if (!want && textInputOn) { SDL_StopTextInput(win); textInputOn = false; }
     }
@@ -2335,12 +2338,12 @@ private:
         for (int i = 0; i < 18; i++) { float x = std::fmod(i * 197.f + T * (260 + i * 18), gW + 240) - 120, y = 30 + std::fmod(i * 91.f, 660.f); g.hgrad(x, y, 80 + i * 9.f, 2, rgba(120, 200, 255, 0), rgba(160, 220, 255, 60)); }
         g.vgrad(0, 640, gW, 80, rgba(0, 0, 0, 0), rgba(0, 0, 0, 110)); setContent();
     }
-    void panel(float x, float y, float w, float h, float r = 16.f, Col tint = Col{44, 78, 142, 160}, float alpha = 1.f) {
+    void panel(float x, float y, float w, float h, float r = 16.f, Col tint = Col{36, 68, 130, 232}, float alpha = 1.f) {
         if (alpha <= 0.004f) return;
-        g.shadow(x, y, w, h, r, 20, (int)(120 * alpha), 0.55f, 1.0f);
-        g.rrectG(x, y, w, h, r, tint, rgba(8, 18, 46, (int)(196 * alpha)));
+        g.shadow(x, y, w, h, r, 20, (int)(135 * alpha), 0.55f, 1.0f);
+        g.rrectG(x, y, w, h, r, tint, rgba(6, 13, 34, (int)(242 * alpha)));
         g.gloss(x, y, w, h, r, (int)(34 * alpha));
-        g.rrectLine(x, y, w, h, r, rgba(140, 205, 255, (int)(95 * alpha)));
+        g.rrectLine(x, y, w, h, r, rgba(140, 205, 255, (int)(145 * alpha)));
     }
     bool btn(const char* label, float x, float y, float w, float h, Col acc = C_CYAN, bool en = true, float sc = 2.4f) {
         int id = (++uiId) & 255; bool in = en && !uiBlocked && inRect(x, y, w, h); hov[id] += ((in ? 1.f : 0.f) - hov[id]) * std::min(1.f, dt * 16); float hv = hov[id]; if (in) hot = true;
@@ -2391,10 +2394,10 @@ private:
     }
     bool optionCard(float x, float y, float w, float h, const char* title, const char* sub, Col acc, int ic, bool active) {
         int id = (++uiId) & 255; bool in = !uiBlocked && inRect(x, y, w, h); hov[id] += ((in ? 1.f : 0.f) - hov[id]) * std::min(1.f, dt * 12); float hv = hov[id]; if (in) hot = true; prs[id] += ((in && down ? 1.f : 0.f) - prs[id]) * std::min(1.f, dt * 30); float lift = hv * 2 - prs[id] * 2.f, yy = y - lift;
-        g.shadow(x, yy, w, h, 14, 16, 95 + (int)(hv * 50), 0.55f, 1.0f); g.rrectG(x, yy, w, h, 14, mixc(rgba(44, 78, 142, 170), withA(acc, 210), hv * 0.35f + (active ? 0.4f : 0.f)), rgba(8, 18, 46, 210)); g.gloss(x, yy, w, h, 14, 34);
-        g.rrectLine(x, yy, w, h, 14, withA(mixc(rgba(140, 205, 255), acc, 0.5f), 90 + (int)(hv * 120) + (active ? 100 : 0)));
+        g.shadow(x, yy, w, h, 14, 16, 110 + (int)(hv * 50), 0.55f, 1.0f); g.rrectG(x, yy, w, h, 14, mixc(rgba(30, 56, 112, 236), withA(acc, 238), hv * 0.40f + (active ? 0.45f : 0.f)), rgba(6, 13, 34, 246)); g.gloss(x, yy, w, h, 14, 34);
+        g.rrectLine(x, yy, w, h, 14, withA(mixc(rgba(140, 205, 255), acc, 0.55f), 140 + (int)(hv * 100) + (active ? 90 : 0)));
         float cx = x + 38, cy = yy + h * 0.5f; g.glow(cx, cy, 32, withA(acc, 60 + (int)(hv * 60))); g.circle(cx, cy, 24, rgba(6, 14, 34, 235)); g.arc(cx, cy, 24, 2.2f, 0, 6.283f, withA(acc, 220), withA(acc, 220)); icon(ic, cx, cy, 14, hv, acc);
-        g.text(x + 74, cy - (sub[0] ? 17.f : 9.f), title, 2.2f, C_WHITE, 0, true); if (sub[0]) g.text(x + 74, cy + 6, sub, 1.3f, C_GREY, 0);
+        g.text(x + 74, cy - (sub[0] ? 17.f : 9.f), title, 2.2f, C_WHITE, 0, true); if (sub[0]) g.text(x + 74, cy + 5, sub, 1.55f, C_GREY, 0);
         if (in && clicked) { clicked = false; audio.play(SFX_CLICK); return true; } return false;
     }
     bool bigBtn(const char* label, const char* sub, float x, float y, float w, float h, Col a, bool en) {  // large primary button
@@ -2402,7 +2405,7 @@ private:
         prs[id] += ((in && down ? 1.f : 0.f) - prs[id]) * std::min(1.f, dt * 30); y += prs[id] * 2.f;
         if (en) g.glow(x + w / 2, y + h / 2, w * 0.62f, withA(a, 50 + (int)(hv * 60 + 25 * std::sin(T * 3))));
         g.shadow(x, y, w, h, 16, 14, 120, 0.55f, 1.0f); g.rrectG(x, y, w, h, 16, en ? mixc(a, C_WHITE, 0.25f + hv * 0.12f) : rgba(70, 80, 100), en ? mixc(a, rgba(0, 0, 0), 0.4f) : rgba(40, 46, 60)); g.gloss(x, y, w, h, 16, 90); g.rrectLine(x, y, w, h, 16, en ? withA(mixc(a, C_WHITE, 0.6f), 230) : rgba(110, 120, 140, 140));
-        g.text(x + w / 2, y + (sub[0] ? 14.f : (h - 22) / 2), label, 2.5f, en ? C_WHITE : rgba(150, 160, 180), 1, true); if (sub[0]) g.text(x + w / 2, y + h - 26, sub, 1.4f, en ? rgba(235, 255, 240) : rgba(120, 130, 150), 1);
+        g.text(x + w / 2, y + (sub[0] ? 14.f : (h - 22) / 2), label, 2.5f, en ? C_WHITE : rgba(150, 160, 180), 1, true); if (sub[0]) g.text(x + w / 2, y + h - 26, sub, 1.65f, en ? rgba(235, 255, 240) : rgba(120, 130, 150), 1);
         if (in && clicked) { clicked = false; audio.play(SFX_CLICK); return true; } return false;
     }
     void leaveRoom() { if (inRoom) net.send(C_LEAVE); inRoom = false; hm = HM_IDLE; view.live = false; pending = PA_NONE; }
@@ -2458,7 +2461,7 @@ private:
         if (optionCard(24, 102, 256, 80, "Quick Match", "Race real players", C_GOLD, 0, hm == HM_MATCH || (hm == HM_CONNECT && pending == PA_QUICK))) { if (inRoom) leaveRoom(); startOnline(PA_QUICK); }
         { float x = 24, y = 194, w = 256, h = 128; bool act = hm == HM_ROOM || hm == HM_JOIN || (hm == HM_CONNECT && pending != PA_QUICK); panel(x, y, w, h, 14, act ? Col{60, 120, 200, 200} : Col{44, 78, 142, 170});
             float cx = x + 38, cy = y + 34; g.glow(cx, cy, 32, withA(C_CYAN, 70)); g.circle(cx, cy, 24, rgba(6, 14, 34, 235)); g.arc(cx, cy, 24, 2.2f, 0, 6.283f, C_CYAN, C_CYAN); icon(1, cx, cy, 14, inRect(x, y, w, 70) ? 1.f : 0.f, C_CYAN);
-            g.text(x + 74, y + 17, "Private Room", 2.2f, C_WHITE, 0, true); g.text(x + 74, y + 42, "Play with friends", 1.3f, C_GREY, 0);
+            g.text(x + 74, y + 17, "Private Room", 2.2f, C_WHITE, 0, true); g.text(x + 74, y + 42, "Play with friends", 1.55f, C_GREY, 0);
             if (btn("Create", x + 10, y + 72, 112, 46, C_GREEN, true, 1.9f)) { if (inRoom) leaveRoom(); startOnline(PA_CREATE); }
             if (btn("Join", x + 134, y + 72, 112, 46, C_BLUE, true, 1.9f)) { if (inRoom) leaveRoom(); pending = PA_NONE; hm = HM_JOIN; joinCode.clear(); } }
         if (optionCard(24, 334, 256, 72, "Garage", "32 vehicles", C_CYAN, 2, hm == HM_GARAGE)) { if (busy && inRoom) toast("Leave the room first"); else hm = hm == HM_GARAGE ? HM_IDLE : HM_GARAGE; }
@@ -3045,6 +3048,8 @@ void close() {
 }
 
 bool isOpen() { return gGame != nullptr; }
+
+bool isActiveRaceTyping() { return gGame && gGame->activeRaceTyping(); }
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     if (!gGame) return;

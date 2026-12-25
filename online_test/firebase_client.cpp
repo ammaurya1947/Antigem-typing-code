@@ -43,6 +43,8 @@ Config gConfig{
 std::string gAuthBaseOverride;  // empty -> production googleapis URLs
 
 std::once_flag gCurlInitOnce;
+std::once_flag gCaBundleOnce;
+std::string gCaBundlePath;
 std::mutex gShareMtx;
 CURLSH* gCurlShare = nullptr;
 std::mutex gShareLockMtx[CURL_LOCK_DATA_LAST + 1];
@@ -119,6 +121,72 @@ void ensureCurlGlobals() {
             if (*envAuth) setAuthEndpointBase(envAuth);
         }
     });
+}
+
+// Android's /system/etc/security/cacerts does not reliably verify modern TLS
+// chains with the bundled OpenSSL. Materialize the Mozilla CA bundle that ships
+// with the app into internal storage and point libcurl at it. Falls back to the
+// OS trust store when no bundled bundle is present (e.g. desktop builds).
+const std::string& caBundlePath() {
+    std::call_once(gCaBundleOnce, []() {
+        char* pref = SDL_GetPrefPath("TypingMaestro", "Auth");
+        if (!pref) return;
+        std::string dest = std::string(pref) + "cacert.pem";
+        SDL_free(pref);
+
+        if (FILE* f = std::fopen(dest.c_str(), "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fclose(f);
+            if (sz > 1024) {
+                gCaBundlePath = dest;
+                return;
+            }
+        }
+
+        const char* candidates[] = {"cacert.pem", "assets/cacert.pem"};
+        for (const char* src : candidates) {
+            SDL_IOStream* io = SDL_IOFromFile(src, "rb");
+            if (!io) continue;
+            std::string data;
+            char buf[8192];
+            bool ok = true;
+            for (;;) {
+                size_t got = SDL_ReadIO(io, buf, sizeof(buf));
+                if (got == 0) {
+                    if (SDL_GetIOStatus(io) == SDL_IO_STATUS_ERROR) ok = false;
+                    break;
+                }
+                if (data.size() + got > 4u * 1024u * 1024u) {
+                    ok = false;
+                    break;
+                }
+                data.append(buf, got);
+            }
+            SDL_CloseIO(io);
+            if (!ok || data.size() <= 1024) continue;
+
+            std::string tmp = dest + ".tmp";
+            {
+                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                if (!f.is_open()) continue;
+                f.write(data.data(), static_cast<std::streamsize>(data.size()));
+                f.flush();
+                if (!f.good()) {
+                    f.close();
+                    std::remove(tmp.c_str());
+                    continue;
+                }
+            }
+            if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
+                std::remove(tmp.c_str());
+                continue;
+            }
+            gCaBundlePath = dest;
+            return;
+        }
+    });
+    return gCaBundlePath;
 }
 
 void enqueueMain(std::function<void()> fn) {
@@ -561,6 +629,8 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    const std::string& caPath = caBundlePath();
+    if (!caPath.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
 
     std::string mStr(method);
     if (mStr != "GET" && mStr != "DELETE" &&

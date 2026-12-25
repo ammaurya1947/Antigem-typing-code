@@ -11,6 +11,7 @@ std::string playerName();
 bool consumeNameEdited(std::string& outName);
 void close();
 bool isOpen();
+bool isActiveRaceTyping();
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh);
 bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh);
 void resetAssets();

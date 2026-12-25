@@ -529,7 +529,7 @@ static TTF_Font* getFont(Role r, int px) {
         if (SDL_IOStream* io = SDL_IOFromConstMem(d.data(), (size_t)d.size()))
             f = TTF_OpenFontIO(io, true, (float)px);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     fontCache[key] = FontEntry{f, ++gFontUseSeq, gFrameGen};
     return f;
 }
@@ -1023,7 +1023,7 @@ static TextTex& textTex(TTF_Font* f, const string& s) {
     SDL_Surface* sf = TTF_RenderText_Blended(f, s.c_str(), 0, white);
     if (sf) {
         tt.t = SDL_CreateTextureFromSurface(ren, sf); tt.w = sf->w; tt.h = sf->h; SDL_DestroySurface(sf);
-        if (tt.t) SDL_SetTextureBlendMode(tt.t, SDL_BLENDMODE_BLEND);
+        if (tt.t) { SDL_SetTextureBlendMode(tt.t, SDL_BLENDMODE_BLEND); SDL_SetTextureScaleMode(tt.t, SDL_SCALEMODE_NEAREST); }
     }
     return textCache[key] = tt;
 }
@@ -1443,11 +1443,11 @@ static void openYouTube(const string& id) {
 
 static void drawMenu(Uint32 now) {
     const float W = surfW / dp, H = surfH / dp;
-    const Col WHITE = HEX(0xffffff), NAVY = HEX(0x1A5276);
-    gradientV(HEX(0x27AE60), HEX(0x145A32), 0, 0, surfW, surfH);
-    drawGlow(W * 0.92f, 70, 230, RGBA(255, 255, 255, 0.13f));
-    drawGlow(W * 0.05f, H * 0.58f, 260, RGBA(255, 255, 255, 0.07f));
-    drawGlow(W * 0.5f, H + 40, 300, RGBA(0, 0, 0, 0.20f));
+    const Col WHITE = HEX(0xffffff), NAVY = HEX(0x0F4C81);
+    gradientV(HEX(0x0D8247), HEX(0x063E21), 0, 0, surfW, surfH);
+    drawGlow(W * 0.92f, 70, 180, RGBA(255, 255, 255, 0.08f));
+    drawGlow(W * 0.05f, H * 0.58f, 200, RGBA(63, 203, 126, 0.09f));
+    drawGlow(W * 0.5f, H + 40, 260, RGBA(0, 0, 0, 0.24f));
 
     const bool landscapeMenu = W > H * 1.05f;
     const vector<Chapter>& chapters = hindi ? HI_CHAPTERS : EN_CHAPTERS;
@@ -1484,42 +1484,45 @@ static void drawMenu(Uint32 now) {
     const float tbLH = lineHdp("Character Practice", RL_INTER_SEMI, 13), tbH = max(42.f, 18 + tbLH), trH = 8 + tbH;
     const float lbLH = lineHdp("English", RL_INTER_SEMI, 12), lbH = max(40.f, 12 + lbLH), lrH = 6 + lbH;
     const float cH = 2 + 24 + trH + 10 + lrH;
-    SHAD(cX, cY, cW, cH, 18, 0, 4, 12, RGBA(0, 0, 0, 0.12f));
-    FRR(cX, cY, cW, cH, 18, RGBA(255, 255, 255, 0.88f));
-    RING(cX, cY, cW, cH, 18, 1, RGBA(255, 255, 255, 0.35f));
+    SHAD(cX, cY, cW, cH, 18, 0, 4, 10, RGBA(0, 0, 0, 0.18f));
+    FRR(cX, cY, cW, cH, 18, WHITE);
+    RING(cX, cY, cW, cH, 18, 1.3f, HEX(0x9EC3AE));
     {
         float ix = cX + 14, iy = cY + 13, iw = cW - 28;
-        FRR(ix, iy, iw, trH, 10, RGBA(0, 0, 0, 0.05f));
+        FRR(ix, iy, iw, trH, 10, HEX(0xE8EEF5));
+        RING(ix, iy, iw, trH, 10, 1.2f, HEX(0xB8C7D9));
         float bw = (iw - 8) / 2;
         const char* tl[2] = {"Character Practice", "Word Practice"};
         thumbMode.set(modeWord ? 1.f : 0.f, now);
         float pm = thumbMode.get(now);
         {
             float tx = ix + 4 + pm * bw, ty = iy + 4;
-            SHAD(tx, ty, bw, tbH, 8, 0, 2, 4, RGBA(0, 0, 0, 0.1f));
+            SHAD(tx, ty, bw, tbH, 8, 0, 2, 4, RGBA(0, 0, 0, 0.14f));
             FRR(tx, ty, bw, tbH, 8, NAVY);
         }
         for (int i = 0; i < 2; i++) {
             float bx = ix + 4 + i * bw, by = iy + 4;
             float a = (i == 0) ? 1 - pm : pm;
-            drawTextCenterDp(tl[i], bx + bw / 2, by, tbH, RL_INTER_SEMI, 13, lerpCol(HEX(0x555555), WHITE, a));
+            drawTextCenterDp(tl[i], bx + bw / 2, by, tbH, RL_INTER_SEMI, 13, lerpCol(HEX(0x1E293B), WHITE, a));
             addHit(i == 0 ? ID_TOG_CHAR : ID_TOG_WORD, bx, by, bw, tbH);
         }
         float ly = iy + trH + 10, lw = iw * 0.70f, lx = ix + (iw - lw) / 2;
-        FRR(lx, ly, lw, lrH, 8, RGBA(255, 255, 255, 0.55f));
+        FRR(lx, ly, lw, lrH, 8, HEX(0xE8EEF5));
+        RING(lx, ly, lw, lrH, 8, 1.2f, HEX(0xB8C7D9));
         float bw2 = (lw - 6) / 2;
         const char* ll[2] = {"English", "Hindi"};
         thumbLang.set(hindi ? 1.f : 0.f, now);
         float pl = thumbLang.get(now);
         {
             float tx = lx + 3 + pl * bw2, ty = ly + 3;
-            SHAD(tx, ty, bw2, lbH, 6, 0, 2, 3, RGBA(0, 0, 0, 0.1f));
+            SHAD(tx, ty, bw2, lbH, 6, 0, 2, 3, RGBA(0, 0, 0, 0.14f));
             FRR(tx, ty, bw2, lbH, 6, WHITE);
+            RING(tx, ty, bw2, lbH, 6, 1.1f, HEX(0x93C5FD));
         }
         for (int i = 0; i < 2; i++) {
             float bx = lx + 3 + i * bw2, by = ly + 3;
             float a = (i == 0) ? 1 - pl : pl;
-            drawTextCenterDp(ll[i], bx + bw2 / 2, by, lbH, RL_INTER_SEMI, 12, lerpCol(HEX(0x888888), NAVY, a));
+            drawTextCenterDp(ll[i], bx + bw2 / 2, by, lbH, RL_INTER_SEMI, 12, lerpCol(HEX(0x334155), NAVY, a));
             addHit(i == 0 ? ID_LANG_EN : ID_LANG_HI, bx, by, bw2, lbH);
         }
     }
@@ -1633,11 +1636,10 @@ static void drawMenu(Uint32 now) {
         float ox = usingLayer ? (bX + 1) : 0.f;
         float oy = usingLayer ? (bY + 1) : 0.f;
         if (usingLayer) {
-            // Fill ScrollView surface inside the offscreen target so rounded corners clip both
-            // the translucent panel fill and scrolled cards together without double-blending.
-            FRECT(0, 0, bW - 2, vpH, RGBA(255, 255, 255, 0.95f));
+            // Fill ScrollView surface cleanly so rounded corners clip scrolled cards sharply without misty haze.
+            FRECT(0, 0, bW - 2, vpH, WHITE);
         } else {
-            FRR(bX, bY, bW, bH, 22, RGBA(255, 255, 255, 0.95f));
+            FRR(bX, bY, bW, bH, 22, WHITE);
             clipDp(bX + 1, bY + 1, bW - 2, vpH);
         }
         {
@@ -1656,11 +1658,11 @@ static void drawMenu(Uint32 now) {
                         float sx = cardX - ox, sy = yy - oy, six = ix - ox, scy = sy + 11.5f;
                         SHAD(sx, sy, cardW, h, 13, 0, 2, 6, RGBA(0, 0, 0, 0.07f * (1.f - 0.6f * sa)));
                         if (sa > 0.01f) { float g0 = gAlpha; gAlpha *= sa; SHAD(sx, sy, cardW, h, 13, 0, 6, 16, HEX(0x1A5276, 0.30f)); gAlpha = g0; }
-                        FRR(sx, sy, cardW, h, 13, lerpCol(HEX(0xffffff), HEX(0xDCEEFB), sa));
+                        FRR(sx, sy, cardW, h, 13, lerpCol(HEX(0xFFFFFF), HEX(0xD8ECFC), sa));
                         CardLayer* L = cardLayer(ch, hindi, iw, true);
                         if (L) { SDL_Rect d{iround(D(six)), iround(D(scy)), L->w, L->h}; drawPremultTexture(L->t, d, gAlpha); }
                         else drawChapterStatic(ch, six, scy, iw);
-                        RING(sx, sy, cardW, h, 13, lerpf(1.5f, 2.2f, sa), lerpCol(HEX(0xe9edf0), NAVY, sa));
+                        RING(sx, sy, cardW, h, 13, lerpf(1.5f, 2.3f, sa), lerpCol(HEX(0xB8C7D9), NAVY, sa));
                         {
                             gQuant = true;
                             float ps = 1.f - 0.10f * pressOf(ID_TUT + (int)idx);
@@ -1689,8 +1691,8 @@ static void drawMenu(Uint32 now) {
                     if (ty + tileH > bY && ty < bY + 1 + vpH) {
                         gAlpha = p;
                         float stx = tx - ox, yy = ty + (1 - p) * 14 - oy;
-                        FRR(stx, yy, tileW, tileH, 12, on ? RGBA(26, 82, 118, 0.08f) : RGBA(26, 82, 118, 0.04f));
-                        RING(stx, yy, tileW, tileH, 12, 1, on ? RGBA(26, 82, 118, 0.25f) : RGBA(26, 82, 118, 0.09f));
+                        FRR(stx, yy, tileW, tileH, 12, on ? HEX(0xDCEEFB) : HEX(0xF1F5F9));
+                        RING(stx, yy, tileW, tileH, 12, 1.3f, on ? HEX(0x0F4C81) : HEX(0xB8C7D9));
                         float cbx = stx + 1 + 14, cby = yy + tileH / 2 - 11;
                         FRR(cbx, cby, 22, 22, 5, HEX(0x1A5276, ca));
                         RING(cbx, cby, 22, 22, 5, 2, lerpCol(HEX(0xbbbbbb), NAVY, ca));
@@ -1723,7 +1725,7 @@ static void drawMenu(Uint32 now) {
             clipLayerOwner = 0;
         }
     }
-    RING(bX, bY, bW, bH, 22, 1, RGBA(255, 255, 255, 0.5f));
+    RING(bX, bY, bW, bH, 22, 1.3f, HEX(0x9EC3AE));
 
     // Inline notice toast sits cleanly in the reserved gap between ScrollView and footer
     if (toastActive) {
@@ -1736,8 +1738,8 @@ static void drawMenu(Uint32 now) {
 
     // Footer bar + Start Lesson CTA
     {
-        FRECT(0, fy, W, fH, RGBA(22, 120, 80, 0.95f));
-        FRECT(0, fy, W, 1, RGBA(255, 255, 255, 0.16f));
+        FRECT(0, fy, W, fH, HEX(0x064223));
+        FRECT(0, fy, W, 1, RGBA(255, 255, 255, 0.24f));
         float tw = textWdp("Start Lesson", RL_INTER_BOLD, 16), btnW = 100 + tw;
         float bx = (W - btnW) / 2, by = fy + padTopF;
         float pa = pressOf(ID_START); gAlpha = !canStart ? 0.7f : (1.f - 0.2f * pa);
@@ -2852,7 +2854,7 @@ static void drawSession(Uint32 now) {
             {
                 FRR(sbx, sby, sbw, sbh, sbh * 0.5f, S.heatShift ? HEX(0x25637A) : HEX(0x151C2C));
                 RING(sbx, sby, sbw, sbh, sbh * 0.5f, 1.f, S.heatShift ? HEX(0x7DD3FC) : HEX(0x334155));
-                drawTextCenterDp("SHIFT", sbx + sbw * 0.5f, sby, sbh, RL_SYS_BOLD, 10.f, S.heatShift ? HEX(0xE0F2FE) : HEX(0xE2E8F0));
+                drawTextCenterDp("SHIFT", sbx + sbw * 0.5f, sby, sbh, RL_SYS_BOLD, 11.2f, S.heatShift ? HEX(0xE0F2FE) : HEX(0xE2E8F0));
                 addHit(ID_HEAT_SHIFT, sbx - 4.f, sby - 8.f, sbw + 8.f, 40.f);
             }
 
@@ -2869,10 +2871,10 @@ static void drawSession(Uint32 now) {
                 const auto& ik = rSpec[(size_t)c];
                 const auto& ks = S.heatGrid[shIdx].at(S.inspR, c);
                 KeymapHeatmap::HeatPalette hp = KeymapHeatmap::heatColors(ik.special, ks.hasData(), ks.acc());
-                float bdw = max(24.f, textWdp(ik.label, RL_SYS_BOLD, 10.f) + 12.f);
+                float bdw = max(24.f, textWdp(ik.label, RL_SYS_BOLD, 11.f) + 12.f);
                 FRR(rx + 15.f, inspY + 3.f, bdw, 18.f, 4, HEX(hp.fill));
                 RING(rx + 15.f, inspY + 3.f, bdw, 18.f, 4, 1.f, HEX(hp.border));
-                drawTextCenterDp(ik.label, rx + 15.f + bdw * 0.5f, inspY + 3.f, 18.f, RL_SYS_BOLD, 10.f, HEX(hp.text));
+                drawTextCenterDp(ik.label, rx + 15.f + bdw * 0.5f, inspY + 3.f, 18.f, RL_SYS_BOLD, 11.f, HEX(hp.text));
 
                 const float msgLeft = rx + 15.f + bdw + 8.f;
                 const float msgRight = rx + rw - 14.f;
@@ -2881,7 +2883,7 @@ static void drawSession(Uint32 now) {
                     string mStr = ks.hasData()
                         ? ("Hits: " + std::to_string(ks.hits) + "  |  Acc: " + std::to_string(ks.acc()) + "%  |  Miss: " + std::to_string(ks.errPct()) + "%")
                         : "Untyped key  |  Tap any key";
-                    if (textWdp(mStr, RL_SYS_BOLD, 10.f) > msgAvail) {
+                    if (textWdp(mStr, RL_SYS_BOLD, 11.f) > msgAvail) {
                         mStr = ks.hasData()
                             ? ("H:" + std::to_string(ks.hits) + "  A:" + std::to_string(ks.acc()) + "%  M:" + std::to_string(ks.errPct()) + "%")
                             : "Tap any key";
@@ -2998,7 +3000,7 @@ static void renderEmbeddedFrame(int outW, int outH, Uint32 now) {
     surfW = iw; surfH = ih; uiShortPx = min(iw, ih); uiLongPx = max(iw, ih);
     if (screen == SCR_MENU) {
         // Ergonomic dp scaling both in landscape embedded panel and tall portrait screens
-        dp = (iw > ih) ? max(0.75f, (float)uiShortPx / 520.f) : ((float)uiShortPx / REF_SHORT_DP);
+        dp = (iw > ih) ? max(0.86f, (float)uiShortPx / 480.f) : ((float)uiShortPx / REF_SHORT_DP);
     } else {
         dp = (float)uiShortPx / REF_SHORT_DP;
     }

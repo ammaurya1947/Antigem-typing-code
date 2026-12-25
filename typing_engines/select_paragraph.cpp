@@ -23,7 +23,7 @@ const Color META_COL        = rgb(0x64748B);
 constexpr float CARD_OFF    = 9.f;
 constexpr float BADGE_R     = 8.f;
 constexpr float BADGE_GAP   = 6.f;
-constexpr float BADGE_TXT   = 10.f;
+constexpr float BADGE_TXT   = 11.2f;
 constexpr float HEAD_TXT    = 11.5f;
 constexpr float PREVIEW_TXT = 12.5f;
 constexpr float META_TXT    = 10.5f;
@@ -354,8 +354,8 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     u.hasClip = false;
 
     const float W = u.cs.W, H = u.cs.H;
-    drawGradient(u.cs, rgb(0x27AE60), rgb(0x145A32));
-    drawGlow(u.cs, W * 0.85f, 45.f, 180.f, WHITE, 0.11f);
+    drawGradient(u.cs, rgb(0x0D8247), rgb(0x063E21));
+    drawGlow(u.cs, W * 0.85f, 45.f, 160.f, WHITE, 0.08f);
     if (st.paragraphPulseT > 0.01f) {
         drawGlow(u.cs, W * 0.5f, H * 0.4f, 260.f, YELLOW, 0.12f * st.paragraphPulseT);
     }
@@ -401,15 +401,6 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         drawTextCentered(u.cs, fLbl, fp, SEMI, 11.5f, WHITE);
 
         float rightLimit = fp.x - 8.f;
-        if (isArMode) {
-            float syncW = 54.f;
-            SDL_FRect sp{fp.x - 8.f - syncW, fp.y, syncW, pillH};
-            fillRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, rgb(0xFFFFFF, 36));
-            strokeRR(u.cs, sp.x, sp.y, sp.w, sp.h, sp.h * 0.5f, 1.f, rgb(0xFFFFFF, 78));
-            drawTextCentered(u.cs, arSnap.loading ? "..." : "Sync", sp, SEMI, 11.f, WHITE);
-            addHit(SDL_FRect{sp.x - 4.f, sp.y - 6.f, sp.w + 8.f, sp.h + 12.f}, [] { ArTypingBank::refreshIfNeeded(true); });
-            rightLimit = sp.x - 8.f;
-        }
         std::string hdrTitle = ellipsize(u.cs, isArMode ? "AR Typing Passages" : "Select Paragraph", BOLD, 15.5f, std::max(40.f, rightLimit - titleX));
         drawText(u.cs, hdrTitle, titleX,
                  headerTop + (rowH - fontHeight(u.cs, BOLD, 15.5f)) * 0.5f, BOLD, 15.5f, WHITE);
@@ -526,7 +517,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             float diffY = y + (rowH - diffH) * 0.5f;
             fillRR(u.cs, diffX, diffY, diffW, diffH, 5.5f, dBg);
             strokeRR(u.cs, diffX, diffY, diffW, diffH, 5.5f, 1.1f, dRim);
-            drawTextCentered(u.cs, code, SDL_FRect{diffX, diffY - 0.5f, diffW, diffH}, SEMI, 10.5f, dFg);
+            drawTextCentered(u.cs, code, SDL_FRect{diffX, diffY - 0.5f, diffW, diffH}, SEMI, 11.4f, dFg);
 
             std::string pid = para.id;
             addHit(rowRect, [&st, pid] {

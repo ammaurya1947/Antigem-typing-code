@@ -214,7 +214,7 @@ TTF_Font* openMemFont(int idx, float px) {
     if (bytes.empty()) return nullptr;
     if (SDL_IOStream* io = SDL_IOFromConstMem(bytes.data(), bytes.size())) {
         if (TTF_Font* f = TTF_OpenFontIO(io, true, px)) {
-            TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+            TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
             return f;
         }
     }
@@ -247,9 +247,9 @@ TTF_Font* font(Wt wt, float size) {
         const char* sysPath = (wt >= SEMI) ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf";
         f = TTF_OpenFont(sysPath, (float)px);
         if (!f) f = TTF_OpenFont("/system/fonts/Roboto-Regular.ttf", (float)px);
-        if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+        if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     st.fonts[key] = f;
     st.fontsLru.push_front(key);
     return f;
@@ -275,7 +275,7 @@ TTF_Font* devaFont(Wt wt, float size) {
             st.devaFonts.erase(oit);
         }
     }
-    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     st.devaFonts[key] = df;
     st.devaFontsLru.push_front(key);
     return df;
@@ -350,7 +350,7 @@ TextTex* textTex(const std::string& s, Wt wt, float size) {
             tt.tex = SDL_CreateTextureFromSurface(st.ren, surf);
             if (tt.tex) {
                 SDL_SetTextureBlendMode(tt.tex, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(tt.tex, SDL_SCALEMODE_LINEAR);
+                SDL_SetTextureScaleMode(tt.tex, SDL_SCALEMODE_NEAREST);
             }
             tt.w = (float)surf->w / st.sc;
             tt.h = (float)surf->h / st.sc;
@@ -442,7 +442,7 @@ float drawTextSpaced(const std::string& s, float x, float y, Wt wt, float size, 
                 ent.tex = SDL_CreateTextureFromSurface(st.ren, dst);
                 if (ent.tex) {
                     SDL_SetTextureBlendMode(ent.tex, SDL_BLENDMODE_BLEND);
-                    SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_LINEAR);
+                    SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_NEAREST);
                 }
                 ent.w = (float)dst->w / p;
                 ent.h = (float)dst->h / p;
@@ -774,7 +774,7 @@ void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& v
     addHit(SDL_FRect{x + TRACK_W - rowW, rowY, rowW, rowH}, [vp] { *vp = !*vp; });
 }
 
-float labelH() { return std::max(fh(SEMI, 10), 19.f) + 9.f; }
+float labelH() { return std::max(fh(SEMI, 11.2f), 20.f) + 9.f; }
 float pillH() { return std::max(40.f, 18.f + fh(SEMI, 13)); }
 float timePillH() { return std::max(38.f, 16.f + fh(MED, 13)); }
 float timeGridH() { return 2 * timePillH() + 6.f; }
@@ -787,9 +787,9 @@ float measureToggleRowH(const char* label, float w) {
 }
 
 void drawCardBg(float x, float y, float w, float h) {
-    shadowRRect(x, y, w, h, 16, 2.5f, 8.f, BLACK, 0.14f);
+    shadowRRect(x, y, w, h, 16, 2.f, 7.f, BLACK, 0.20f);
     fillRRect(x, y, w, h, 16, WHITE);
-    strokeRRect(x, y, w, h, 16, 1.f, rgb(0xCBEAD7));
+    strokeRRect(x, y, w, h, 16, 1.3f, rgb(0x9EC3AE));
 }
 
 void drawCardLabel(float x, float y, const std::string& txt, IconKind ico) {
@@ -802,7 +802,7 @@ void drawCardLabel(float x, float y, const std::string& txt, IconKind ico) {
     const float box = 20.f, IS = 12.f;
     fillRRect(x, y, box, box, 6.f, badgeBg);
     drawVectorIcon(ico, x + (box - IS) * 0.5f, y + (box - IS) * 0.5f, IS, icoCol);
-    drawTextSpaced(txt, x + box + 8.f, y + (box - fh(SEMI, 10)) * 0.5f, SEMI, 10, rgb(0x475569), 0.6f);
+    drawTextSpaced(txt, x + box + 8.f, y + (box - fh(SEMI, 10)) * 0.5f, SEMI, 10, rgb(0x334155), 0.6f);
 }
 
 void pillPair(float x, float y, float w, const char* a, const char* b, bool aActive, bool bActive,
@@ -810,11 +810,11 @@ void pillPair(float x, float y, float w, const char* a, const char* b, bool aAct
     float pw = (w - 8.f) * 0.5f, ph = pillH();
     auto one = [&](float px, const char* label, bool active, std::function<void()> fn) {
         if (active) {
-            boxBordered(px, y, pw, ph, 9, 1.2f, rgb(0x60A5FA), NAVY);
+            boxBordered(px, y, pw, ph, 9, 1.3f, rgb(0x60A5FA), rgb(0x0F4C81));
         } else {
-            boxBordered(px, y, pw, ph, 9, 1.f, rgb(0xDCE4EE), rgb(0xF3F6FA));
+            boxBordered(px, y, pw, ph, 9, 1.25f, rgb(0xB8C7D9), rgb(0xEAF0F6));
         }
-        drawTextCentered(label, SDL_FRect{px, y, pw, ph}, active ? SEMI : MED, 13, active ? WHITE : rgb(0x334155));
+        drawTextCentered(label, SDL_FRect{px, y, pw, ph}, active ? SEMI : SEMI, 13, active ? WHITE : rgb(0x0F2942));
         addHit(SDL_FRect{px, y, pw, ph}, std::move(fn));
     };
     one(x, a, aActive, std::move(onA));
@@ -823,11 +823,11 @@ void pillPair(float x, float y, float w, const char* a, const char* b, bool aAct
 
 void flatPill(float x, float y, float w, float h, const std::string& label, bool active, std::function<void()> fn) {
     if (active) {
-        boxBordered(x, y, w, h, 9, 1.2f, rgb(0x60A5FA), NAVY);
+        boxBordered(x, y, w, h, 9, 1.3f, rgb(0x60A5FA), rgb(0x0F4C81));
     } else {
-        boxBordered(x, y, w, h, 9, 1.f, rgb(0xDCE4EE), rgb(0xF3F6FA));
+        boxBordered(x, y, w, h, 9, 1.25f, rgb(0xB8C7D9), rgb(0xEAF0F6));
     }
-    drawTextCentered(label, SDL_FRect{x, y, w, h}, active ? SEMI : MED, 13, active ? WHITE : rgb(0x334155));
+    drawTextCentered(label, SDL_FRect{x, y, w, h}, active ? BOLD : SEMI, 13, active ? WHITE : rgb(0x0F2942));
     addHit(SDL_FRect{x, y, w, h}, std::move(fn));
 }
 
@@ -844,9 +844,9 @@ void timeGrid(float x, float y, float w, int current, std::function<void(int)> o
         float px = x + (i % 4) * (pw + 6.f), py = y + (i / 4) * (ph + 6.f);
         bool active = TIME_OPTIONS[i] == current;
         SDL_FRect r{px, py, pw, ph};
-        if (active) boxBordered(px, py, pw, ph, 9, 1.2f, rgb(0x60A5FA), NAVY);
-        else boxBordered(px, py, pw, ph, 9, 1.f, rgb(0xDCE4EE), rgb(0xF3F6FA));
-        drawTextCentered(std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : MED, 13, active ? WHITE : rgb(0x334155));
+        if (active) boxBordered(px, py, pw, ph, 9, 1.3f, rgb(0x60A5FA), rgb(0x0F4C81));
+        else boxBordered(px, py, pw, ph, 9, 1.25f, rgb(0xB8C7D9), rgb(0xEAF0F6));
+        drawTextCentered(std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : SEMI, 13, active ? WHITE : rgb(0x0F2942));
         int v = TIME_OPTIONS[i];
         addHit(r, [onPick, v] { onPick(v); });
     }
@@ -996,7 +996,7 @@ void syncMetrics(int midW, int midH) {
     State& st = S();
     st.pxW = std::max(64, midW);
     st.pxH = std::max(64, midH);
-    float targetSc = std::clamp(std::min((float)st.pxW / 390.f, (float)st.pxH / 640.f), 0.72f, 3.2f);
+    float targetSc = std::clamp(std::min((float)st.pxW / 390.f, (float)st.pxH / 450.f), 0.90f, 3.6f);
     if (std::fabs(targetSc - st.sc) > 0.03f) {
         st.sc = targetSc;
         clearTextCache();
@@ -1259,7 +1259,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     st.hasClip = false;
 
     SDL_SetRenderDrawBlendMode(st.ren, SDL_BLENDMODE_BLEND);
-    drawGradient(rgb(0x219A56), rgb(0x0E4226));
+    drawGradient(rgb(0x0D8247), rgb(0x063E21));
 
     const float W = st.W, H = st.H;
     // Subtle corner ambient highlights (no square backdrop)
@@ -1580,7 +1580,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     }
 
     // Sticky Footer CTA (distinct elevated footer with rounded pill border)
-    fillRect(0.f, H - footH, W, footH, rgb(0x0B3820), 0.94f);
+    fillRect(0.f, H - footH, W, footH, rgb(0x063B20), 0.96f);
     fillRect(0.f, H - footH, W, 1.f, rgb(0x4ADE80), 0.25f);
     SDL_FRect b{cx, H - footH + 10.f, cw, btnH};
     bool enabled = st.notebook || hasText;

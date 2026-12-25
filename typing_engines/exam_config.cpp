@@ -62,12 +62,12 @@ SDL_FColor fc(SDL_Color c) {
 
 const SDL_Color WHITE = {255, 255, 255, 255};
 const SDL_Color BLACK = {0, 0, 0, 255};
-const SDL_Color INK   = {18, 50, 74, 255};    // #12324A
-const SDL_Color INK2  = {66, 90, 112, 255};   // #425A70 crisp secondary label slate
-const SDL_Color MUTED = {122, 138, 154, 255}; // #7A8A9A uppercase captions
-const SDL_Color VALC  = {20, 36, 54, 255};    // #142436 crisp description value
-const SDL_Color BTN1  = {38, 120, 171, 255};  // #2678AB
-const SDL_Color BTN2  = {22, 75, 112, 255};   // #164B70
+const SDL_Color INK   = {15, 41, 66, 255};    // #0F2942
+const SDL_Color INK2  = {45, 65, 86, 255};    // #2D4156 crisp secondary label slate
+const SDL_Color MUTED = {62, 82, 102, 255};   // #3E5266 crisp uppercase captions
+const SDL_Color VALC  = {15, 31, 48, 255};    // #0F1F30 crisp description value
+const SDL_Color BTN1  = {20, 94, 150, 255};   // #145E96
+const SDL_Color BTN2  = {12, 58, 96, 255};    // #0C3A60
 
 using ColorFn = std::function<SDL_Color(float, float)>;
 ColorFn solid(SDL_Color c) { return [c](float, float) { return c; }; }
@@ -501,7 +501,7 @@ TTF_Font* fontWt(float sz, int wt) {
         f = TTF_OpenFont(fb, (float)px);
         if (!f) f = TTF_OpenFont("/system/fonts/DroidSans.ttf", (float)px);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     st.fonts[key] = f;
     return f;
 }
@@ -518,7 +518,7 @@ TTF_Font* devaFontWt(float sz, int wt) {
         for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
         st.devaFonts.clear();
     }
-    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     st.devaFonts[key] = df;
     return df;
 }
@@ -584,7 +584,7 @@ Tex makeTex(const std::string& s, float sz, int wt) {
             tx.t = SDL_CreateTextureFromSurface(g_ren, sf);
             if (tx.t) {
                 SDL_SetTextureBlendMode(tx.t, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(tx.t, SDL_SCALEMODE_LINEAR);
+                SDL_SetTextureScaleMode(tx.t, SDL_SCALEMODE_NEAREST);
                 tx.w = (float)sf->w / g_dens;
                 tx.h = (float)sf->h / g_dens;
             }
@@ -1969,7 +1969,7 @@ float toggleRow(float x, float y, float w, const std::string& label, const std::
 
 void cardLabel(float x, float y, int icon, const std::string& text) {
     drawIcon(icon, x, y + 1.5f, 14.f);
-    drawTextSp(text, x + 21.f, y + (18.f - textH(10.5f, true)) * 0.5f, 10.5f, hex("#5A6E82"), true, 0.85f);
+    drawTextSp(text, x + 21.f, y + (18.f - textH(11.4f, true)) * 0.5f, 11.4f, hex("#5A6E82"), true, 0.85f);
 }
 
 void drawArEmblem(float cx, float cy, float s, SDL_Color fg, bool active) {
@@ -1991,8 +1991,8 @@ int segmentedN(float x, float y, float w, const std::vector<const char*>& labels
     const float tw = (w - 2.f * pad) / (float)count, th = h - 2.f * pad;
     const float rO = std::min(14.f, h * 0.32f);
     const float rI = std::min(11.f, th * 0.34f);
-    fillRRect(x, y, w, h, rO, hex("#EDF1F6"));
-    ringRRect(x, y, w, h, rO, 1.f, rgba(18, 50, 74, 0.07f));
+    fillRRect(x, y, w, h, rO, hex("#E9EFF6"));
+    ringRRect(x, y, w, h, rO, 1.25f, rgba(15, 41, 66, 0.16f));
     float t = animTo(key, (float)std::clamp(sel, 0, count - 1), 16.f);
     float tx = x + pad + t * tw;
     softShadow(tx, y + pad, tw, th, rI, 7.f, 0.16f, 2.f);
@@ -2005,7 +2005,7 @@ int segmentedN(float x, float y, float w, const std::vector<const char*>& labels
         float sx = x + pad + i * tw;
         float wgt = clampf(1.f - std::fabs(t - (float)i), 0.f, 1.f);
         bool dis = (i < (int)disabled.size()) ? disabled[i] : false;
-        SDL_Color tc = withA(lerpColor(hex("#4B6178"), WHITE, wgt), dis ? 0.38f : 1.f);
+        SDL_Color tc = withA(lerpColor(hex("#1E293B"), WHITE, wgt), dis ? 0.48f : 1.f);
         if (i == arIdx) {
             float icoS = 15.f, gapI = 6.f;
             float lw = textW(labels[i], fs, WT_SEMI);
@@ -2167,14 +2167,15 @@ void renderFrame() {
 
     // Green layered gradient backdrop matching Customize Your Typing Test
     {
-        fillRectG(0.f, 0.f, g_W, g_H, vgrad(hex("#27AE60"), hex("#145A32"), 0.f, g_H));
-        radialGlow(g_W * 0.90f, 55.f, 220.f, rgba(255, 255, 255, 0.12f));
-        radialGlow(g_W * 0.10f, g_H * 0.65f, 240.f, rgba(63, 203, 126, 0.14f));
+        fillRectG(0.f, 0.f, g_W, g_H, vgrad(hex("#0D8247"), hex("#063E21"), 0.f, g_H));
+        radialGlow(g_W * 0.90f, 55.f, 180.f, rgba(255, 255, 255, 0.08f));
+        radialGlow(g_W * 0.10f, g_H * 0.65f, 200.f, rgba(63, 203, 126, 0.10f));
     }
 
     auto card = [&](float sy, float h) {
-        softShadow(CX, sy, CW, h, 20.f, 18.f, 0.16f, 6.f);
+        softShadow(CX, sy, CW, h, 20.f, 12.f, 0.20f, 5.f);
         fillRRect(CX, sy, CW, h, 20.f, WHITE);
+        ringRRect(CX, sy, CW, h, 20.f, 1.3f, hex("#9EC3AE"));
     };
 
     // Scrolling content (NO bottom Start button footer — Start lives in Select Paragraph!)
@@ -2242,13 +2243,13 @@ void renderFrame() {
             float t = animTo("sub:" + ex.name + ":" + std::to_string(i), (int)i == st.subIdx ? 1.f : 0.f, 15.f);
             bool pr = pressedIn(ix, iy, iw, optH);
             if (t > 0.02f) softShadow(ix, iy, iw, optH, 12.f, 8.f, 0.11f * t, 2.5f);
-            SDL_Color base = lerpColor(hex("#F2F5F9"), ex.accentColor, t);
+            SDL_Color base = lerpColor(hex("#E9EFF6"), ex.accentColor, t);
             if (pr) base = lerpColor(base, BLACK, 0.05f);
             fillRRectG(ix, iy, iw, optH, 12.f,
-                       vgrad(lerpColor(base, WHITE, 0.20f * t), lerpColor(base, BLACK, 0.04f * t), iy, iy + optH));
-            ringRRect(ix, iy, iw, optH, 12.f, 1.f, lerpColor(hex("#E2E8F0"), lerpColor(ex.accentColor, BLACK, 0.14f), t));
+                       vgrad(lerpColor(base, WHITE, 0.16f * t), lerpColor(base, BLACK, 0.04f * t), iy, iy + optH));
+            ringRRect(ix, iy, iw, optH, 12.f, 1.25f, lerpColor(hex("#B8C7D9"), lerpColor(ex.accentColor, BLACK, 0.22f), t));
             drawTextCxWt(fitText(names[i], 12.5f, iw - 14.f, WT_SEMI), ix + iw * 0.5f, iy + (optH - textH(12.5f, true)) * 0.5f, 12.5f,
-                         lerpColor(hex("#3D5368"), INK, t), (int)i == st.subIdx ? WT_BOLD : WT_SEMI);
+                         lerpColor(hex("#1E293B"), INK, t), (int)i == st.subIdx ? WT_BOLD : WT_SEMI);
             if (tapped(ix, iy, iw, optH)) handleSelectSub((int)i);
         }
         y += cardH;
@@ -2377,11 +2378,11 @@ void renderFrame() {
         const float footH = dcache.footH;
         const float cautionH = caution ? 10.f + footH + 10.f : 0.f;
 
-        const float hH = 10.f + textH(10.f, true) + 2.f + textH(16.5f, true) + 10.f;
+        const float hH = 10.f + textH(11.f, true) + 2.f + textH(16.5f, true) + 10.f;
         const float tileH = 74.f, tileGap = 6.f;
         const int tileCount = (int)tiles.size();
         int tileCols = 5;
-        if ((IW - 4.f * tileGap) / 5.f < 63.f) tileCols = 3;
+        if ((IW - 4.f * tileGap) / 5.f < 72.f) tileCols = 3;
         const float tileW = (IW - (tileCols - 1) * tileGap) / tileCols;
         const int tileRows = (tileCount + tileCols - 1) / tileCols;
         const float tilesH = tileRows * tileH + (tileRows - 1) * tileGap;
@@ -2402,8 +2403,8 @@ void renderFrame() {
         drawTextCxWt(fitText(np.text, pillFs, pillW - 12.f, WT_BOLD), pillX + pillW * 0.5f, pillY + (pillH - textH(pillFs, true)) * 0.5f,
                      pillFs, np.fg, WT_BOLD);
         const float titleW = pillX - (CX + PADC) - 8.f;
-        drawTextSp(fitText(ex.name, 10.f, titleW, WT_SEMI), CX + PADC, sy + 9.f, 10.f, withA(INK, 0.68f), true, 0.9f);
-        drawTextWt(fitText(sub.name, 16.5f, titleW, WT_BOLD), CX + PADC, sy + 9.f + textH(10.f, true) + 2.f, 16.5f, INK, WT_BOLD);
+        drawTextSp(fitText(ex.name, 11.f, titleW, WT_SEMI), CX + PADC, sy + 8.f, 11.f, withA(INK, 0.68f), true, 0.9f);
+        drawTextWt(fitText(sub.name, 16.5f, titleW, WT_BOLD), CX + PADC, sy + 8.f + textH(11.f, true) + 2.f, 16.5f, INK, WT_BOLD);
 
         float cy = sy + hH + 12.f;
         const float tx0 = CX + PADC;
@@ -2419,21 +2420,21 @@ void renderFrame() {
             fillRRect(tx, ty, tileW, tileH, 12.f, tl.tint);
             ringRRect(tx, ty, tileW, tileH, 12.f, 1.f, rgba(18, 50, 74, 0.07f));
             float cxm = tx + tileW * 0.5f;
-            drawTextCxWt(fitText(tl.label, 8.5f, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, 8.5f, INK2, WT_SEMI);
+            drawTextCxWt(fitText(tl.label, 9.8f, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, 9.8f, INK2, WT_SEMI);
             std::string big = fitText(tl.big, 16.f, tileW - 8.f, WT_BOLD);
-            float bw = textW(big, 16.f, WT_BOLD), uw = tl.unit.empty() ? 0.f : textW(tl.unit, 8.5f, WT_SEMI);
+            float bw = textW(big, 16.f, WT_BOLD), uw = tl.unit.empty() ? 0.f : textW(tl.unit, 9.8f, WT_SEMI);
             float total = bw + (uw > 0.f ? 3.f + uw : 0.f);
             if (total > tileW - 6.f) { uw = 0.f; total = bw; }
-            float bx = cxm - total * 0.5f, by = ty + 6.f + textH(8.5f, true) + 2.f;
+            float bx = cxm - total * 0.5f, by = ty + 6.f + textH(9.8f, true) + 2.f;
             drawTextWt(big, bx, by, 16.f, INK, WT_BOLD);
-            if (uw > 0.f) drawTextWt(tl.unit, bx + bw + 3.f, by + textH(16.f, true) - textH(8.5f, true) - 2.f, 8.5f, INK2, WT_SEMI);
+            if (uw > 0.f) drawTextWt(tl.unit, bx + bw + 3.f, by + textH(16.f, true) - textH(9.8f, true) - 2.f, 9.8f, INK2, WT_SEMI);
             if (!tl.sub.empty()) {
                 const float subMax = tileW - 6.f;
-                if (textW(tl.sub, 9.f, WT_MED) <= subMax) {
-                    drawTextCxWt(tl.sub, cxm, ty + tileH - 7.f - textH(9.f, false), 9.f, withA(INK2, 0.9f), WT_MED);
+                if (textW(tl.sub, 10.f, WT_MED) <= subMax) {
+                    drawTextCxWt(tl.sub, cxm, ty + tileH - 7.f - textH(10.f, false), 10.f, withA(INK2, 0.9f), WT_MED);
                 } else {
-                    // Wrap long sub-labels onto two small lines instead of truncating with "..."
-                    const float fs2 = 7.8f;
+                    // Wrap long sub-labels onto two lines cleanly instead of truncating with "..."
+                    const float fs2 = 9.2f;
                     std::vector<std::string> words;
                     {
                         std::string cur;
@@ -2472,7 +2473,7 @@ void renderFrame() {
             fillRRect(tx0, cy, IW, s.h, 14.f, s.bg);
             ringRRect(tx0, cy, IW, s.h, 14.f, 1.f, rgba(18, 50, 74, 0.06f));
             drawIcon(s.icon, tx0 + secPad, cy + secPad + 1.f, 14.f);
-            drawTextSp(s.label, tx0 + secPad + 21.f, cy + secPad + (secHdr - textH(10.5f, true)) * 0.5f, 10.5f, hex("#5A6E82"), true, 0.85f);
+            drawTextSp(s.label, tx0 + secPad + 21.f, cy + secPad + (secHdr - textH(10.5f, true)) * 0.5f, 10.5f, hex("#334155"), true, 0.85f);
             bulletList(s.items, tx0 + secPad, cy + secPad + secHdr + 7.f, IW - 2.f * secPad, VALC, true);
             cy += s.h + secGap;
         }
@@ -2548,11 +2549,11 @@ void renderFrame() {
                 float t = animTo("time:" + std::to_string(TIME_OPTIONS[i]), st.duration == TIME_OPTIONS[i] ? 1.f : 0.f, 15.f);
                 bool pr = pressedIn(px, py, cw, chipH);
                 if (t > 0.02f) softShadow(px, py, cw, chipH, 13.f, 8.f, 0.14f * t, 2.5f);
-                SDL_Color topC = lerpColor(hex("#F2F5F9"), BTN1, t);
-                SDL_Color botC = lerpColor(hex("#EEF2F6"), BTN2, t);
+                SDL_Color topC = lerpColor(hex("#E9EFF6"), BTN1, t);
+                SDL_Color botC = lerpColor(hex("#E4ECF4"), BTN2, t);
                 if (pr) { topC = lerpColor(topC, BLACK, 0.06f); botC = lerpColor(botC, BLACK, 0.06f); }
                 fillRRectG(px, py, cw, chipH, 13.f, vgrad(topC, botC, py, py + chipH));
-                ringRRect(px, py, cw, chipH, 13.f, 1.f, lerpColor(hex("#E2E8F0"), rgba(255, 255, 255, 0.20f), t));
+                ringRRect(px, py, cw, chipH, 13.f, 1.25f, lerpColor(hex("#B8C7D9"), rgba(255, 255, 255, 0.28f), t));
                 std::string lbl = std::to_string(TIME_OPTIONS[i]);
                 float blockH = textH(16.f, true) + 1.f + textH(10.f);
                 float by = py + (chipH - blockH) * 0.5f;
@@ -2659,7 +2660,8 @@ void renderFrame() {
         float dx = pr ? bx + bw * 0.01f : bx, dy = pr ? by + bh * 0.01f : by;
         float dw = pr ? bw * 0.98f : bw, dh = pr ? bh * 0.98f : bh;
         softShadow(dx, dy, dw, dh, 14.f, 10.f, pr ? 0.16f : 0.24f, 3.f);
-        fillRRect(dx, dy, dw, dh, 14.f, pr ? hex("#D4AC0D") : hex("#F1C40F"));
+        fillRRect(dx, dy, dw, dh, 14.f, pr ? hex("#EAB308") : hex("#FACC15"));
+        ringRRect(dx, dy, dw, dh, 14.f, 1.25f, hex("#FEF08A"));
         std::string lbl = "Select Paragraph";
         float tw = textW(lbl, 14.5f, WT_BOLD), aw = 13.f, gap2 = 8.f;
         float sx = dx + (dw - (tw + gap2 + aw)) * 0.5f;
@@ -2766,9 +2768,9 @@ Result evaluate(const Attempt& a) {
 namespace Embed {
 
 static float computeExamDens(int pw, int ph) {
-    float d = std::clamp((float)pw / 430.f, 0.72f, 3.0f);
+    float d = std::clamp((float)pw / 430.f, 0.88f, 3.6f);
     if (pw > ph) {
-        d = std::clamp(std::min((float)pw / 430.f, (float)ph / 560.f), 0.72f, 2.5f);
+        d = std::clamp(std::min((float)pw / 430.f, (float)ph / 450.f), 0.88f, 3.4f);
     }
     return std::round(d * 20.f) / 20.f;
 }

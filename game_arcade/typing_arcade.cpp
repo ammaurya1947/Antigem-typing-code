@@ -209,6 +209,7 @@ static TTF_Font* openFont(float px, bool bold) {
         TTF_Font* f = TTF_OpenFont(path, px);
         if (f) {
             if (bold) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
+            TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
             return f;
         }
     }
@@ -224,8 +225,8 @@ static void buildFonts() {
     clearText();
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
     fnt[0] = openFont(std::max(16.0f, (land ? 56.0f : 38.0f) * U), true);
-    fnt[1] = openFont(std::max(14.0f, 30.0f * U), true);
-    fnt[2] = openFont(std::max(13.0f, 19.0f * U), false);
+    fnt[1] = openFont(std::max(15.0f, 31.0f * U), true);
+    fnt[2] = openFont(std::max(15.0f, 21.5f * U), false);
     fontU = U;
     fontLand = land;
 }
@@ -256,9 +257,10 @@ static float text(int f, const std::string& s, float x, float cy, int anchor, Co
     SDL_Texture* t = getTex(f, s, w, h);
     if (!t) return 0;
     float dx = anchor == 1 ? x - w / 2.0f : (anchor == 2 ? x - w : x);
+    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST);
     SDL_SetTextureColorMod(t, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t, c.a);
-    SDL_FRect d{dx, cy - h / 2.0f, (float)w, (float)h};
+    SDL_FRect d{std::round(dx), std::round(cy - h / 2.0f), (float)w, (float)h};
     SDL_RenderTexture(rd, t, nullptr, &d);
     return (float)w;
 }
@@ -280,15 +282,18 @@ static float textFit(int f, const std::string& s, float x, float cy, float maxW,
     SDL_Texture* t = getTex(useF, s, w, h);
     if (!t) return 0.0f;
     float dw = (float)w, dh = (float)h;
+    bool scaled = false;
     if (dw > maxW) {
         float k = maxW / dw;
         dw = maxW;
         dh = std::max(1.0f, dh * k);
+        scaled = true;
     }
     float dx = anchor == 1 ? x - dw * 0.5f : (anchor == 2 ? x - dw : x);
+    SDL_SetTextureScaleMode(t, scaled ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
     SDL_SetTextureColorMod(t, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t, c.a);
-    SDL_FRect d{dx, cy - dh * 0.5f, dw, dh};
+    SDL_FRect d{scaled ? dx : std::round(dx), scaled ? (cy - dh * 0.5f) : std::round(cy - dh * 0.5f), dw, dh};
     SDL_RenderTexture(rd, t, nullptr, &d);
     return dw;
 }
@@ -328,9 +333,56 @@ static R bannerR;
 static R cardR[3];
 
 static int g_sel = 0;
-static bool g_loaded = false;   // first frame is shown before the heavy baking starts
 static SDL_Texture* ptex[3] = {nullptr, nullptr, nullptr};   // each game's menu preview, rendered ONCE
 static int ptw[3] = {0, 0, 0}, pth[3] = {0, 0, 0};
+static int pWantW[3] = {0, 0, 0}, pWantH[3] = {0, 0, 0}, pWantN[3] = {0, 0, 0};
+
+// Bump this whenever a game's menu artwork changes so old cached thumbnails are ignored.
+static const int kPreviewCacheVersion = 1;
+
+// Small mismatch is fine because the preview is stretched into the card frame anyway;
+// this prevents layout jitter from re-baking the previews every frame.
+static bool previewSizeClose(int a, int b) {
+    int d = std::abs(a - b);
+    return d <= std::max(3, std::max(a, b) / 40);
+}
+
+static std::string previewCachePath(int i) {
+    static bool init = false;
+    static std::string dir;
+    if (!init) {
+        init = true;
+        if (char* p = SDL_GetPrefPath("TypingMaestro", "Arcade")) {
+            dir = p;
+            SDL_free(p);
+        }
+    }
+    if (dir.empty()) return {};
+    return dir + "hubpreview_v" + std::to_string(kPreviewCacheVersion) + "_" +
+           std::to_string(i) + ".png";
+}
+
+// Persistent preview cache: first run bakes the three previews once and stores them as
+// PNGs in the app's prefs dir; every later hub open / app launch loads them immediately.
+static bool loadCachedPreview(int i, int iw, int ih) {
+    std::string path = previewCachePath(i);
+    if (path.empty()) return false;
+    SDL_Surface* sf = SDL_LoadPNG(path.c_str());
+    if (!sf) return false;
+    if (!previewSizeClose(sf->w, iw) || !previewSizeClose(sf->h, ih)) {
+        SDL_DestroySurface(sf);
+        return false;
+    }
+    SDL_Texture* t = SDL_CreateTextureFromSurface(rd, sf);
+    SDL_DestroySurface(sf);
+    if (!t) return false;
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
+    if (ptex[i]) SDL_DestroyTexture(ptex[i]);
+    ptex[i] = t;
+    ptw[i] = iw;
+    pth[i] = ih;
+    return true;
+}
 
 // Renders the game's own menu preview into a texture one time (static banner).
 // It is stepped for ~1.4 s of game time first, so the menu has fully faded in.
@@ -347,11 +399,23 @@ static void renderPreview(int i, int iw, int ih, float S) {
     if (i == 0) { TypingSpace::hubPrepare(rd, W, H); TypingSpace::hubRender(iw, ih, S, 14); }
     else if (i == 1) { BubbleTyper::hubPrepare(rd, W, H); BubbleTyper::hubRender(iw, ih, S, 14); }
     else { TypeOrDie::hubPrepare(rd, W, H); TypeOrDie::hubRender(iw, ih, S, 14); }
+    SDL_Surface* shot = SDL_RenderReadPixels(rd, nullptr);
     SDL_SetRenderTarget(rd, prevTarget);
+    if (shot) {
+        std::string path = previewCachePath(i);
+        if (!path.empty()) {
+            std::string tmp = path + ".tmp";
+            if (SDL_SavePNG(shot, tmp.c_str())) {
+                std::remove(path.c_str());
+                if (std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
+            }
+        }
+        SDL_DestroySurface(shot);
+    }
 }
 
 // The banner IS the game's own menu preview (the left half of its menu screen).
-static void drawCard(int i, bool& preparedThisFrame) {
+static void drawCard(int i) {
     float e = (i == g_sel) ? 1.0f : 0.0f;   // selected card just gets a brighter border (no animation)
     R c = cardR[i];
     const GameInfo& gi = GI[i];
@@ -391,17 +455,29 @@ static void drawCard(int i, bool& preparedThisFrame) {
 
     int iw = std::max(8, (int)aw), ih = std::max(8, (int)ah);
     float S = std::min(ih / 720.0f, iw / 440.0f);   // game world is 720 units tall; keep its content in view
-    bool needsPrep = (!ptex[i] || ptw[i] != iw || pth[i] != ih);
-    if (g_loaded && needsPrep && !preparedThisFrame) {
-        renderPreview(i, iw, ih, S);   // amortize: at most 1 game prepared per frame
-        preparedThisFrame = true;
+    bool havePreview = ptex[i] && previewSizeClose(ptw[i], iw) && previewSizeClose(pth[i], ih);
+    if (!havePreview) {
+        if (loadCachedPreview(i, iw, ih)) {
+            pWantN[i] = 0;
+        } else if (!ptex[i]) {
+            // First-ever run: bake this preview now (and persist it), so no placeholder is shown.
+            renderPreview(i, iw, ih, S);
+            pWantN[i] = 0;
+        } else {
+            // Window resized: wait for the new size to settle before re-baking.
+            if (pWantW[i] == iw && pWantH[i] == ih) pWantN[i]++;
+            else { pWantW[i] = iw; pWantH[i] = ih; pWantN[i] = 1; }
+            if (pWantN[i] >= 2) {
+                pWantN[i] = 0;
+                renderPreview(i, iw, ih, S);
+            }
+        }
     }
     float artRad = std::max(4.0f, rad - in * 0.6f);
     if (ptex[i]) {
         rrTextured(ptex[i], std::floor(ax), std::floor(ay), (float)iw, (float)ih, artRad);
     } else {
         rround(std::floor(ax), std::floor(ay), (float)iw, (float)ih, artRad, C(12, 16, 40));
-        textFit(2, "Loading...", std::floor(ax) + iw * 0.5f, std::floor(ay) + ih * 0.5f, (float)iw - 12.0f, 1, C(160, 174, 215));
     }
 
     if (land) {
@@ -419,13 +495,13 @@ static void drawCard(int i, bool& preparedThisFrame) {
             textFit(2, gi.tag, tx, yTag, tw, 0, gi.accent);
             float yHow = yTag + h2 * 1.15f + 4.0f;
             if (yHow + h2 * 0.5f <= py - 4.0f)
-                wrap(2, gi.how, tx, yHow, tw, py - 4.0f, C(176, 186, 226));
+                wrap(2, gi.how, tx, yHow, tw, py - 4.0f, C(210, 220, 248));
         }
     }
-    rround(px, py, pillW, pillH, pillH * 0.5f, e > 0 ? Col{255, 255, 255, 255} : Col{208, 215, 238, 255});
+    rround(px, py, pillW, pillH, pillH * 0.5f, e > 0 ? Col{255, 255, 255, 255} : Col{238, 244, 255, 255});
     int playFont = (h1 + 8.0f <= pillH) ? 1 : 2;
-    textFit(playFont, "PLAY", px + pillW * 0.5f, py + pillH * 0.5f, pillW - 16.0f, 1, C(27, 34, 96));
-    rrStroke(c.x, c.y, c.w, c.h, rad, bw, lerpC(C(70, 80, 150), Col{255, 255, 255, 255}, e));
+    textFit(playFont, "PLAY", px + pillW * 0.5f, py + pillH * 0.5f, pillW - 16.0f, 1, C(15, 23, 82));
+    rrStroke(c.x, c.y, c.w, c.h, rad, std::max(1.5f, bw), lerpC(C(96, 118, 192), Col{255, 255, 255, 255}, e));
 }
 
 static int hit(float x, float y) {
@@ -436,8 +512,11 @@ static int hit(float x, float y) {
 
 
 static void shutdown() {
-    for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; ptw[k] = pth[k] = 0; }
-    g_loaded = false;
+    for (int k = 0; k < 3; ++k) {
+        if (ptex[k]) SDL_DestroyTexture(ptex[k]);
+        ptex[k] = nullptr; ptw[k] = pth[k] = 0;
+        pWantW[k] = pWantH[k] = pWantN[k] = 0;
+    }
     clearText();
     for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
 }
@@ -455,8 +534,8 @@ static float headerPad = 16.f, headerH = 48.f;
 static void layoutSize(int pw, int ph) {
     W = std::max(1, pw); H = std::max(1, ph);
     land = W >= H * 1.1f;
-    U = land ? std::min(W / 1280.0f, H / 720.0f) : std::min(W / 720.0f, H / 1280.0f);
-    U = std::max(0.35f, U);
+    U = land ? std::min(W / 1160.0f, H / 640.0f) : std::min(W / 680.0f, H / 1200.0f);
+    U = std::max(0.82f, U);
     float pad = std::max(12.0f, 22.0f * U);
     // Keep the back button a comfortable touch target even at small portrait scales.
     float bw = std::max((land ? 140.0f : 148.0f) * U, 116.f), bh = std::max((land ? 38.0f : 40.0f) * U, 44.f);
@@ -478,6 +557,7 @@ static void layoutSize(int pw, int ph) {
     } else {
         float ch = std::min((ih - 2 * g) / 3.0f, iw * 0.66f);
         float cw = std::min(iw, ch * 1.55f);
+        ch *= 0.6f;   // phone mode: 40% shorter cards while keeping the full card width
         float totalH = 3 * ch + 2 * g;
         float bx = (W - cw) * 0.5f;
         float by = (pad + headH) + (maxBH - totalH) * 0.5f;
@@ -545,8 +625,11 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
         break;
     case SDL_EVENT_RENDER_TARGETS_RESET:
     case SDL_EVENT_RENDER_DEVICE_RESET:
-        for (int k = 0; k < 3; ++k) { if (ptex[k]) SDL_DestroyTexture(ptex[k]); ptex[k] = nullptr; ptw[k] = pth[k] = 0; }
-        g_loaded = false;
+        for (int k = 0; k < 3; ++k) {
+            if (ptex[k]) SDL_DestroyTexture(ptex[k]);
+            ptex[k] = nullptr; ptw[k] = pth[k] = 0;
+            pWantW[k] = pWantH[k] = pWantN[k] = 0;
+        }
         clearText(); fontU = -1.0f;
         TypingSpace::hubInvalidate(); BubbleTyper::hubInvalidate(); TypeOrDie::hubInvalidate();
         break;
@@ -575,9 +658,7 @@ void embedDraw(SDL_Renderer* r, int pw, int ph) {
            e_backHov ? C(75, 92, 175, 255) : C(36, 44, 108, 255));
     textFit(2, "< Back Home", backR.x + backR.w * 0.5f, backR.y + backR.h * 0.5f, backR.w - 16.0f, 1, C(235, 242, 255));
     rround(bannerR.x, bannerR.y, bannerR.w, bannerR.h, std::max(14.0f, 26.0f * U), C(24, 30, 88));
-    bool preparedThisFrame = false;
-    for (int i = 0; i < 3; ++i) drawCard(i, preparedThisFrame);
-    if (!g_loaded) g_loaded = true;
+    for (int i = 0; i < 3; ++i) drawCard(i);
 }
 }  // namespace Hub
 

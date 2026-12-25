@@ -191,42 +191,42 @@ const char* deckTitle(int lang, int shift) {
 HeatPalette heatColors(bool special, bool hasData, int acc) {
     HeatPalette p;
     if (special) {
-        p.fill = 0x22293A;
-        p.border = 0x374151;
-        p.text = 0xCBD5E1;
+        p.fill = 0x1D263B;
+        p.border = 0x475A7E;
+        p.text = 0xE2E8F0;
         p.dot = 0x64748B;
         p.tierName = "Special";
         return p;
     }
     if (!hasData) {
-        p.fill = 0x1B2336;
-        p.border = 0x334155;
-        p.text = 0x94A3B8;
-        p.dot = 0x475569;
+        p.fill = 0x161F33;
+        p.border = 0x3E5278;
+        p.text = 0xCBD5E1;
+        p.dot = 0x64748B;
         p.tierName = "Untyped";
         return p;
     }
     if (acc >= 96) {
-        p.fill = 0x1B5E4B; p.border = 0x32705D; p.text = 0xD1FAE5; p.dot = 0x34A883; p.tierName = "Mastered";
+        p.fill = 0x0F5D46; p.border = 0x34D399; p.text = 0xECFDF5; p.dot = 0x10B981; p.tierName = "Mastered";
     } else if (acc >= 92) {
-        p.fill = 0x1E4E6E; p.border = 0x356280; p.text = 0xE0F2FE; p.dot = 0x3B82B8; p.tierName = "Good";
+        p.fill = 0x154A73; p.border = 0x38BDF8; p.text = 0xE0F2FE; p.dot = 0x38BDF8; p.tierName = "Good";
     } else if (acc >= 88) {
-        p.fill = 0x472A6E; p.border = 0x5B3F82; p.text = 0xF3E8FF; p.dot = 0x8B5CC4; p.tierName = "Average";
+        p.fill = 0x432372; p.border = 0xA78BFA; p.text = 0xF3E8FF; p.dot = 0xA78BFA; p.tierName = "Average";
     } else if (acc >= 85) {
-        p.fill = 0x6E421B; p.border = 0x805531; p.text = 0xFEF3C7; p.dot = 0xD08A3C; p.tierName = "Weak";
+        p.fill = 0x703B12; p.border = 0xF59E0B; p.text = 0xFEF3C7; p.dot = 0xF59E0B; p.tierName = "Weak";
     } else {
-        p.fill = 0x6E2238; p.border = 0x80384C; p.text = 0xFFE4E6; p.dot = 0xD6546E; p.tierName = "Needs work";
+        p.fill = 0x731C32; p.border = 0xFB7185; p.text = 0xFFE4E6; p.dot = 0xF43F5E; p.tierName = "Needs work";
     }
     return p;
 }
 
 const std::vector<LegendItem>& legendItems() {
     static const std::vector<LegendItem> items = {
-        {"Mastered",   0x34A883},
-        {"Good",       0x3B82B8},
-        {"Average",    0x8B5CC4},
-        {"Weak",       0xD08A3C},
-        {"Needs work", 0xD6546E},
+        {"Mastered",   0x10B981},
+        {"Good",       0x38BDF8},
+        {"Average",    0xA78BFA},
+        {"Weak",       0xF59E0B},
+        {"Needs work", 0xF43F5E},
     };
     return items;
 }

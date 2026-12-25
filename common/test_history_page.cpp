@@ -70,6 +70,10 @@ std::vector<Record>& recordStore() {
 // Colors & AA Geometry Primitives (card-rendering-rules compliant)
 // -----------------------------------------------------------------------------
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+std::string dateOnlyStr(const std::string& s) {
+    size_t sp = s.find(' ');
+    return sp == std::string::npos ? s : s.substr(0, sp);
+}
 
 SDL_Color rgba(int r, int g, int b, float a = 1.f) {
     return SDL_Color{(Uint8)r, (Uint8)g, (Uint8)b, (Uint8)std::lround(clampf(a, 0.f, 1.f) * 255.f)};
@@ -403,7 +407,7 @@ TTF_Font* fontWt(float pxF, int wt) {
         const char* fb = (wt >= 2) ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf";
         f = TTF_OpenFont(fb, (float)px);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     st.fonts[key] = f;
     return f;
 }
@@ -419,7 +423,7 @@ TTF_Font* devaFontWt(float pxF, int wt) {
         for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
         st.devaFonts.clear();
     }
-    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     st.devaFonts[key] = df;
     return df;
 }
@@ -496,7 +500,7 @@ Tex makeTex(const std::string& s, float pxF, int wt) {
             tx.t = SDL_CreateTextureFromSurface(g_ren, sf);
             if (tx.t) {
                 SDL_SetTextureBlendMode(tx.t, SDL_BLENDMODE_BLEND);
-                SDL_SetTextureScaleMode(tx.t, SDL_SCALEMODE_LINEAR);
+                SDL_SetTextureScaleMode(tx.t, SDL_SCALEMODE_NEAREST);
                 tx.w = (float)sf->w;
                 tx.h = (float)sf->h;
             }
@@ -566,10 +570,17 @@ void renderFrame() {
     const float W = (float)g_pw, H = (float)g_ph;
     const float s = g_s;
 
-    // Deep cosmic-navy gradient matching Typing Maestro HUD
-    fillRectG(0.f, 0.f, W, H, vgrad(hex(0x0B152A), hex(0x070E1D), 0.f, H));
-    radialGlow(W * 0.85f, 40.f * s, 260.f * s, hex(0x38BDF8, 0.14f));
-    radialGlow(W * 0.12f, H * 0.72f, 280.f * s, hex(0x818CF8, 0.10f));
+    const bool phoneLayoutBg = (g_ph > g_pw) || (g_pw < 700);
+    // Page backdrop: darker slate on phone so the solid test cards clearly stand out.
+    if (phoneLayoutBg) {
+        fillRectG(0.f, 0.f, W, H, vgrad(hex(0x050914), hex(0x02040A), 0.f, H));
+        radialGlow(W * 0.85f, 40.f * s, 210.f * s, hex(0x38BDF8, 0.07f));
+    } else {
+        // Deep cosmic-navy gradient matching Typing Maestro HUD
+        fillRectG(0.f, 0.f, W, H, vgrad(hex(0x091124), hex(0x050914), 0.f, H));
+        radialGlow(W * 0.85f, 40.f * s, 210.f * s, hex(0x38BDF8, 0.09f));
+        radialGlow(W * 0.12f, H * 0.72f, 220.f * s, hex(0x818CF8, 0.07f));
+    }
 
     const auto& allRecs = recordStore();
     static const char* FILTERS[6] = {"All", "Raw", "Custom", "Exam", "Sprint", "Race"};
@@ -598,15 +609,16 @@ void renderFrame() {
     const int avgWpm = g_cachedAvgWpm;
     const int avgAcc = g_cachedAvgAcc;
 
-    const float padX = 20.f * s;
-    const float hdrH = 54.f * s;
-    const bool narrow = (W < 680.f * s);
+    const bool phone = (g_ph > g_pw) || (g_pw < 700);
+    const bool narrow = phone;
+    const float padX = (phone ? 18.f : 20.f) * s;
+    const float hdrH = (phone ? 64.f : 54.f) * s;
 
     // ---- Header Bar ----
     g_inputOn = true;
     g_clipTop = 0.f; g_clipBot = H;
     {
-        float btnD = 32.f * s, bx = padX, by = (hdrH - btnD) * 0.5f;
+        float btnD = (phone ? 42.f : 32.f) * s, bx = padX, by = (hdrH - btnD) * 0.5f;
         float bcx = bx + btnD * 0.5f, bcy = by + btnD * 0.5f;
         bool pr = pressedIn(bx - 6.f * s, by - 6.f * s, btnD + 12.f * s, btnD + 12.f * s);
         fillCircle(bcx, bcy, btnD * 0.5f, hex(0xFFFFFF, pr ? 0.24f : 0.12f));
@@ -622,14 +634,15 @@ void renderFrame() {
         char sumTxt[96];
         std::snprintf(sumTxt, sizeof(sumTxt), "%zu Tests   |   Avg %d WPM   |   %d%% Acc",
                       filtered.size(), avgWpm, avgAcc);
-        float sSz = (narrow ? 10.8f : 11.5f) * s;
-        float sw = std::min(W - 2.f * padX, textW(sumTxt, sSz, 2) + 22.f * s);
-        float sh = 26.f * s;
+        float sSz = (phone ? 12.8f : 11.5f) * s;
+        float sw = std::min(W - 2.f * padX, textW(sumTxt, sSz, 2) + 26.f * s);
+        if (phone) sw = W - 2.f * padX;
+        float sh = (phone ? 34.f : 26.f) * s;
         float sx = narrow ? padX : (W - padX - sw);
-        float sy = narrow ? (hdrH + 2.f * s) : (bcy - sh * 0.5f);
+        float sy = narrow ? (hdrH + 3.f * s) : (bcy - sh * 0.5f);
 
         float titleX = bx + btnD + 12.f * s;
-        float titleSz = (narrow ? 18.f : 19.f) * s;
+        float titleSz = (phone ? 21.f : 19.f) * s;
         float titleMaxW = std::max(40.f, (narrow ? (W - padX) : (sx - 12.f * s)) - titleX);
         float t1w = textW("All Test ", titleSz, 3);
         float t2w = textW("History", titleSz, 3);
@@ -647,13 +660,13 @@ void renderFrame() {
     }
 
     // ---- Filter Chips Row (wraps cleanly on narrow screens) ----
-    float topArea = hdrH + (narrow ? 36.f * s : 6.f * s);
+    float topArea = hdrH + (phone ? 46.f * s : 6.f * s);
     {
-        float cx = padX, cy = topArea, ch = 32.f * s;
-        float cSz = 11.5f * s;
+        float cx = padX, cy = topArea, ch = (phone ? 37.f : 32.f) * s;
+        float cSz = (phone ? 12.8f : 11.5f) * s;
         for (int i = 0; i < 6; ++i) {
             std::string lbl = FILTERS[i];
-            float cw = textW(lbl, cSz, 2) + 24.f * s;
+            float cw = textW(lbl, cSz, 2) + (phone ? 23.f : 24.f) * s;
             if (cx > padX && cx + cw > W - padX) {
                 cx = padX;
                 cy += ch + 8.f * s;
@@ -661,12 +674,12 @@ void renderFrame() {
             float t = animSlot(g_fltAnim[i], i == g_filterIdx ? 1.f : 0.f, 16.f);
             float hx = cx - 3.f * s, hy = cy - 3.f * s, hw = cw + 6.f * s, hh = ch + 6.f * s;
             bool pr = pressedIn(hx, hy, hw, hh);
-            SDL_Color bg = lerpCol(hex(0x132033, 0.85f), hex(0x0284C7, 0.92f), t);
+            SDL_Color bg = lerpCol(hex(0x111B30, 0.94f), hex(0x0284C7, 0.98f), t);
             if (pr) bg = lerpCol(bg, hex(0xFFFFFF), 0.10f);
             fillRR(cx, cy, cw, ch, ch * 0.5f, bg);
-            ringRR(cx, cy, cw, ch, ch * 0.5f, 1.f * s, lerpCol(hex(0x334155, 0.75f), hex(0x38BDF8, 0.85f), t));
+            ringRR(cx, cy, cw, ch, ch * 0.5f, 1.25f * s, lerpCol(hex(0x475E88, 0.85f), hex(0x38BDF8, 0.95f), t));
             drawTextCx(lbl, cx + cw * 0.5f, cy + (ch - textH(cSz, 2)) * 0.5f, cSz,
-                       lerpCol(hex(0xCBD5E1), hex(0xFFFFFF), t), i == g_filterIdx ? 3 : 2);
+                       lerpCol(hex(0xDCE6F5), hex(0xFFFFFF), t), i == g_filterIdx ? 3 : 2);
             if (tapped(hx, hy, hw, hh)) {
                 g_filterIdx = i;
                 g_scrollY = 0.f;
@@ -687,9 +700,9 @@ void renderFrame() {
 
     const int cols = narrow ? 1 : 2;
     const float colGap = 14.f * s;
-    const float rowGap = 12.f * s;
+    const float rowGap = (phone ? 14.f : 12.f) * s;
     const float cardW = (cols == 1) ? (W - 2.f * padX) : ((W - 2.f * padX - colGap) * 0.5f);
-    const float cardH = 104.f * s;
+    const float cardH = (phone ? 128.f : 104.f) * s;
 
     const int n = (int)filtered.size();
     const int rows = (n + cols - 1) / cols;
@@ -706,62 +719,74 @@ void renderFrame() {
         if (y > listTop + listH + 8.f || y + cardH < listTop - 8.f) continue;
 
         bool cardPr = pressedIn(x, y, cardW, cardH);
-        shadowRR(x, y, cardW, cardH, 14.f * s, 10.f * s, 0.32f, 3.f * s);
-        fillRRG(x, y, cardW, cardH, 14.f * s,
-                vgrad(cardPr ? hex(0x1D324C, 0.92f) : hex(0x16263A, 0.88f), hex(0x0E1B2B, 0.92f), y, y + cardH));
-        ringRR(x, y, cardW, cardH, 14.f * s, 1.2f * s, hex(0x38BDF8, 0.26f));
+        float cr = (phone ? 18.f : 14.f) * s;
+        shadowRR(x, y, cardW, cardH, cr, 10.f * s, 0.32f, 3.f * s);
+        if (phone) {
+            fillRR(x, y, cardW, cardH, cr, cardPr ? hex(0x22365A) : hex(0x17273F));
+        } else {
+            fillRRG(x, y, cardW, cardH, cr,
+                    vgrad(cardPr ? hex(0x182A46, 0.97f) : hex(0x111E34, 0.96f), hex(0x091120, 0.98f), y, y + cardH));
+        }
+        ringRR(x, y, cardW, cardH, cr, 1.35f * s, hex(phone ? 0x4F8FD6 : 0x38BDF8, phone ? 0.58f : 0.45f));
 
         // Card Top Row: Mode Title + Language Tag + Review > Pill
-        float px = x + 15.f * s;
-        float r1y = y + 22.f * s;
+        float px = x + (phone ? 17.f : 15.f) * s;
+        float r1y = y + (phone ? 28.f : 22.f) * s;
 
-        float revW = textW("Review >", 10.5f * s, 2) + 20.f * s;
-        float revH = 24.f * s;
-        float revX = x + cardW - 14.f * s - revW;
+        float revSz = (phone ? 12.2f : 10.5f) * s;
+        float revW = textW("Review >", revSz, 2) + (phone ? 24.f : 20.f) * s;
+        float revH = (phone ? 32.f : 24.f) * s;
+        float revX = x + cardW - (phone ? 16.f : 14.f) * s - revW;
         float revY = r1y - revH * 0.5f;
         bool revPr = pressedIn(revX, revY, revW, revH);
-        fillRR(revX, revY, revW, revH, revH * 0.5f, revPr ? hex(0x1E2D45, 0.95f) : hex(0x0B1426, 0.88f));
-        ringRR(revX, revY, revW, revH, revH * 0.5f, 1.f * s, hex(0x94A3B8, revPr ? 0.72f : 0.45f));
-        drawTextCx("Review >", revX + revW * 0.5f, revY + (revH - textH(10.5f * s, 2)) * 0.5f,
-                   10.5f * s, hex(0xE2E8F0), 2);
+        fillRR(revX, revY, revW, revH, revH * 0.5f, revPr ? hex(0x1B4A6E, 0.98f) : hex(0x0E243B, 0.96f));
+        ringRR(revX, revY, revW, revH, revH * 0.5f, 1.2f * s, hex(0x38BDF8, revPr ? 0.90f : 0.65f));
+        drawTextCx("Review >", revX + revW * 0.5f, revY + (revH - textH(revSz, 2)) * 0.5f,
+                   revSz, hex(0xE0F2FE), 2);
 
-        float langW = textW(rec.lang, 9.5f * s, 3) + 14.f * s;
-        float langH = 19.f * s;
-        float langX = revX - 8.f * s - langW;
+        float langSz = (phone ? 11.2f : 9.5f) * s;
+        float langW = textW(rec.lang, langSz, 3) + (phone ? 16.f : 14.f) * s;
+        float langH = (phone ? 25.f : 19.f) * s;
+        float langX = revX - (phone ? 9.f : 8.f) * s - langW;
         float langY = r1y - langH * 0.5f;
         bool isHi = (rec.lang == "HI");
         fillRR(langX, langY, langW, langH, langH * 0.5f,
                isHi ? hex(0x7C2D12, 0.55f) : hex(0x1E3A8A, 0.55f));
         ringRR(langX, langY, langW, langH, langH * 0.5f, 1.f * s,
                isHi ? hex(0xFB923C, 0.50f) : hex(0x60A5FA, 0.45f));
-        drawTextCx(rec.lang, langX + langW * 0.5f, langY + (langH - textH(9.5f * s, 3)) * 0.5f,
-                   9.5f * s, isHi ? hex(0xFDBA74) : hex(0xBFDBFE), 3);
+        drawTextCx(rec.lang, langX + langW * 0.5f, langY + (langH - textH(langSz, 3)) * 0.5f,
+                   langSz, isHi ? hex(0xFDBA74) : hex(0xBFDBFE), 3);
 
+        int titleWt = phone ? 0 : 3;
+        float titleSz = (phone ? 15.0f : 14.f) * s;
         float titleMaxW = std::max(40.f, langX - px - 10.f * s);
-        drawText(rec.mode, px, r1y - textH(14.f * s, 3) * 0.5f, 14.f * s, hex(0xFFFFFF), 3, titleMaxW);
+        drawText(rec.mode, px, r1y - textH(titleSz, titleWt) * 0.5f, titleSz, hex(0xFFFFFF), titleWt, titleMaxW);
 
         // Divider Line
-        fillRect(px, y + 43.f * s, cardW - 30.f * s, std::max(1.f, 1.f * s), hex(0xFFFFFF, 0.11f));
+        fillRect(px, y + (phone ? 56.f : 43.f) * s, cardW - 2.f * (px - x), std::max(1.f, 1.f * s), hex(0xFFFFFF, 0.11f));
 
         // Bottom 4-Column Metric Row: WPM | ACCURACY (NO progress bar!) | DURATION | DATE
-        const float innerW = cardW - 30.f * s;
-        const float frac[4] = {0.20f, 0.24f, 0.24f, 0.32f};
+        const float innerW = cardW - 2.f * (px - x);
+        const float frac[4] = {phone ? 0.19f : 0.20f, phone ? 0.25f : 0.24f, 0.24f, 0.32f};
         const char* hdrs[4] = {"WPM", "ACCURACY", "DURATION", "DATE"};
         float cx = px;
-        float lblY = y + 54.f * s;
-        float valY = y + 71.f * s;
+        float lblY = y + (phone ? 71.f : 54.f) * s;
+        float valY = y + (phone ? 94.f : 71.f) * s;
+        float lblSz = (phone ? 10.8f : 9.2f) * s;
+        float valSz = (phone ? 17.f : 13.5f) * s;
         for (int col = 0; col < 4; ++col) {
             float cw = innerW * frac[col];
-            drawText(hdrs[col], cx, lblY, 9.2f * s, hex(0x94A3B8), 2, cw - 4.f * s);
+            drawText(hdrs[col], cx, lblY, lblSz, hex(0xCBD5E1), 2, cw - 4.f * s);
+            float vsz = (col == 2) ? valSz * 0.93f : (col == 3 ? valSz * 0.80f : valSz);
             if (col == 0) {
-                drawText(rec.wpm, cx, valY, 13.5f * s, hex(0x7DD3FC), 3, cw - 4.f * s);
+                drawText(rec.wpm, cx, valY, vsz, hex(0x7DD3FC), 3, cw - 4.f * s);
             } else if (col == 1) {
                 SDL_Color ac = rec.acc >= 90 ? hex(0x34D399) : (rec.acc >= 85 ? hex(0x38BDF8) : hex(0xF0A868));
-                drawText(std::to_string(rec.acc) + "%", cx, valY, 13.5f * s, ac, 3, cw - 4.f * s);
+                drawText(std::to_string(rec.acc) + "%", cx, valY, vsz, ac, 3, cw - 4.f * s);
             } else if (col == 2) {
-                drawText(rec.dur, cx, valY, 13.f * s, hex(0xF1F5F9), 2, cw - 4.f * s);
+                drawText(rec.dur, cx, valY, vsz, hex(0xF1F5F9), 2, cw - 4.f * s);
             } else {
-                drawText(rec.date, cx, valY, 12.2f * s, hex(0xCBD5E1), 2, cw - 2.f * s);
+                drawText(phone ? dateOnlyStr(rec.date) : rec.date, cx, valY + (phone ? 1.f * s : 0.f), vsz, hex(0xCBD5E1), 2, cw - 2.f * s);
             }
             cx += cw;
         }
@@ -775,7 +800,7 @@ void renderFrame() {
     if (n == 0) {
         float maxEW = std::max(80.f, W - 2.f * padX);
         const char* msg = "No tests recorded in this category yet.";
-        float esz = 14.f * s;
+        float esz = (phone ? 16.f : 14.f) * s;
         if (textW(msg, esz, 2) <= maxEW) {
             drawTextCx(msg, W * 0.5f, listTop + listH * 0.42f, esz, hex(0x94A3B8), 2);
         } else {
@@ -788,17 +813,26 @@ void renderFrame() {
 
     // Subtle Scrollbar when content overflows
     if (g_scrollMax > 2.f) {
+        float sbW = (phone ? 5.f : 4.f) * s;
         float sbH = std::max(28.f * s, listH * (listH / totalH));
         float sbY = listTop + (listH - sbH) * (g_scrollY / g_scrollMax);
-        fillRR(W - 8.f * s, sbY, 4.f * s, sbH, 2.f * s, hex(0x38BDF8, 0.45f));
+        fillRR(W - 8.f * s, sbY, sbW, sbH, sbW * 0.5f, hex(0x38BDF8, 0.45f));
     }
 }
 
 void updateScale(int pw, int ph) {
     if (pw > 0 && ph > 0) {
         g_pw = pw; g_ph = ph;
-        const bool phoneNarrow = (pw < 700);
-        g_s = phoneNarrow ? clampf((float)pw / 410.f, 0.72f, 3.2f) : clampf((float)pw / 840.f, 0.72f, 2.5f);
+        const bool portrait = (ph > pw);
+        const bool phoneCompact = portrait || (pw < 700);
+        if (phoneCompact) {
+            float s = (float)pw / 410.f;
+            if (portrait) s = std::min(s, (float)ph / 760.f);
+            g_s = clampf(s, 0.85f, 3.6f);
+        } else {
+            const float denom = (pw <= 1024) ? 740.f : 820.f;
+            g_s = clampf((float)pw / denom, 0.92f, 3.4f);
+        }
     }
 }
 

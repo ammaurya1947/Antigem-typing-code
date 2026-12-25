@@ -1136,6 +1136,7 @@ static const int MAX_START_LEVEL = 10;
 
 static Settings g_set;
 static SDL_Texture* g_bg = nullptr;
+static int g_bgW = 0, g_bgH = 0;
 
 // Static background (gradient + nebulae + vignette) baked once at half resolution.
 // Create every corner texture we can need up-front (no first-use hitch later).
@@ -1146,6 +1147,7 @@ static void prewarmRound() {
 static void bakeBackground() {
     if (g_bg) SDL_DestroyTexture(g_bg);
     g_bg = nullptr;
+    g_bgW = g_bgH = 0;
 
     int bw = std::max(64, V.W / 2);
     int bh = std::max(64, V.H / 2);
@@ -1198,6 +1200,7 @@ static void bakeBackground() {
 
     g_bg = SDL_CreateTextureFromSurface(g_rd, surf);
     SDL_DestroySurface(surf);
+    if (g_bg) { g_bgW = V.W; g_bgH = V.H; }
 }
 
 // =====================================================================
@@ -3858,7 +3861,13 @@ static bool g_hubReady = false;
 static bool g_assetsBaked = false;
 static int g_hubW = 0, g_hubH = 0;
 static float g_hubSn = 1.0f;
-void hubInvalidate() { g_hubReady = false; g_assetsBaked = false; }
+void hubInvalidate() {
+    g_hubReady = false;
+    g_assetsBaked = false;
+    g_bgW = g_bgH = 0;
+    g_text.builtScale = -1.0f;
+    g_text.builtBig = false;
+}
 void hubPrepare(SDL_Renderer* rdr, int nW, int nH) {
     g_rd = rdr;
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
@@ -3934,7 +3943,7 @@ void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
     e_quit = false;
     e_assetsDirty = false;
     e_dtSmooth = 1.0f / 60.0f;
-    e_lastTheme = (g_bg && g_hubReady) ? 0 : -1;
+    e_lastTheme = (g_bg && g_hubReady && g_bgW == V.W && g_bgH == V.H) ? 0 : -1;
     e_lastScr = -1;
     e_lastHid = B_NONE;
     g_pressed = B_NONE;
@@ -4046,7 +4055,7 @@ bool stepAndDrawEmbed(float rawDt, int pw, int ph) {
         bakeAssets();
         e_lastTheme = -1;
     }
-    if (e_lastTheme != 0 || !g_bg) {
+    if (e_lastTheme != 0 || !g_bg || g_bgW != V.W || g_bgH != V.H) {
         bakeBackground();
         prewarmRound();
         e_lastTheme = 0;

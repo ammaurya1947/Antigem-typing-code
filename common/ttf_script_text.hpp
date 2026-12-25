@@ -60,7 +60,7 @@ inline const std::vector<unsigned char>& fb64Bytes(int idx) {
     return out;
 }
 
-inline TTF_Font* openMemFont(int idx, float px, TTF_HintingFlags hinting = TTF_HINTING_LIGHT) {
+inline TTF_Font* openMemFont(int idx, float px, TTF_HintingFlags hinting = TTF_HINTING_NORMAL) {
     const auto& bytes = fb64Bytes(idx);
     if (bytes.empty()) return nullptr;
     if (SDL_IOStream* io = SDL_IOFromConstMem(bytes.data(), bytes.size())) {
@@ -72,7 +72,7 @@ inline TTF_Font* openMemFont(int idx, float px, TTF_HintingFlags hinting = TTF_H
     return nullptr;
 }
 
-inline TTF_Font* openDevaFont(bool bold, float px, TTF_HintingFlags hinting = TTF_HINTING_LIGHT, const char* preferredPath = nullptr) {
+inline TTF_Font* openDevaFont(bool bold, float px, TTF_HintingFlags hinting = TTF_HINTING_NORMAL, const char* preferredPath = nullptr) {
     TTF_Font* fb = nullptr;
     bool fromBoldFace = bold;
     if (preferredPath && *preferredPath) {

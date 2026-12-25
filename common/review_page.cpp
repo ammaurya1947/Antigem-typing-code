@@ -71,17 +71,17 @@ Col mixc(const Col& a, const Col& b, float t) {
 }
 Col withA(Col c, float a) { c.a = a; return c; }
 
-// Permanent Slate Indigo backdrop (all 80 palette switcher options removed per spec)
-const uint32_t kBgHex    = 0x2E3556;
-const Col      C_GLASS   = rgb(0x161B2C);
+// Deep midnight indigo backdrop for crisp glass & vibrant metric contrast
+const uint32_t kBgHex    = 0x0B1021;
+const Col      C_GLASS   = rgb(0x12182C);
 const Col      C_TEXT    = rgb(0xFFFFFF);
-const Col      C_SEC     = rgb(0x9CA3C7);
-const Col      C_CYAN    = rgb(0x5EC8F2);
-const Col      C_BLUE    = rgb(0x5B8DEF);
-const Col      C_MAGENTA = rgb(0xF2647C);
-const Col      C_VIOLET  = rgb(0x8B7CF6);
-const Col      C_AMBER   = rgb(0xF5B84B);
-const Col      C_EMERALD = rgb(0x3DD6A0);
+const Col      C_SEC     = rgb(0xCBD5E1);
+const Col      C_CYAN    = rgb(0x22D3EE);
+const Col      C_BLUE    = rgb(0x3B82F6);
+const Col      C_MAGENTA = rgb(0xFB4D6D);
+const Col      C_VIOLET  = rgb(0x9D88F9);
+const Col      C_AMBER   = rgb(0xFBBF24);
+const Col      C_EMERALD = rgb(0x10B981);
 const Col      C_DARKTXT = rgb(0x0F172A);
 const Col      C_BLACK   = rgba(0, 0, 0, 1);
 
@@ -600,7 +600,7 @@ TTF_Font* getDevaFallback(bool bold, int px) {
             gFbFonts.erase(oit);
         }
     }
-    TTF_Font* fb = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_LIGHT);
+    TTF_Font* fb = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     gFbFonts[fkey] = fb;
     gFbFontLruIt[fkey] = gFbFontLru.insert(gFbFontLru.end(), fkey);
     return fb;
@@ -638,7 +638,7 @@ TTF_Font* getFont(int kind, int px) {
         if (f && (kind == 1 || kind == 3)) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
     }
     if (f) {
-        TTF_SetFontHinting(f, TTF_HINTING_LIGHT);
+        TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     }
     gFonts[key] = f;
     gFontLruIt[key] = gFontLru.insert(gFontLru.end(), key);
@@ -666,7 +666,7 @@ TexEntry* makeTex(uint64_t key, int kind, int px, const char* s) {
             e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
             e.w = sf->w; e.h = sf->h;
             SDL_DestroySurface(sf);
-            if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+            if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_NEAREST);
         }
     }
     e.failed = (e.tex == nullptr);
@@ -1374,7 +1374,7 @@ void glassBase(int idx, const F& fill, Col border, Col hot, float rad = 16.f) {
     fillRR(r, rad,
            linearG(0, r.y, 0, r.y + sheenH, stopsOf({{0.f, rgba(255, 255, 255, .055f)}, {1.f, rgba(255, 255, 255, 0)}})));
     Col bt = mixc(border, hot, hv);
-    strokeRR(r, rad, 1.f, linearG(0, r.y, 0, r.bottom(), stopsOf({{0.f, withA(bt, std::min(1.f, bt.a * 1.6f))}, {1.f, withA(bt, bt.a * .5f)}})));
+    strokeRR(r, rad, 1.3f, linearG(0, r.y, 0, r.bottom(), stopsOf({{0.f, withA(bt, std::min(1.f, bt.a * 1.85f))}, {1.f, withA(bt, std::min(1.f, bt.a * .75f))}})));
 }
 
 void triDp(float x0, float y0, float x1, float y1, float x2, float y2, Col c) {
@@ -1467,7 +1467,7 @@ R pressed(R r) {
 
 void drawHeader() {
     if (!beginCard(0)) return;
-    glassBase(0, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
+    glassBase(0, PSolid{C_GLASS}, rgba(255, 255, 255, .24f), rgba(255, 255, 255, .45f));
     const R& rk = L.rank;
     const float pulse = .5f;
     glowRR(rk, 18, 16, C_VIOLET, .18f);
@@ -1495,8 +1495,8 @@ void drawHeader() {
     std::string subRaw = S.isExam && S.examTargetKeystrokes > 0
         ? ("EXAM TARGET: " + std::to_string(S.keysTotal) + " / " + std::to_string(S.examTargetKeystrokes) + " KEYSTROKES")
         : "UNIFIED SESSION TELEMETRY & REVIEW";
-    std::string sub = ellipsize(F_SANS_B, 10.6f, subRaw, L.titleMaxW);
-    text(F_SANS_B, 10.6f, sub, L.titleX, L.titleCy + 15, C_SEC);
+    std::string sub = ellipsize(F_SANS_B, 11.2f, subRaw, L.titleMaxW);
+    text(F_SANS_B, 11.2f, sub, L.titleX, L.titleCy + 15, C_SEC);
 
     for (int k = 0; k < 2; k++) {
         bool isTime = k == 0;
@@ -1508,8 +1508,8 @@ void drawHeader() {
         float ix = b.w < 155.f ? b.x + 22.f : b.x + 28.f;
         float tx = b.w < 155.f ? b.x + 40.f : b.x + 48.f;
         float maxW = std::max(24.f, b.right() - 8.f - tx);
-        if (isTime) drawClock(ix, b.cy(), 9.5f, C_CYAN); else drawGlobe(ix, b.cy(), 9.5f, rgb(0xFF85B3));
-        text(F_SANS_B, 10.2f, ellipsize(F_SANS_B, 10.2f, isTime ? "DURATION" : "LANGUAGE", maxW), tx, b.cy() - 10, C_SEC);
+        if (isTime) drawClock(ix, b.cy(), 10.5f, C_CYAN); else drawGlobe(ix, b.cy(), 10.5f, rgb(0xFF85B3));
+        text(F_SANS_B, 11.0f, ellipsize(F_SANS_B, 11.0f, isTime ? "DURATION" : "LANGUAGE", maxW), tx, b.cy() - 10, C_SEC);
         float valFs = isTime ? 15.4f : (b.w < 165.f ? 12.6f : 14.6f);
         std::string val = ellipsize(isTime ? F_MONO_B : F_SANS_B, valFs, isTime ? S.timeLabel : S.language, maxW);
         text(isTime ? F_MONO_B : F_SANS_B, valFs, val, tx, b.cy() + 9, isTime ? C_CYAN : rgb(0xFF85B3));
@@ -1538,21 +1538,21 @@ void drawHeader() {
                 const float a0 = -PI_F * .5f;
                 arcStroke(ix, b.cy(), 9.2f, a0, a0 + TAU_F * pr, 2.2f, PSolid{tint});
             }
-            text(F_SANS_B, 10.2f, "PDF", tx, b.cy() - 10, C_SEC);
+            text(F_SANS_B, 11.0f, "PDF", tx, b.cy() - 10, C_SEC);
             int pct = (int)std::lround(clampf(P.progress, 0.f, 1.f) * 100.f);
             text(F_MONO_B, 15.4f, ellipsize(F_MONO_B, 15.4f, std::to_string(pct) + "%", maxW), tx, b.cy() + 9, tint);
         } else if (ready) {
             ringDp(ix, b.cy(), 9.5f, 1.5f, withA(tint, .75f));
             checkMark(ix - 4.5f, b.cy(), mixc(tint, C_TEXT, .15f));
-            text(F_SANS_B, 10.2f, "PDF", tx, b.cy() - 10, C_SEC);
+            text(F_SANS_B, 11.0f, "PDF", tx, b.cy() - 10, C_SEC);
             text(F_SANS_B, 14.6f, ellipsize(F_SANS_B, 14.6f, "OPEN", maxW), tx, b.cy() + 9, mixc(tint, C_TEXT, .15f));
         } else if (fail) {
-            iconShare(ix, b.cy(), 18.f, withA(tint, .92f));
-            text(F_SANS_B, 10.2f, "PDF", tx, b.cy() - 10, C_SEC);
+            iconShare(ix, b.cy(), 19.f, withA(tint, .92f));
+            text(F_SANS_B, 11.0f, "PDF", tx, b.cy() - 10, C_SEC);
             text(F_SANS_B, 14.6f, ellipsize(F_SANS_B, 14.6f, "RETRY", maxW), tx, b.cy() + 9, rgb(0xFF8FA3));
         } else {
-            iconShare(ix, b.cy(), 19.f, mixc(C_TEXT, C_CYAN, .40f + .35f * act));
-            text(F_SANS_B, 10.2f, "PDF", tx, b.cy() - 10, C_SEC);
+            iconShare(ix, b.cy(), 20.f, mixc(C_TEXT, C_CYAN, .40f + .35f * act));
+            text(F_SANS_B, 11.0f, "PDF", tx, b.cy() - 10, C_SEC);
             text(F_SANS_B, 14.6f, ellipsize(F_SANS_B, 14.6f, "SHARE", maxW), tx, b.cy() + 9, mixc(rgb(0xFF85B3), C_TEXT, act * .4f));
         }
     }
@@ -1566,8 +1566,8 @@ void drawHeader() {
         float ix = b.w < 155.f ? b.x + 22.f : b.x + 28.f;
         float tx = b.w < 155.f ? b.x + 40.f : b.x + 48.f;
         float maxW = std::max(24.f, b.right() - 8.f - tx);
-        iconRetry(ix, b.cy(), 8.8f, mixc(tint, C_TEXT, .15f + .25f * act));
-        text(F_SANS_B, 10.2f, ellipsize(F_SANS_B, 10.2f, "AGAIN", maxW), tx, b.cy() - 10, C_SEC);
+        iconRetry(ix, b.cy(), 10.f, mixc(tint, C_TEXT, .15f + .25f * act));
+        text(F_SANS_B, 11.0f, ellipsize(F_SANS_B, 11.0f, "AGAIN", maxW), tx, b.cy() - 10, C_SEC);
         text(F_SANS_B, 14.6f, ellipsize(F_SANS_B, 14.6f, "RETRY", maxW), tx, b.cy() + 9, mixc(tint, C_TEXT, .22f));
     }
     {
@@ -1581,7 +1581,7 @@ void drawHeader() {
         float tx = b.w < 155.f ? b.x + 40.f : b.x + 48.f;
         float maxW = std::max(24.f, b.right() - 8.f - tx);
         iconQuit(ix, b.cy(), 21.f, mixc(red, C_TEXT, .10f + .18f * act));
-        text(F_SANS_B, 10.2f, ellipsize(F_SANS_B, 10.2f, "SESSION", maxW), tx, b.cy() - 10, C_SEC);
+        text(F_SANS_B, 11.0f, ellipsize(F_SANS_B, 11.0f, "SESSION", maxW), tx, b.cy() - 10, C_SEC);
         text(F_SANS_B, 14.6f, ellipsize(F_SANS_B, 14.6f, "QUIT", maxW), tx, b.cy() + 9, mixc(red, C_TEXT, .22f));
     }
     endCard();
@@ -1855,7 +1855,7 @@ void drawChart() {
     if (!beginCard(5)) return;
     const R& c = L.card[5];
     float px = L.mode == 2 ? 14.f : 20.f, py = 18.f;
-    glassBase(5, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
+    glassBase(5, PSolid{C_GLASS}, rgba(255, 255, 255, .24f), rgba(255, 255, 255, .45f));
     text(F_SANS_B, 15.4f, "Speed & Mistake Timeline", c.x + px, c.y + py + 13, C_TEXT);
     {
         float x = L.legendX, y = L.legendY;
@@ -1973,7 +1973,7 @@ void drawChart() {
 
 void drawBreakdown() {
     if (!beginCard(6)) return;
-    glassBase(6, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
+    glassBase(6, PSolid{C_GLASS}, rgba(255, 255, 255, .24f), rgba(255, 255, 255, .45f));
     const R& c = L.card[6];
     text(F_SANS_B, 15.4f, "Word & Keystroke Breakdown", L.brkX, c.y + 18 + 12, C_TEXT);
 
@@ -1982,7 +1982,7 @@ void drawBreakdown() {
     int vals[9] = {S.wordsTotal, S.wordsCorrect, S.wordsWrong, S.keysTotal, S.keysCorrect, S.keysError, S.backspaces, S.extra, S.missed};
     Col cols[9] = {C_TEXT, C_EMERALD, C_MAGENTA, C_CYAN, C_EMERALD, rgb(0xFF85A1), rgb(0xFFB3C6), C_AMBER, rgb(0xC77DFF)};
     float cp = cntP();
-    for (int g = 0; g < 3; g++) text(F_SANS_B, 9.9f, groups[g], L.brkX, L.groupLabelY[g], C_SEC);
+    for (int g = 0; g < 3; g++) text(F_SANS_B, 10.8f, groups[g], L.brkX, L.groupLabelY[g], C_SEC);
     float baseA = G.alpha;
     for (int i = 0; i < 9; i++) {
         float e = stag(0.12f + 0.022f * i, .26f);
@@ -1995,11 +1995,11 @@ void drawBreakdown() {
         float cx = t.cx(), cy = t.cy() - 2.f * hv;
         t = {cx - t.w * sc / 2, cy - t.h * sc / 2, t.w * sc, t.h * sc};
         if (hv > .02f) glowRR(t, 12, 12, cols[i], .20f * hv);
-        fillRR(t, 12, linearG(0, t.y, 0, t.bottom(), stopsOf({{0.f, rgba(255, 255, 255, .06f + .05f * hv)}, {1.f, rgba(255, 255, 255, .025f + .03f * hv)}})));
-        strokeRR(t, 12, 1.f, rgba(255, 255, 255, .09f + .33f * hv));
+        fillRR(t, 12, linearG(0, t.y, 0, t.bottom(), stopsOf({{0.f, rgba(255, 255, 255, .10f + .06f * hv)}, {1.f, rgba(255, 255, 255, .04f + .04f * hv)}})));
+        strokeRR(t, 12, 1.25f, rgba(255, 255, 255, .18f + .36f * hv));
         fillRR(t.cx() - 9, t.y + 1.5f, 18, 2.5f, 1.2f, withA(cols[i], .55f));
         text(F_MONO_B, 17.9f * sc, std::to_string((int)std::lround(vals[i] * cp)), t.cx(), t.y + 22 * sc, cols[i], 1);
-        text(F_SANS_B, 9.9f, labels[i], t.cx(), t.y + 40 * sc, C_SEC, 1);
+        text(F_SANS_B, 10.8f, labels[i], t.cx(), t.y + 40 * sc, C_SEC, 1);
     }
     G.alpha = baseA;
     endCard();
@@ -2010,7 +2010,7 @@ void drawTele() {
     if (!beginCard(7)) return;
     const R& c = L.card[7];
     TD d = teleDims(c.w);
-    glassBase(7, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
+    glassBase(7, PSolid{C_GLASS}, rgba(255, 255, 255, .24f), rgba(255, 255, 255, .45f));
     text(F_SANS_B, 14.8f, "Dual-Hand Telemetry", c.x + d.px, L.teleTitleY, C_TEXT);
     text(F_SANS_B, 11.0f, verdictStr(), d.verdictBelow ? c.x + d.px : c.right() - d.px, L.teleVerdictY, C_CYAN, d.verdictBelow ? 0 : 2);
 
@@ -2027,9 +2027,9 @@ void drawTele() {
         if (win) iconBolt(b.x + 12 + tw(F_SANS_B, 11.0f, left ? "LEFT HAND" : "RIGHT HAND") + 10, b.y + 15, 10.f, C_AMBER);
         text(F_MONO_B, 12.2f, std::to_string(h.load) + "%", b.right() - 12, b.y + 15, C_TEXT, 2);
         text(F_MONO_B, 16.5f, std::to_string((int)std::lround(h.wpm * cp)), b.x + 12, b.y + 34, C_TEXT);
-        text(F_SANS_B, 8.8f, "SPEED (WPM)", b.x + 12, b.y + 47, C_SEC);
+        text(F_SANS_B, 10.2f, "SPEED (WPM)", b.x + 12, b.y + 47, C_SEC);
         text(F_MONO_B, 16.5f, fmt1(h.acc * cp) + "%", b.right() - 12, b.y + 34, left ? C_EMERALD : rgb(0xFFB3C6), 2);
-        text(F_SANS_B, 8.8f, "ACCURACY", b.right() - 12, b.y + 47, C_SEC, 2);
+        text(F_SANS_B, 10.2f, "ACCURACY", b.right() - 12, b.y + 47, C_SEC, 2);
     };
     hand(L.handL, true, S.left);
     hand(L.handR, false, S.right);
@@ -2169,7 +2169,7 @@ void drawPara() {
     if (!beginCard(8)) return;
     const R& c = L.card[8];
     float cp = L.mode == 2 ? 14.f : 24.f;
-    glassBase(8, PSolid{C_GLASS}, rgba(255, 255, 255, .12f), rgba(255, 255, 255, .28f));
+    glassBase(8, PSolid{C_GLASS}, rgba(255, 255, 255, .24f), rgba(255, 255, 255, .45f));
     text(F_SANS_B, 15.4f, "Word-by-Word Paragraph Analysis", c.x + cp, c.y + 20 + 13, C_TEXT);
     {
         float x = L.paraLegX, y = L.paraLegY;
@@ -2184,8 +2184,8 @@ void drawPara() {
         fillCircle(x + 5, y, 5, C_EMERALD);
         text(F_SANS_B, 12.2f, "Correct Form", x + 16, y, C_SEC);
     }
-    fillRR(L.pbox, 18, rgba(6, 5, 16, .58f));
-    strokeRR(L.pbox, 18, 1.f, rgba(255, 255, 255, .09f));
+    fillRR(L.pbox, 18, rgba(6, 9, 20, .82f));
+    strokeRR(L.pbox, 18, 1.25f, rgba(255, 255, 255, .18f));
     if (S.paragraph.empty()) {
         text(F_SANS, 13.f, "No words were completed during this session.", L.pbox.cx(), L.pbox.cy(), C_SEC, 1);
         endCard();
@@ -2511,11 +2511,22 @@ float uiFactor(float pw, float ph) {
     float f;
     if (ph > pw * 1.05f) {
         float logicalW = (disp > 0.f) ? (pw / disp) : pw;
-        bool isPhone = (disp > 0.f) ? (logicalW < 600.f) : (pw < 700.f || (ph / std::max(1.f, pw)) >= 1.75f);
+        bool isPhone = logicalW < 600.f || pw < 700.f || (ph / std::max(1.f, pw)) >= 1.75f;
         float denom = isPhone ? 420.f : 760.f;
-        f = clampf(pw / denom, 0.85f, isPhone ? 3.6f : 2.2f);
+        f = clampf(pw / denom, 0.85f, isPhone ? 3.8f : 2.6f);
     } else {
-        f = clampf(std::min(pw / 1280.f, ph / 780.f), 0.85f, 2.2f);
+        const float aspect = pw / std::max(1.f, ph);
+        const bool compactLandscape = (ph <= 820.f) || (aspect >= 1.88f && ph <= 1160.f);
+        if (pw < 980.f && !compactLandscape) {
+            // Embedded compact pane (e.g. inside HUD on small tablets): uses stacked layout & scrolls.
+            f = clampf(std::min(pw / 660.f, ph / 540.f), 1.00f, 3.0f);
+        } else if (compactLandscape || disp > 1.05f) {
+            float target = std::min(pw / 960.f, ph / 590.f);
+            if (disp > 1.05f) target = std::max(target, std::min(disp * 0.80f, ph / 540.f));
+            f = clampf(std::max(target, std::min(pw / 1280.f, ph / 780.f)), 1.00f, 3.2f);
+        } else {
+            f = clampf(std::min(pw / 1280.f, ph / 780.f), 0.90f, 2.4f);
+        }
     }
     return std::round(f * 20.f) / 20.f;
 }

@@ -11,11 +11,11 @@
 namespace TypingTestGfx {
 namespace {
 
-const Color NAVY      = rgb(0x1A5276);
+const Color NAVY      = rgb(0x0F4C81);
 const Color WHITE     = rgb(0xFFFFFF);
 const Color BLACK     = rgb(0x000000);
 const Color CARD_BG   = rgb(0xFFFFFF);
-const Color CARD_BDR  = rgb(0xDCE6E0);
+const Color CARD_BDR  = rgb(0x9EC3AE);
 
 const int TIME_OPTIONS[8] = {2, 5, 10, 15, 20, 25, 30, 60};
 
@@ -67,7 +67,7 @@ void endScroll() {
     u.hasClip = false;
 }
 
-float labelH() { return fontHeight(ui().cs, SEMI, 10.f) + 6.f; }
+float labelH() { return fontHeight(ui().cs, SEMI, 11.2f) + 6.f; }
 float pillH() { return std::max(38.f, 14.f + fontHeight(ui().cs, SEMI, 12.5f)); }
 float timePillH() { return std::max(36.f, 12.f + fontHeight(ui().cs, MED, 12.5f)); }
 float timeGridH() { return 2.f * timePillH() + 6.f; }
@@ -92,7 +92,7 @@ void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& v
     if (std::fabs(target - it->second) < 0.005f) it->second = target;
     float a = it->second;
 
-    Color off = rgb(0xE2E5EC), on = rgb(0x2ECC71);
+    Color off = rgb(0xCBD5E1), on = rgb(0x16A34A);
     Color track{
         (Uint8)(off.r + (on.r - off.r) * a),
         (Uint8)(off.g + (on.g - off.g) * a),
@@ -113,14 +113,14 @@ void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& v
 }
 
 void drawCardBg(float x, float y, float w, float h) {
-    drawCard(ui().cs, x, y, w, h, 16.f, CARD_BG, CARD_BDR, 1.f, BLACK, 0.14f, 10.f);
+    drawCard(ui().cs, x, y, w, h, 16.f, CARD_BG, CARD_BDR, 1.35f, BLACK, 0.20f, 8.f);
 }
 
 void drawSectionHeader(float x, float y, int iconKind, const char* txt) {
     ConfigUi& u = ui();
-    float lh = fontHeight(u.cs, SEMI, 10.5f);
-    drawLabelIcon(u.cs, iconKind, x + 6.5f, y + lh * 0.5f, 6.f);
-    drawText(u.cs, txt, x + 18.f, y, SEMI, 10.5f, rgb(0x7A828C));
+    float lh = fontHeight(u.cs, SEMI, 11.2f);
+    drawLabelIcon(u.cs, iconKind, x + 7.f, y + lh * 0.5f, 7.f);
+    drawText(u.cs, txt, x + 19.f, y, SEMI, 11.2f, rgb(0x334155));
 }
 
 void pillPair(float x, float y, float w, const char* a, const char* b, bool aActive, bool bActive,
@@ -130,9 +130,9 @@ void pillPair(float x, float y, float w, const char* a, const char* b, bool aAct
     auto drawOne = [&](float px, const char* label, bool active, std::function<void()> fn) {
         SDL_FRect r{px, y, pw, ph};
         float am = pressedRect(r) ? 0.84f : 1.f;
-        fillRR(u.cs, px, y, pw, ph, 10.f, active ? NAVY : rgb(0xF1F3F6), am);
-        strokeRR(u.cs, px, y, pw, ph, 10.f, 1.f, active ? NAVY : rgb(0xE2E6EC), am);
-        drawTextCentered(u.cs, label, r, SEMI, 13.f, active ? WHITE : NAVY, am);
+        fillRR(u.cs, px, y, pw, ph, 10.f, active ? NAVY : rgb(0xEAF0F6), am);
+        strokeRR(u.cs, px, y, pw, ph, 10.f, 1.25f, active ? NAVY : rgb(0xB8C7D9), am);
+        drawTextCentered(u.cs, label, r, SEMI, 13.f, active ? WHITE : rgb(0x0F2942), am);
         addHit(r, std::move(fn));
     };
     drawOne(x, a, aActive, std::move(onA));
@@ -153,10 +153,13 @@ void timeGrid(float x, float y, float w, int current, std::function<void(int)> o
         float am = pr ? 0.84f : 1.f;
         if (active) {
             fillRR(u.cs, px, py, pw, ph, 9.f, NAVY, am);
-        } else if (pr || (!u.in.dragging && pointIn(r, u.in.mx, u.in.my))) {
-            fillRR(u.cs, px, py, pw, ph, 9.f, rgb(0xF1F5F9), 1.f);
+            strokeRR(u.cs, px, py, pw, ph, 9.f, 1.25f, rgb(0x60A5FA), am);
+        } else {
+            bool hov = !u.in.dragging && pointIn(r, u.in.mx, u.in.my);
+            fillRR(u.cs, px, py, pw, ph, 9.f, (pr || hov) ? rgb(0xDCE6F2) : rgb(0xEAF0F6), 1.f);
+            strokeRR(u.cs, px, py, pw, ph, 9.f, 1.2f, rgb(0xC2D0E0), 1.f);
         }
-        drawTextCentered(u.cs, std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : MED, 13.f, active ? WHITE : NAVY, am);
+        drawTextCentered(u.cs, std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : SEMI, 13.f, active ? WHITE : rgb(0x0F2942), am);
         int v = TIME_OPTIONS[i];
         addHit(r, [onPick, v] { onPick(v); });
     }
@@ -346,9 +349,9 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
     u.hasClip = false;
 
     const float W = u.cs.W, H = u.cs.H;
-    drawGradient(u.cs, rgb(0x27AE60), rgb(0x145A32));
-    drawGlow(u.cs, W * 0.90f, 55.f, 220.f, WHITE, 0.12f);
-    drawGlow(u.cs, W * 0.10f, H * 0.65f, 240.f, rgb(0x3FCB7E), 0.14f);
+    drawGradient(u.cs, rgb(0x0D8247), rgb(0x063E21));
+    drawGlow(u.cs, W * 0.90f, 55.f, 180.f, WHITE, 0.08f);
+    drawGlow(u.cs, W * 0.10f, H * 0.65f, 200.f, rgb(0x3FCB7E), 0.10f);
 
     // Header bar matching reference: back chevron + centered "Customize Your Typing Test"
     const float navTop = 7.f;
@@ -454,14 +457,15 @@ bool drawConfigPanel(SDL_Renderer* ren, float dt, int mw, int mh) {
     }
 
     if (singleCol) {
-        drawFooterPanel(u.cs, H - footH, footH, rgb(0x166438), rgb(0xFFFFFF, 42));
+        drawFooterPanel(u.cs, H - footH, footH, rgb(0x064223), rgb(0xFFFFFF, 58));
         SDL_FRect b{cx, H - footH + 10.f, cw, btnH};
         bool pr = pressedRect(b);
         float am = pr ? 0.88f : 1.f;
         SDL_FRect d = b;
         if (pr) { d.x += b.w * 0.01f; d.y += b.h * 0.01f; d.w *= 0.98f; d.h *= 0.98f; }
-        shadowRR(u.cs, d.x, d.y, d.w, d.h, 13.f, 3.f, 8.f, BLACK, 0.24f);
-        fillRR(u.cs, d.x, d.y, d.w, d.h, 13.f, rgb(0xF1C40F), am);
+        shadowRR(u.cs, d.x, d.y, d.w, d.h, 13.f, 3.f, 8.f, BLACK, 0.28f);
+        fillRR(u.cs, d.x, d.y, d.w, d.h, 13.f, rgb(0xFACC15), am);
+        strokeRR(u.cs, d.x, d.y, d.w, d.h, 13.f, 1.25f, rgb(0xFEF08A), am);
         const std::string lbl = "Select Paragraph";
         float tw = textWidth(u.cs, lbl, BOLD, 14.f), aw = 14.f, gap2 = 8.f;
         float sx = d.x + (d.w - (tw + gap2 + aw)) * 0.5f;
