@@ -6,6 +6,7 @@
 #include "learn_fonts.hpp"
 #include "ttf_script_text.hpp"
 #include "paragraph_bank.hpp"
+#include "ar_typing_bank.hpp"
 #include "tts_utils.hpp"
 
 #include <SDL3_ttf/SDL_ttf.h>
@@ -1432,12 +1433,23 @@ struct HCState {
     std::string toast;
     float toastT = 0.f;
     std::string createMode = "room";
-    WrapCache wrap[2];
+    WrapCache wrap[3];           // 0/1 = config sessions, 2 = paste popup
 
     int cur = 0;                  // session being edited (0 = Session 1, 1 = Session 2)
     int drop = 0;                 // open dropdown: 0 none, 1 duration, 2 break time
     SDL_FRect dropAnchor{0, 0, 0, 0};
     std::string targetStr = "30";
+
+    int paraPopup = 0;            // passage popup: 0 none, 1 paste, 2 library, 3 AR Typing
+    std::string paraDiff = "standard";
+    std::string draftLang, draftTopic, draftText;   // staged inside the popup until Select
+    float paraScrollY = 0.f, paraContentH = 0.f, paraVpH = 0.f;
+    int cfgPxW = 0, cfgPxH = 0;   // last config sub-viewport size (keeps its scale for the fullscreen popup)
+
+    // Frozen, blurred snapshot of the config page taken when the passage popup opens.
+    SDL_Texture* paraBlurTex = nullptr;
+    int paraBlurW = 0, paraBlurH = 0;
+    int paraBlurGeomW = 0, paraBlurGeomH = 0;
 
     ui::Ctx ui;
     std::function<void()> onBack;
@@ -1446,6 +1458,125 @@ struct HCState {
 
 static HCState& HC() { static HCState s; return s; }
 static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f; }
+
+// Heuristic: phones get the passage picker as a full-window overlay (so it reaches the very top
+// and uses the whole screen height); tablets / desktops keep the content-sized card in the config.
+static bool phoneFullscreenOverlay(const HCState& st, int fw, int fh) {
+    if (fw <= 0 || fh <= 0) return false;
+    float ds = 1.f;
+    if (st.ui.win) {
+        float v = SDL_GetWindowDisplayScale(st.ui.win);
+        if (v > 0.5f && v < 8.f) ds = v;
+        if (SDL_DisplayID did = SDL_GetDisplayForWindow(st.ui.win)) {
+            float cs = SDL_GetDisplayContentScale(did);
+            if (cs > 0.5f && cs < 8.f) ds = std::max(ds, cs);
+        }
+    }
+    if (ds > 1.05f) {
+        const float minDp = (float)std::min(fw, fh) / ds;
+        return minDp < 600.f;
+    }
+    // Scale-1 fallback (desktop/offscreen): only clearly phone-sized windows.
+    return std::min(fw, fh) <= 600;
+}
+
+static void releaseParaBlur(HCState& st) {
+    if (st.paraBlurTex) { SDL_DestroyTexture(st.paraBlurTex); st.paraBlurTex = nullptr; }
+    st.paraBlurW = st.paraBlurH = 0;
+    st.paraBlurGeomW = st.paraBlurGeomH = 0;
+}
+
+// Captures the render viewport currently on screen (already rendered this frame), downsamples it
+// heavily to a small texture and applies a few box-blur passes. Reused for every frame while the
+// passage popup stays open so the modal gets a soft blurred backdrop at negligible per-frame cost.
+static void captureParaBlur(HCState& st, int keyW, int keyH) {
+    ui::Ctx& U = st.ui;
+    if (!U.ren) return;
+    if (st.paraBlurTex && st.paraBlurGeomW == keyW && st.paraBlurGeomH == keyH) return;
+    releaseParaBlur(st);
+
+    SDL_Surface* raw = SDL_RenderReadPixels(U.ren, nullptr);
+    if (!raw) return;
+    SDL_Surface* src = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(raw);
+    if (!src || src->w <= 0 || src->h <= 0) { if (src) SDL_DestroySurface(src); return; }
+
+    const int maxDim = 140;
+    const float k = std::min(1.f, (float)maxDim / (float)std::max(src->w, src->h));
+    const int bw = std::max(8, (int)std::lround(src->w * k));
+    const int bh = std::max(8, (int)std::lround(src->h * k));
+    const size_t n = (size_t)bw * (size_t)bh;
+    std::vector<float> r(n), g(n), b(n);
+    const Uint8* sp = (const Uint8*)src->pixels;
+    for (int y = 0; y < bh; ++y) {
+        const int sy0 = y * src->h / bh;
+        const int sy1 = std::max(sy0 + 1, (y + 1) * src->h / bh);
+        for (int x = 0; x < bw; ++x) {
+            const int sx0 = x * src->w / bw;
+            const int sx1 = std::max(sx0 + 1, (x + 1) * src->w / bw);
+            float sr = 0.f, sg = 0.f, sb = 0.f;
+            int cnt = 0;
+            for (int yy = sy0; yy < sy1; ++yy) {
+                const Uint8* row = sp + (size_t)yy * (size_t)src->pitch;
+                for (int xx = sx0; xx < sx1; ++xx) {
+                    const Uint8* q = row + (size_t)xx * 4;
+                    sr += q[0]; sg += q[1]; sb += q[2]; ++cnt;
+                }
+            }
+            const float inv = cnt > 0 ? 1.f / (float)cnt : 0.f;
+            const size_t o = (size_t)y * (size_t)bw + (size_t)x;
+            r[o] = sr * inv; g[o] = sg * inv; b[o] = sb * inv;
+        }
+    }
+    SDL_DestroySurface(src);
+
+    auto boxPass = [&](std::vector<float>& ch, std::vector<float>& tmp, int rad, bool horiz) {
+        if (rad <= 0) return;
+        const int lines = horiz ? bh : bw;
+        const int len = horiz ? bw : bh;
+        const float inv = 1.f / (float)(2 * rad + 1);
+        for (int l = 0; l < lines; ++l) {
+            auto at = [&](int i) -> float& {
+                return horiz ? ch[(size_t)l * (size_t)bw + (size_t)i] : ch[(size_t)i * (size_t)bw + (size_t)l];
+            };
+            auto to = [&](int i) -> float& {
+                return horiz ? tmp[(size_t)l * (size_t)bw + (size_t)i] : tmp[(size_t)i * (size_t)bw + (size_t)l];
+            };
+            float s = 0.f;
+            for (int i = -rad; i <= rad; ++i) s += at(std::clamp(i, 0, len - 1));
+            for (int i = 0; i < len; ++i) {
+                to(i) = s * inv;
+                s += at(std::clamp(i + rad + 1, 0, len - 1)) - at(std::clamp(i - rad, 0, len - 1));
+            }
+        }
+        ch.swap(tmp);
+    };
+    std::vector<float> tmp(n);
+    const int rad = std::max(2, std::min(4, bw / 32));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (std::vector<float>* ch : {&r, &g, &b}) {
+            boxPass(*ch, tmp, rad, true);
+            boxPass(*ch, tmp, rad, false);
+        }
+    }
+
+    std::vector<Uint8> px(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+        px[i * 4 + 0] = (Uint8)std::clamp((int)std::lround(r[i]), 0, 255);
+        px[i * 4 + 1] = (Uint8)std::clamp((int)std::lround(g[i]), 0, 255);
+        px[i * 4 + 2] = (Uint8)std::clamp((int)std::lround(b[i]), 0, 255);
+        px[i * 4 + 3] = 255;
+    }
+    SDL_Texture* tex = SDL_CreateTexture(U.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, bw, bh);
+    if (tex) {
+        SDL_UpdateTexture(tex, nullptr, px.data(), bw * 4);
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    }
+    st.paraBlurTex = tex;
+    st.paraBlurW = bw; st.paraBlurH = bh;
+    st.paraBlurGeomW = keyW; st.paraBlurGeomH = keyH;
+}
 
 static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr) {
     float disp = 0.f;
@@ -1469,7 +1600,27 @@ static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr) {
 static void applyGeometry(HCState& st, int areaW, int areaH) {
     st.ui.pxW = std::max(64, areaW);
     st.ui.pxH = std::max(64, areaH);
+    st.cfgPxW = st.ui.pxW;
+    st.cfgPxH = st.ui.pxH;
     st.ui.sc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
+    st.ui.W = (float)st.ui.pxW / st.ui.sc;
+    st.ui.H = (float)st.ui.pxH / st.ui.sc;
+}
+
+// Full-window geometry for the phone passage picker, reusing the config scale so fonts and
+// cached assets stay warm while the popup is open.
+static void applyFullscreenPopupGeometry(HCState& st, int fw, int fh) {
+    const int cw = st.cfgPxW > 0 ? st.cfgPxW : fw;
+    const int ch = st.cfgPxH > 0 ? st.cfgPxH : fh;
+    const float sc = cfgScale(std::max(64, cw), std::max(64, ch), st.ui.win);
+    if (std::fabs(sc - st.ui.sc) > 0.001f) {
+        st.ui.sc = sc;
+        ui::releaseAssets(st.ui);
+    } else {
+        st.ui.sc = sc;
+    }
+    st.ui.pxW = std::max(64, fw);
+    st.ui.pxH = std::max(64, fh);
     st.ui.W = (float)st.ui.pxW / st.ui.sc;
     st.ui.H = (float)st.ui.pxH / st.ui.sc;
 }
@@ -1504,11 +1655,92 @@ static SessRef sref(int idx) {
                    s.useBackspace, s.highlightRunning, s.highlightWrong, s.colorCorrect};
 }
 
+static void setFocus(HCState& st, FocusTarget f) {
+    if (st.focus == f) return;
+    st.focus = f;
+    if (!st.ui.win) return;
+    if (f != FOC_NONE) SDL_StartTextInput(st.ui.win);
+    else SDL_StopTextInput(st.ui.win);
+}
+
 static std::string* focusedPassage() {
     HCState& st = HC();
     if (st.focus != FOC_PASSAGE) return nullptr;
+    if (st.paraPopup == 1) return &st.draftText;    // Paste popup text box
     SessRef r = sref(st.cur);
     return r.custom ? &r.text : nullptr;
+}
+
+static void openParaPopup(int mode) {
+    HCState& st = HC();
+    SessRef r = sref(st.cur);
+    st.drop = 0;
+    st.paraPopup = mode;
+    releaseParaBlur(st);
+    st.paraScrollY = 0.f;
+    st.draftLang = r.lang;
+    const std::string curDiff = st.draft.settings.difficulty;
+    st.paraDiff = (mode == 2 && curDiff == "advanced") ? "advanced" : "standard";
+    if (mode == 1) {
+        st.draftText = r.custom ? r.text : "";
+        st.draftTopic = r.custom ? (r.topic.empty() ? "Custom Text" : r.topic) : "Custom Text";
+        setFocus(st, FOC_PASSAGE);
+    } else {
+        setFocus(st, FOC_NONE);
+        if (mode == 2) {
+            // Keep the current selection only when it is a library passage of this difficulty.
+            if (r.custom || curDiff == "ar") { st.draftText.clear(); st.draftTopic.clear(); }
+            else { st.draftText = r.text; st.draftTopic = r.topic; }
+        } else {
+            ArTypingBank::refreshIfNeeded(false);
+            // Keep the current selection only when it is an AR passage.
+            if (r.custom || curDiff != "ar") { st.draftText.clear(); st.draftTopic.clear(); }
+            else { st.draftText = r.text; st.draftTopic = r.topic; }
+        }
+    }
+}
+
+static void closeParaPopup() {
+    HCState& st = HC();
+    st.paraPopup = 0;
+    releaseParaBlur(st);
+    st.draftText.clear();
+    st.draftTopic.clear();
+    st.paraScrollY = 0.f;
+    setFocus(st, FOC_NONE);
+}
+
+static bool paraPopupHasSelection(const HCState& st) {
+    if (!st.paraPopup) return false;
+    if (ui::countWords(st.draftText) < 1) return false;
+    return st.paraPopup == 1 || !st.draftTopic.empty();
+}
+
+static void commitParaPopup() {
+    HCState& st = HC();
+    if (!st.paraPopup) return;
+    const bool hasSelection = paraPopupHasSelection(st);
+    if (!hasSelection) {
+        pushToast(st.paraPopup == 1 ? "Paste or type a paragraph first"
+                                    : (st.paraPopup == 3 ? "Choose an AR passage first" : "Choose a passage first"));
+        return;
+    }
+    SessRef r = sref(st.cur);
+    r.lang = st.draftLang;
+    if (st.cur == 0) st.draft.settings.language = st.draftLang;
+    r.text = st.draftText;
+    r.topic = st.draftTopic.empty() ? "Custom Text" : st.draftTopic;
+    r.custom = (st.paraPopup == 1);
+    if (st.paraPopup == 2) {
+        st.draft.settings.difficulty = st.paraDiff;
+        setArMode(false);
+    } else if (st.paraPopup == 3) {
+        st.draft.settings.difficulty = "ar";
+        setArMode(true);
+    } else {
+        setArMode(false);
+    }
+    closeParaPopup();
 }
 
 static void insertFocusedText(const std::string& s) {
@@ -1523,7 +1755,8 @@ static void insertFocusedText(const std::string& s) {
     }
     std::string* p = focusedPassage();
     if (!p) return;
-    if (sref(st.cur).lang == "hi" && s.size() == 1 && (unsigned char)s[0] >= 32 && (unsigned char)s[0] < 127) {
+    const std::string lang = st.paraPopup ? st.draftLang : sref(st.cur).lang;
+    if (lang == "hi" && s.size() == 1 && (unsigned char)s[0] >= 32 && (unsigned char)s[0] < 127) {
         if (s[0] == ' ') { *p += ' '; return; }
         if (s[0] == 'z' || s[0] == 'Z') return;
         *p += HindiKeymap::mapChar(s, true);
@@ -1550,112 +1783,15 @@ static void setLanguage(const std::string& lang) {
     r.lang = lang;
     if (st.cur == 0) st.draft.settings.language = lang;
     if (!r.custom && !r.text.empty()) { r.text.clear(); r.topic.clear(); pushToast("Language changed - choose the passage again"); }
+    if (st.paraPopup) { st.draftLang = lang; st.draftText.clear(); st.draftTopic.clear(); st.paraScrollY = 0.f; }
 }
 
-static void setFocus(HCState& st, FocusTarget f) {
-    if (st.focus == f) return;
-    st.focus = f;
-    if (!st.ui.win) return;
-    if (f != FOC_NONE) SDL_StartTextInput(st.ui.win);
-    else SDL_StopTextInput(st.ui.win);
-}
-
-static bool g_arMode = false;
-}  // namespace
-
-void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int areaW, int areaH) {
-    HCState& st = HC();
-    st.ui.win = win;
-    st.ui.ren = ren;
-    st.hostName = hostName.empty() ? "Host" : hostName;
-    st.publishBusy = false;
-    st.scrollY = 0.f;
-    st.toastT = 0.f;
-    st.openT = 0.f;
-    st.cur = 0;
-    st.drop = 0;
-    st.targetStr = "30";
-    g_arMode = false;
-    for (auto& w : st.wrap) { w.h = 0; w.lines.clear(); }
-
-    st.draft = HostCreateDraft{};
-    TestSettings& s = st.draft.settings;
-    s.roomMode = st.createMode;
-    s.testName = st.hostName;                 // default test name = the creator's own name (editable)
-    s.durationMin = 2;
-    s.targetWpm = 30;
-    s.targetAccuracy = 0;
-    s.passageIsCustom = true;
-    s.useBackspace = true;
-    s.highlightRunning = true;
-    s.highlightWrong = true;
-    s.colorCorrect = true;
-    s.colorWrong = true;
-    s.secondSessionEnabled = false;
-    s.durationMin2 = 2;
-    s.breakSec = 30;
-    s.passageIsCustom2 = true;
-    s.language2 = "en";
-    st.qualifyEnabled = false;
-    st.focus = FOC_NONE;
-    st.open = true;
-
-    applyGeometry(st, areaW, areaH);
-    if (win) SDL_StopTextInput(win);
-}
-
-void close() {
-    HCState& st = HC();
-    if (!st.open) return;
-    st.open = false;
-    st.drop = 0;
-    st.focus = FOC_NONE;
-    if (st.ui.win) SDL_StopTextInput(st.ui.win);
-}
-
-bool isOpen() { return HC().open; }
-void setCreateMode(const std::string& mode) { HC().createMode = (mode == "live") ? "live" : "room"; }
-std::string createMode() { return HC().createMode; }
-void resetAssets() { ui::releaseAssets(HC().ui); Gfx::releaseIcons(); }
-bool wantsRightParagraphPanel() { return HC().open && !sref(HC().cur).custom; }
-int currentSession() { return HC().cur; }
-std::string currentPassageTopic() { return sref(HC().cur).topic; }
-
-bool escapePressed() {
-    HCState& st = HC();
-    if (!st.open) return false;
-    if (st.drop) { st.drop = 0; return true; }
-    if (st.focus != FOC_NONE) { setFocus(st, FOC_NONE); return true; }
-    return false;
-}
-
-void setSelectedLibraryPassage(const std::string& lang, const std::string& diff,
-                               const std::string& topic, const std::string& text) {
-    HCState& st = HC();
-    SessRef r = sref(st.cur);
-    r.lang = lang;
-    if (st.cur == 0) st.draft.settings.language = lang;
-    st.draft.settings.difficulty = diff;
-    r.topic = topic;
-    r.text = text;
-    r.custom = false;
-}
-
-std::string currentLanguage() { return sref(HC().cur).lang; }
-std::string currentDifficulty() { return HC().draft.settings.difficulty; }
-bool isArMode() { return g_arMode; }
-void setArMode(bool ar) { g_arMode = ar; }
-void setBackHandler(std::function<void()> fn) { HC().onBack = std::move(fn); }
-void setPublishHandler(std::function<void(const HostCreateDraft&)> fn) { HC().onPublish = std::move(fn); }
-void showExternalError(const std::string& msg) { HC().publishBusy = false; pushToast(msg); }
-void setPublishedBusy(bool busy) { HC().publishBusy = busy; }
-
-void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int areaH) {
-    HCState& st = HC();
-    if (!st.open) return;
-    applyGeometry(st, areaW, areaH);
+static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float ly, bool inside) {
     float vx = lx / st.ui.sc, vy = ly / st.ui.sc;
-    auto scrollBy = [&](float dy) { if (!st.drop) st.scrollY += dy; };
+    auto scrollBy = [&](float dy) {
+        if (st.paraPopup) { st.paraScrollY += dy; return; }
+        if (!st.drop) st.scrollY += dy;
+    };
     auto fireHit = [&]() -> bool {
         for (size_t i = st.ui.hits.size(); i-- > 0;) {
             if (ui::ptIn(st.ui.hits[i].r, vx, vy)) { auto fn = st.ui.hits[i].fn; fn(); return true; }
@@ -1750,6 +1886,110 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int
     }
 }
 
+static bool g_arMode = false;
+}  // namespace
+
+void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int areaW, int areaH) {
+    HCState& st = HC();
+    st.ui.win = win;
+    st.ui.ren = ren;
+    st.hostName = hostName.empty() ? "Host" : hostName;
+    st.publishBusy = false;
+    st.scrollY = 0.f;
+    st.toastT = 0.f;
+    st.openT = 0.f;
+    st.cur = 0;
+    st.drop = 0;
+    st.paraPopup = 0;
+    releaseParaBlur(st);
+    st.paraScrollY = 0.f;
+    st.draftLang.clear(); st.draftTopic.clear(); st.draftText.clear();
+    st.targetStr = "30";
+    g_arMode = false;
+    for (auto& w : st.wrap) { w.h = 0; w.lines.clear(); }
+
+    st.draft = HostCreateDraft{};
+    TestSettings& s = st.draft.settings;
+    s.roomMode = st.createMode;
+    s.testName = st.hostName;                 // default test name = the creator's own name (editable)
+    s.durationMin = 2;
+    s.targetWpm = 30;
+    s.targetAccuracy = 0;
+    s.passageIsCustom = true;
+    s.useBackspace = true;
+    s.highlightRunning = true;
+    s.highlightWrong = true;
+    s.colorCorrect = true;
+    s.colorWrong = true;
+    s.secondSessionEnabled = false;
+    s.durationMin2 = 2;
+    s.breakSec = 30;
+    s.passageIsCustom2 = true;
+    s.language2 = "en";
+    st.qualifyEnabled = false;
+    st.focus = FOC_NONE;
+    st.open = true;
+
+    applyGeometry(st, areaW, areaH);
+    if (win) SDL_StopTextInput(win);
+}
+
+void close() {
+    HCState& st = HC();
+    if (!st.open) return;
+    st.open = false;
+    st.drop = 0;
+    st.paraPopup = 0;
+    releaseParaBlur(st);
+    st.focus = FOC_NONE;
+    if (st.ui.win) SDL_StopTextInput(st.ui.win);
+}
+
+bool isOpen() { return HC().open; }
+void setCreateMode(const std::string& mode) { HC().createMode = (mode == "live") ? "live" : "room"; }
+std::string createMode() { return HC().createMode; }
+void resetAssets() { releaseParaBlur(HC()); ui::releaseAssets(HC().ui); Gfx::releaseIcons(); }
+bool wantsRightParagraphPanel() { return false; }   // all passage modes now use the in-page popup
+int currentSession() { return HC().cur; }
+std::string currentPassageTopic() { return sref(HC().cur).topic; }
+
+bool escapePressed() {
+    HCState& st = HC();
+    if (!st.open) return false;
+    if (st.paraPopup) { closeParaPopup(); return true; }
+    if (st.drop) { st.drop = 0; return true; }
+    if (st.focus != FOC_NONE) { setFocus(st, FOC_NONE); return true; }
+    return false;
+}
+
+void setSelectedLibraryPassage(const std::string& lang, const std::string& diff,
+                               const std::string& topic, const std::string& text) {
+    HCState& st = HC();
+    SessRef r = sref(st.cur);
+    r.lang = lang;
+    if (st.cur == 0) st.draft.settings.language = lang;
+    st.draft.settings.difficulty = diff;
+    r.topic = topic;
+    r.text = text;
+    r.custom = false;
+}
+
+std::string currentLanguage() { return sref(HC().cur).lang; }
+std::string currentDifficulty() { return HC().draft.settings.difficulty; }
+bool isArMode() { return g_arMode; }
+void setArMode(bool ar) { g_arMode = ar; }
+void setBackHandler(std::function<void()> fn) { HC().onBack = std::move(fn); }
+void setPublishHandler(std::function<void(const HostCreateDraft&)> fn) { HC().onPublish = std::move(fn); }
+void showExternalError(const std::string& msg) { HC().publishBusy = false; pushToast(msg); }
+void setPublishedBusy(bool busy) { HC().publishBusy = busy; }
+
+void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int areaH) {
+    HCState& st = HC();
+    if (!st.open) return;
+    applyGeometry(st, areaW, areaH);
+    handleConfigEvent(st, e, lx, ly, inside);
+}
+
 namespace {
 
 static std::string fmtMinSec(int sec) {
@@ -1808,6 +2048,372 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
     }
 }
 
+constexpr float kPasteBoxH = 142.5f;   // 25% shorter than the original 190px paste card
+
+static float paraPopupContentH(const HCState& st, float cw) {
+    if (st.paraPopup == 1) return 4.f + kPasteBoxH + 10.f + 40.f;
+    if (st.paraPopup == 2) {
+        const auto& list = ParagraphBank::listFor(st.draftLang, st.paraDiff);
+        const int cols = (cw >= 500.f) ? 2 : 1;
+        const float ch = 80.f, gap = 8.f;
+        float h = 4.f;
+        if (list.empty()) h += 64.f;
+        else {
+            const int rows = ((int)list.size() + cols - 1) / cols;
+            h += (float)rows * ch + (float)(rows - 1) * gap;
+        }
+        return h;
+    }
+    const auto& arList = ArTypingBank::listFor(st.draftLang);
+    const float listH = std::max(160.f, (float)arList.size() * 40.f + 12.f);
+    return 4.f + listH + 6.f;
+}
+
+// Passage picker popup for Paste / Library / AR Typing. Drawn last, swallows all other taps.
+static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool liveMode, bool fullscreen) {
+    ui::Ctx& U = st.ui;
+    U.hits.clear();
+    U.hasClip = false;
+    U.amul = 1.f;
+    SDL_SetRenderClipRect(U.ren, nullptr);
+
+    ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] {});   // tap outside swallows background
+
+    // Blurred snapshot of the config page behind the popup, with a gentle scrim on top.
+    if (st.paraBlurTex) {
+        SDL_SetTextureColorMod(st.paraBlurTex, 255, 255, 255);
+        SDL_SetTextureAlphaMod(st.paraBlurTex, 255);
+        SDL_FRect dst{0.f, 0.f, W * U.sc, H * U.sc};
+        SDL_RenderTexture(U.ren, st.paraBlurTex, nullptr, &dst);
+    } else {
+        ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BG0);
+    }
+    ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BLACK, 0.40f);
+
+    // Phone/fullscreen: reach the very top and fill the window height. Larger screens: hug content.
+    const bool phoneLike = fullscreen || (W < 560.f);
+    const float pad = 14.f;
+    const float sideMargin = fullscreen ? 0.f : (phoneLike ? 12.f : 24.f);
+    const float mw = std::min(W - sideMargin, 760.f);
+    const float iw = mw - 2.f * pad;
+    const float hdrH = 50.f;
+    const float contentTopOff = hdrH + 8.f;
+    const float bh = 36.f, bottomPad = 12.f, barGap = 8.f;
+    const float chromeH = contentTopOff + bottomPad + bh + barGap;
+    const float desiredH = chromeH + paraPopupContentH(st, iw);
+    const float mh = phoneLike ? std::max(80.f, H - (fullscreen ? 0.f : 12.f)) : std::min(desiredH, H - 24.f);
+    const float mx0 = (W - mw) * 0.5f;
+    const float my0 = phoneLike ? (fullscreen ? 0.f : 6.f) : (H - mh) * 0.5f;
+    const float rr = fullscreen ? 0.f : 18.f;
+    ui::shadow(U, mx0, my0, mw, mh, rr, 8.f, 22.f, ui::BLACK, fullscreen ? 0.35f : 0.55f);
+    ui::gradRR(U, mx0, my0, mw, mh, rr, ui::rgb(0x1B2642), ui::rgb(0x111829));
+    ui::strokeRRect(U, mx0, my0, mw, mh, rr, fullscreen ? 0.f : 1.3f, ui::withAlpha(accent, 180));
+    if (!fullscreen)
+        ui::hGrad(U, mx0 + 18.f, my0 + 1.f, mw - 36.f, 1.2f, ui::withAlpha(accent, 150), ui::withAlpha(accent, 0));
+
+    const float ix = mx0 + pad;
+    const char* title = (st.paraPopup == 1) ? "PASTE PARAGRAPH"
+                      : (st.paraPopup == 2) ? "SELECT PASSAGE" : "SELECT AR PASSAGE";
+    if (st.paraPopup == 3) ArTypingBank::refreshIfNeeded(false);
+
+    float titleMaxW = iw - 8.f;
+    if (st.paraPopup == 2) {
+        // Standard / Advanced selector lives in the header row (no separate chip / row).
+        const float segW = std::clamp(iw * 0.38f, 136.f, 170.f);
+        const float segH = 28.f;
+        const float segX = mx0 + mw - pad - segW;
+        const float segY = my0 + (hdrH - segH) * 0.5f;
+        ui::fillRRect(U, segX, segY, segW, segH, 9.f, ui::rgb(0x0F1525));
+        ui::strokeRRect(U, segX, segY, segW, segH, 9.f, 1.1f, ui::rgb(0x41527A, 185));
+        const float inPad = 2.5f;
+        const float segEach = (segW - 2.f * inPad) * 0.5f;
+        for (int i = 0; i < 2; ++i) {
+            const bool adv = (i == 1);
+            const std::string val = adv ? "advanced" : "standard";
+            const bool active = (st.paraDiff == val);
+            SDL_FRect sr{segX + inPad + (float)i * segEach, segY + inPad, segEach, segH - 2.f * inPad};
+            const bool hov = ui::ptIn(sr, U.mx, U.my);
+            if (active) {
+                ui::fillRRect(U, sr.x, sr.y, sr.w, sr.h, 7.f, ui::rgb(0x1E4C96));
+                ui::strokeRRect(U, sr.x, sr.y, sr.w, sr.h, 7.f, 1.f, ui::CYAN);
+            } else if (hov) {
+                ui::fillRRect(U, sr.x, sr.y, sr.w, sr.h, 7.f, ui::rgb(0x1B2645));
+            }
+            ui::drawCentered(U, adv ? "Advanced" : "Standard", sr, active ? ui::BOLD : ui::SEMI, 10.f,
+                             active ? ui::PUREW : ui::rgb(0xB5C7E0));
+            ui::addHit(U, sr, [val] {
+                HCState& s2 = HC();
+                if (s2.paraDiff != val) {
+                    s2.paraDiff = val;
+                    s2.draftTopic.clear();
+                    s2.draftText.clear();
+                    s2.paraScrollY = 0.f;
+                }
+            });
+        }
+        titleMaxW = std::max(40.f, segX - 8.f - ix);
+    } else {
+        std::string chip = (st.draftLang == "hi" ? "HI" : "EN") + std::string("  |  ");
+        if (st.paraPopup == 1) chip += "CUSTOM";
+        else chip += "AR (" + std::to_string(ArTypingBank::countFor(st.draftLang)) + ")";
+        const float chipH = 22.f;
+        const float chipW = std::max(56.f, ui::textW(U, chip, ui::SEMI, 10.f) + 18.f);
+        const float chipX = mx0 + mw - pad - chipW;
+        const float chipY = my0 + (hdrH - chipH) * 0.5f;
+        ui::box(U, chipX, chipY, chipW, chipH, 11.f, 1.f, ui::CYAN, ui::rgb(0x131B2E));
+        ui::drawCentered(U, chip, SDL_FRect{chipX, chipY, chipW, chipH}, ui::SEMI, 10.f, ui::CYAN);
+        titleMaxW = std::max(40.f, chipX - 8.f - ix);
+    }
+    ui::drawText(U, ui::clipToW(U, title, ui::BOLD, 13.5f, titleMaxW), ix,
+                 my0 + (hdrH - ui::fh(U, ui::BOLD, 13.5f)) * 0.5f, ui::BOLD, 13.5f, ui::GOLD);
+
+    const float hdrBot = my0 + hdrH;
+    ui::hGrad(U, ix, hdrBot, iw, 1.f, ui::rgb(0x6C98E0, 90), ui::rgb(0x6C98E0, 10));
+
+    // ---- Bottom action bar: compact Cancel (left) and Select (right) ----
+    const float by = my0 + mh - bottomPad - bh;
+    const float bw2 = std::clamp(iw * 0.30f, 104.f, 136.f);
+    SDL_FRect cb{ix, by, bw2, bh};
+    bool ch = ui::ptIn(cb, U.mx, U.my);
+    ui::box(U, cb.x, cb.y, cb.w, cb.h, 10.f, 1.2f,
+            ch ? ui::CYAN : ui::rgb(0x6E9AE0), ch ? ui::rgb(0x202B44) : ui::rgb(0x151D30));
+    {
+        const float ctw = ui::textW(U, "Cancel", ui::SEMI, 11.5f);
+        const float cisz = 12.f, cgap = 7.f, ctot = ctw + cgap + cisz;
+        const float csx = cb.x + (cb.w - ctot) * 0.5f;
+        const float cty = cb.y + (cb.h - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f;
+        ui::icon(U, Gfx::IC_X, csx + cisz * 0.5f, cb.y + cb.h * 0.5f, cisz, ui::rgb(0xF05252), 1.f, 2.2f);
+        ui::drawText(U, "Cancel", csx + cisz + cgap, cty, ui::SEMI, 11.5f, ui::WHITE);
+    }
+    ui::addHit(U, cb, [] { closeParaPopup(); });
+
+    SDL_FRect sb{ix + iw - bw2, by, bw2, bh};
+    const bool canSelect = paraPopupHasSelection(st);
+    bool sh = canSelect && ui::ptIn(sb, U.mx, U.my);
+    float sa = ui::animTo(U, "para.selHov", sh ? 1.f : 0.f, 14.f);
+    ui::Color selBg;
+    if (!canSelect) selBg = ui::rgb(0x34405C);
+    else if (liveMode) selBg = ui::lerpC(ui::rgb(0xE5AB2E), ui::rgb(0xF3BE4B), sa);
+    else selBg = ui::lerpC(ui::rgb(0x2E76E8), ui::rgb(0x3E8AF5), sa);
+    ui::fillRRect(U, sb.x, sb.y, sb.w, sb.h, 10.f, selBg);
+    ui::Color selInk = !canSelect ? ui::rgb(0x9BADC7)
+                                  : (liveMode ? ui::rgb(0x1A1304) : ui::PUREW);
+    ui::labelIcon(U, sb, "Select", ui::BOLD, 12.f, selInk,
+                  Gfx::IC_CHECK, 13.f, true, canSelect ? 2.f * sa : 0.f);
+    ui::addHit(U, sb, [] { commitParaPopup(); });
+
+    // ---- Scrollable content ----
+    const float topY = my0 + contentTopOff, botY = by - barGap;
+    SDL_FRect vp{ix, topY, iw, std::max(40.f, botY - topY)};
+    st.paraVpH = vp.h;
+    st.paraScrollY = std::clamp(st.paraScrollY, 0.f, std::max(0.f, st.paraContentH - vp.h));
+    ui::clipRect(U, vp);
+    U.hasClip = true;
+    U.hitClip = vp;
+    const float origin = vp.y - st.paraScrollY;
+    float y = origin + 4.f;
+    const float cw = vp.w;
+
+    if (st.paraPopup == 1) {
+        // Paste / type custom paragraph
+        const float boxH = kPasteBoxH;
+        bool foc = (st.focus == FOC_PASSAGE);
+        float fa = ui::animTo(U, "para.popupFocus", foc ? 1.f : 0.f, 12.f);
+        if (fa > 0.01f) ui::shadow(U, vp.x, y, cw, boxH, 12.f, 0.f, 10.f, accent, 0.30f * fa);
+        ui::fillRRect(U, vp.x, y, cw, boxH, 12.f, ui::rgb(0x0C111E));
+        ui::strokeRRect(U, vp.x, y, cw, boxH, 12.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), accent, fa));
+        ui::addHit(U, SDL_FRect{vp.x, y, cw, boxH}, [] { setFocus(HC(), FOC_PASSAGE); });
+        SDL_FRect textClip = ui::sect(SDL_FRect{vp.x + 6.f, y + 6.f, cw - 12.f, boxH - 12.f}, vp);
+        ui::clipRect(U, textClip);
+        if (st.draftText.empty()) {
+            const char* ph = st.draftLang == "hi" ? "Paste or type Hindi text (Mangal InScript)..."
+                                                   : "Paste your text here...";
+            ui::drawText(U, ui::clipToW(U, ph, ui::REG, 12.5f, cw - 28.f),
+                         vp.x + 14.f, y + 12.f, ui::REG, 12.5f, ui::rgb(0x7C8B9F));
+        } else {
+            WrapCache& wc = st.wrap[2];
+            const float wrapW = cw - 30.f;
+            const uint64_t hsh = ui::hashStr(st.draftText, ui::hashStr(st.draftLang, 202ULL));
+            if (wc.h != hsh || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
+                wc.lines = ui::wrapLines(U, st.draftText, ui::REG, 12.5f, wrapW);
+                wc.h = hsh; wc.w = wrapW; wc.sc = U.sc;
+            }
+            const auto& lines = wc.lines;
+            const float lineH = 18.f;
+            float sOff = std::max(0.f, (float)lines.size() * lineH - (boxH - 18.f));
+            size_t first = (size_t)std::max(0.f, std::floor((sOff - 12.f) / lineH));
+            for (size_t i = first; i < lines.size(); ++i) {
+                float ly = y + 10.f - sOff + (float)i * lineH;
+                if (ly > y + boxH) break;
+                if (ly + lineH >= y) ui::drawText(U, lines[i], vp.x + 14.f, ly, ui::REG, 12.5f, ui::WHITE);
+            }
+            if (foc && ((SDL_GetTicks() / 530) & 1) == 0 && !lines.empty()) {
+                float cxCur = vp.x + 14.f + ui::textW(U, lines.back(), ui::REG, 12.5f) + 1.f;
+                float cyCur = y + 10.f - sOff + (float)(lines.size() - 1) * lineH + 1.f;
+                ui::fillRRect(U, cxCur, cyCur, 1.8f, 16.f, 0.9f, accent);
+            }
+        }
+        ui::clipRect(U, vp);
+        y += boxH + 10.f;
+        int words = ui::countWords(st.draftText);
+        std::string wStr = "Words: " + std::to_string(words);
+        float wbw = std::max(92.f, ui::textW(U, wStr, ui::SEMI, 11.5f) + 32.f);
+        ui::fillRRect(U, vp.x, y, wbw, 30.f, 15.f, ui::rgb(0x151D30));
+        ui::strokeRRect(U, vp.x, y, wbw, 30.f, 15.f, 1.f, words > 0 ? ui::rgb(0x4A7BC9) : ui::rgb(0x41527A));
+        ui::icon(U, Gfx::IC_TEXT, vp.x + 15.f, y + 15.f, 14.5f, words > 0 ? ui::CYAN : ui::rgb(0x8B9BB2), 1.f, 2.2f);
+        ui::drawText(U, wStr, vp.x + 28.f, y + (30.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f,
+                     ui::SEMI, 11.5f, words > 0 ? ui::rgb(0xCFE3FF) : ui::rgb(0xA1B4CF));
+        SDL_FRect pb{vp.x + cw - 104.f, y - 1.f, 104.f, 32.f};
+        bool ph = ui::ptIn(pb, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
+        float pa = ui::animTo(U, "para.popPaste", ph ? 1.f : 0.f, 14.f);
+        if (words == 0) {
+            ui::fillRRect(U, pb.x, pb.y, pb.w, pb.h, 10.f, ui::lerpC(ui::rgb(0x2763C4), ui::rgb(0x2F73E0), pa));
+            ui::labelIcon(U, pb, "Paste", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CLIPBOARD, 14.f, false);
+            ui::addHit(U, pb, [] {
+                if (char* cl = SDL_GetClipboardText()) {
+                    std::string txt(cl);
+                    SDL_free(cl);
+                    if (!txt.empty()) { HC().draftText = txt; setFocus(HC(), FOC_PASSAGE); }
+                }
+            });
+        } else {
+            ui::fillRRect(U, pb.x, pb.y, pb.w, pb.h, 10.f, ui::lerpC(ui::rgb(0x8F212A), ui::rgb(0xB12A35), pa));
+            ui::labelIcon(U, pb, "Clear All", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_X, 13.f, false);
+            ui::addHit(U, pb, [] { HC().draftText.clear(); setFocus(HC(), FOC_PASSAGE); });
+        }
+        y += 40.f;
+    } else if (st.paraPopup == 2) {
+        // Library passages (Standard / Advanced selector is in the header row)
+        const auto& list = ParagraphBank::listFor(st.draftLang, st.paraDiff);
+        if (list.empty()) {
+            ui::drawCentered(U, "No passages available", SDL_FRect{vp.x, y, cw, 60.f},
+                             ui::MED, 13.f, ui::GREY);
+            y += 64.f;
+        } else {
+            const int cols = (cw >= 500.f) ? 2 : 1;
+            const float cardGap = 8.f, ch = 80.f;
+            const float cardW = (cols == 2) ? (cw - cardGap) * 0.5f : cw;
+            for (int idx = 0; idx < (int)list.size(); ++idx) {
+                const auto& item = list[(size_t)idx];
+                const int col = idx % cols, row = idx / cols;
+                const float cx0 = vp.x + (float)col * (cardW + cardGap);
+                const float cy0 = y + (float)row * (ch + cardGap);
+                if (cy0 + ch < vp.y - 4.f || cy0 > vp.y + vp.h + 4.f) continue;
+                bool sel = (st.draftTopic == item.topic);
+                ui::box(U, cx0, cy0, cardW, ch, 12.f, sel ? 1.5f : 1.f,
+                        sel ? ui::CYAN : ui::rgb(0x4E7CC7, 110),
+                        sel ? ui::rgb(0x314778, 225) : ui::rgb(0x172036, 220));
+                const float textMaxW = cardW - (sel ? 48.f : 24.f);
+                ui::drawText(U, ui::clipToW(U, item.topic, ui::BOLD, 13.5f, textMaxW),
+                             cx0 + 12.f, cy0 + 10.f, ui::BOLD, 13.5f, sel ? ui::GOLD : ui::WHITE);
+                ui::drawText(U, ui::clipToW(U, item.preview, ui::REG, 11.5f, textMaxW),
+                             cx0 + 12.f, cy0 + 31.f, ui::REG, 11.5f, ui::GREY);
+                const std::string meta = std::to_string(item.words) + " words  |  " +
+                                         std::to_string(item.keystrokes) + " keys";
+                ui::drawText(U, ui::clipToW(U, meta, ui::MED, 11.f, cardW - 24.f),
+                             cx0 + 12.f, cy0 + 53.f, ui::MED, 11.f, ui::CYAN);
+                if (sel) ui::icon(U, Gfx::IC_CHECK, cx0 + cardW - 20.f, cy0 + ch * 0.5f, 17.f,
+                                  ui::CYAN, 1.f, 2.6f);
+                std::string topic = item.topic, txt = item.text;
+                ui::addHit(U, SDL_FRect{cx0, cy0, cardW, ch}, [topic, txt] {
+                    HC().draftTopic = topic;
+                    HC().draftText = txt;
+                });
+            }
+            const int rows = ((int)list.size() + cols - 1) / cols;
+            y += (float)rows * ch + (float)(rows - 1) * cardGap;
+        }
+    } else {
+        // AR Typing white passage list (E / M / H badges)
+        const auto& arSt = ArTypingBank::state();
+        const auto& arList = ArTypingBank::listFor(st.draftLang);
+        const float rowH = 38.f;
+        const float listH = std::max(160.f, (float)arList.size() * (rowH + 2.f) + 12.f);
+        SDL_FRect arBox{vp.x, y, cw, listH};
+        ui::fillRRect(U, arBox.x, arBox.y, arBox.w, arBox.h, 10.f, ui::PUREW);
+        const float rowX = arBox.x + 5.f, rowW = arBox.w - 18.f;
+        const float visTop = std::max(arBox.y, vp.y);
+        if (arSt.loading && arList.empty()) {
+            ui::drawCentered(U, "Syncing AR Passages...", SDL_FRect{arBox.x, visTop + 24.f, arBox.w, 22.f},
+                             ui::BOLD, 12.f, ui::rgb(0x1E3A8A));
+            ui::drawCentered(U, "Loading from Firebase", SDL_FRect{arBox.x, visTop + 48.f, arBox.w, 18.f},
+                             ui::REG, 10.5f, ui::rgb(0x64748B));
+        } else if (arSt.hasError && arList.empty()) {
+            ui::drawCentered(U, arSt.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
+                             SDL_FRect{arBox.x, visTop + 24.f, arBox.w, 22.f}, ui::BOLD, 13.f, ui::rgb(0xB91C1C));
+            std::string subMsg = arSt.errorMessage.empty() ? "Check internet connection and retry." : arSt.errorMessage;
+            ui::drawCentered(U, ui::clipToW(U, subMsg, ui::REG, 10.5f, arBox.w - 28.f),
+                             SDL_FRect{arBox.x + 12.f, visTop + 50.f, arBox.w - 24.f, 20.f},
+                             ui::REG, 10.5f, ui::rgb(0x64748B));
+            SDL_FRect rty{arBox.x + (arBox.w - 110.f) * 0.5f, visTop + 82.f, 110.f, 32.f};
+            ui::box(U, rty.x, rty.y, rty.w, rty.h, 8.f, 1.f, ui::rgb(0x1A5276), ui::rgb(0x1A5276));
+            ui::drawCentered(U, "Retry", rty, ui::BOLD, 11.5f, ui::PUREW);
+            ui::addHit(U, rty, [] { ArTypingBank::refreshIfNeeded(true); });
+        } else if (arList.empty()) {
+            ui::drawCentered(U, "No AR passages available", SDL_FRect{arBox.x, visTop + 28.f, arBox.w, 22.f},
+                             ui::BOLD, 11.5f, ui::rgb(0x475569));
+        } else {
+            const float titleSz = 12.f, titleH = ui::fh(U, ui::SEMI, titleSz);
+            float ry = arBox.y + 6.f;
+            for (const auto& item : arList) {
+                if (ry + rowH < vp.y - 4.f || ry > vp.y + vp.h + 4.f) { ry += rowH + 2.f; continue; }
+                bool sel = (st.draftTopic == item.title);
+                SDL_FRect rRow{rowX, ry, rowW, rowH};
+                bool hov = ui::ptIn(rRow, U.mx, U.my);
+                if (sel) {
+                    ui::fillRRect(U, rRow.x, rRow.y, rRow.w, rRow.h, 6.f, ui::rgb(0xE3F0FF));
+                    ui::strokeRRect(U, rRow.x, rRow.y, rRow.w, rRow.h, 6.f, 1.2f, ui::rgb(0x2E76E8));
+                } else if (hov) {
+                    ui::fillRRect(U, rRow.x, rRow.y, rRow.w, rRow.h, 6.f, ui::rgb(0xF6F8FA));
+                }
+                std::string code = item.difficultyCode.empty() ? "M" : item.difficultyCode;
+                ui::Color bFg = ui::rgb(0xC94A4A), bBg = ui::rgb(0xFFF5F5), bRim = ui::rgb(0xDC6B6B);
+                if (code == "E")      { bFg = ui::rgb(0x2E8B57); bBg = ui::rgb(0xF4FBF7); bRim = ui::rgb(0x56B67F); }
+                else if (code == "M") { bFg = ui::rgb(0xC98212); bBg = ui::rgb(0xFFFDF5); bRim = ui::rgb(0xE5A93C); }
+                const float bw = 24.f, bh = 18.5f, bGap = 8.f;
+                const float titleX = rRow.x + 10.f;
+                const float titleMaxW = std::max(40.f, (rRow.x + rRow.w - 8.f) - titleX - bGap - bw);
+                std::string titleTxt = ui::clipToW(U, item.title, ui::SEMI, titleSz, titleMaxW);
+                float actualTW = ui::textW(U, titleTxt, ui::SEMI, titleSz);
+                ui::drawText(U, titleTxt, titleX, ry + (rowH - titleH) * 0.5f, ui::SEMI, titleSz, ui::rgb(0x1E293B));
+                SDL_FRect bRect{titleX + actualTW + bGap, ry + (rowH - bh) * 0.5f, bw, bh};
+                ui::box(U, bRect.x, bRect.y, bRect.w, bRect.h, 5.5f, 1.1f, bRim, bBg);
+                ui::drawCentered(U, code, bRect, ui::SEMI, 10.2f, bFg);
+                if (sel) ui::icon(U, Gfx::IC_CHECK, rRow.x + rRow.w - 10.f, ry + rowH * 0.5f, 12.f,
+                                  ui::rgb(0x1D4ED8), 1.f, 2.6f);
+                std::string title = item.title, txt = item.text;
+                ui::addHit(U, rRow, [title, txt] {
+                    HC().draftTopic = title;
+                    HC().draftText = txt;
+                });
+                ry += rowH + 2.f;
+            }
+        }
+        ui::strokeRRect(U, arBox.x, arBox.y, arBox.w, arBox.h, 10.f, 1.1f, ui::rgb(0xD8E0E8));
+        y += listH + 6.f;
+    }
+    st.paraContentH = std::max(0.f, y - origin);
+    U.hasClip = false;
+    SDL_SetRenderClipRect(U.ren, nullptr);
+
+    if (st.paraContentH > vp.h + 1.f) {
+        float sbX = vp.x + vp.w - 4.f;
+        float trackH = vp.h - 8.f, th = std::max(28.f, trackH * vp.h / st.paraContentH);
+        float prog = st.paraScrollY / std::max(1.f, st.paraContentH - vp.h);
+        ui::fillRRect(U, sbX, vp.y + 4.f, 3.f, trackH, 1.5f, ui::rgb(0x94A3B8, 70));
+        ui::fillRRect(U, sbX, vp.y + 4.f + (trackH - th) * prog, 3.f, th, 1.5f, ui::rgb(0x94A3B8, 180));
+    }
+
+    if (st.toastT > 0.f && !st.toast.empty()) {
+        float ta = std::min(1.f, st.toastT * 2.5f);
+        std::string msg = ui::clipToW(U, st.toast, ui::SEMI, 11.5f, iw - 40.f);
+        float tw = ui::textW(U, msg, ui::SEMI, 11.5f) + 32.f;
+        float tx = mx0 + (mw - tw) * 0.5f, ty = by - 40.f;
+        ui::box(U, tx, ty, tw, 30.f, 15.f, 1.f, ui::GOLD, ui::rgb(0x131B2E), ta);
+        ui::drawCentered(U, msg, SDL_FRect{tx, ty, tw, 30.f}, ui::SEMI, 11.5f, ui::PUREW, ta);
+    }
+}
+
 }  // namespace
 
 bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embeddedInHub) {
@@ -1815,6 +2421,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     if (!st.open || !ren) return false;
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, areaW); st.ui.pxH = std::max(64, areaH);
+    st.cfgPxW = st.ui.pxW; st.cfgPxH = st.ui.pxH;
     float targetSc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
     if (std::fabs(targetSc - st.ui.sc) > 0.001f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
     else st.ui.sc = targetSc;
@@ -2105,11 +2712,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         sectionLabel(x + 16.f, yy + 14.f, Gfx::IC_TEXT, accent, "PARAGRAPH" + sessTag);
         const float bx = x + 16.f, bw = w - 32.f;
         float cy = yy + 40.f;
-        int paraActive = own ? 0 : (isArMode() ? 2 : 1);
+        int paraActive = st.paraPopup ? (st.paraPopup - 1) : (own ? 0 : (isArMode() ? 2 : 1));
         segmented3("seg.para" + std::to_string(cur), bx, cy, bw, "Paste", "Library", "AR Typing", paraActive,
-                   [] { sref(HC().cur).custom = true; setArMode(false); setFocus(HC(), FOC_PASSAGE); },
-                   [] { sref(HC().cur).custom = false; setArMode(false); setFocus(HC(), FOC_NONE); },
-                   [] { sref(HC().cur).custom = false; setArMode(true); setFocus(HC(), FOC_NONE); });
+                   [] { openParaPopup(1); },
+                   [] { openParaPopup(2); },
+                   [] { openParaPopup(3); });
         cy += 46.f;
         if (own) {
             bool foc = (st.focus == FOC_PASSAGE);
@@ -2179,9 +2786,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 int winW = 0, winH = 0;
                 if (st.ui.win) SDL_GetWindowSize(st.ui.win, &winW, &winH);
                 const bool portraitHost = (winW > 0 && winH > 0 && winW < winH);
-                ui::drawText(U, ui::clipToW(U, portraitHost ? "Select a passage from the list below" : "Select a passage from the list on the right",
-                                            ui::SEMI, 12.f, bw - 32.f), bx + 16.f, cy + 14.f, ui::SEMI, 12.f, accent);
-                ui::drawText(U, ui::clipToW(U, "Pick Standard, Advanced, or AR, then tap a passage.",
+                ui::drawText(U, ui::clipToW(U, "Choose a passage in the popup", ui::SEMI, 12.f, bw - 32.f),
+                             bx + 16.f, cy + 14.f, ui::SEMI, 12.f, accent);
+                ui::drawText(U, ui::clipToW(U, "Tap Library or AR Typing above, pick one, then Select.",
                                             ui::REG, 11.5f, bw - 32.f), bx + 16.f, cy + 38.f, ui::REG, 11.5f, ui::rgb(0x98AAC3));
             } else {
                 std::string top = R.topic + "  (" + std::to_string(ui::countWords(R.text)) + " words)";
@@ -2364,7 +2971,49 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     }
 
     if (st.drop) drawDropdown(st, W, H, st.drop == 2 ? violet : ui::GOLD);
+    if (st.paraPopup) {
+        int outW = st.ui.pxW, outH = st.ui.pxH;
+        SDL_GetRenderOutputSize(ren, &outW, &outH);
+        if (outW <= 0 || outH <= 0) { outW = st.ui.pxW; outH = st.ui.pxH; }
+        // On phones the passage popup is drawn by the hub directly over the full window
+        // (stepAndDrawParaPopupFullscreen), so skip the in-viewport card here.
+        if (!phoneFullscreenOverlay(st, outW, outH)) {
+            captureParaBlur(st, st.ui.pxW, st.ui.pxH);   // snapshot config page before modal overlay
+            drawParaPopup(st, W, H, accent, liveMode, false);
+        }
+    }
     return st.open;
+}
+
+bool isParaPopupFullscreen(int fw, int fh) {
+    HCState& st = HC();
+    return st.open && st.paraPopup != 0 && phoneFullscreenOverlay(st, fw, fh);
+}
+
+void onEventFullscreenPopup(const SDL_Event& e, float lx, float ly, int fw, int fh) {
+    HCState& st = HC();
+    if (!st.open || !st.paraPopup) return;
+    applyFullscreenPopupGeometry(st, fw, fh);
+    handleConfigEvent(st, e, lx, ly, true);
+}
+
+void stepAndDrawParaPopupFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
+    HCState& st = HC();
+    if (!st.open || !st.paraPopup || !ren) return;
+    st.ui.ren = ren;
+    applyFullscreenPopupGeometry(st, fw, fh);
+    st.ui.hits.clear();
+    st.ui.hasClip = false;
+    st.ui.amul = 1.f;
+    st.ui.dt = std::clamp(dt, 0.001f, 0.05f);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderClipRect(ren, nullptr);
+    SDL_SetRenderViewport(ren, nullptr);
+    const float W = st.ui.W, H = st.ui.H;
+    captureParaBlur(st, st.ui.pxW, st.ui.pxH);   // snapshot the whole hub/config frame behind the popup
+    const bool liveMode = (st.draft.settings.roomMode == "live");
+    const ui::Color accent = liveMode ? ui::GOLD : ui::CYAN;
+    drawParaPopup(st, W, H, accent, liveMode, true);
 }
 
 }  // namespace HostConfigUI
@@ -4203,14 +4852,14 @@ void showToast(const std::string& msg, float durationSec) { RS().toast = msg; RS
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     RSState& st = RS();
     if (!st.open) return;
-    st.ui.pxW = std::max(64, fw); st.ui.pxH = std::max(64, fh);
-    st.ui.sc = std::clamp((float)st.ui.pxH / 720.f, 0.72f, 1.8f);
-    st.ui.W = (float)st.ui.pxW / st.ui.sc; st.ui.H = (float)st.ui.pxH / st.ui.sc;
+    screens::stdScale(st.ui, fw, fh);
     float vx = lx / st.ui.sc, vy = ly / st.ui.sc;
 
     if (st.reviewMode) {
-        const float rSx = 24.f + 296.f + 16.f;
-        const float rSw = std::max(360.f, st.ui.W - rSx - 24.f);
+        const float leftX = (st.ui.W < 1080.f) ? 16.f : 24.f;
+        const float leftW = (st.ui.W < 1080.f) ? 248.f : 296.f;
+        const float rSx = leftX + leftW + 16.f;
+        const float rSw = std::max(360.f, st.ui.W - rSx - (st.ui.W < 1080.f ? 16.f : 24.f));
         bool inStage = (vx >= rSx && vx < rSx + rSw && vy >= 0.f && vy < st.ui.H);
         int ppx, ppy, ppw, pph;
         panelPxRect(st, rSx, 0.f, rSw, st.ui.H, ppx, ppy, ppw, pph);

@@ -613,6 +613,21 @@ void drawTextTL(int slot, const std::string& s, int x, int y, SDL_Color c) {
 void drawTextC(int slot, const std::string& s, const SDL_Rect& box, SDL_Color c) {
     drawTextTL(slot, s, box.x + (box.w - textW(slot, s)) / 2, box.y + (box.h - textH(slot)) / 2, c);
 }
+// Draw UI text at the largest px <= slot size that fits maxW (used for narrow dashboard cells).
+void drawTextTLFit(int slot, const std::string& s, int x, int y, int maxW, SDL_Color c) {
+    FontFace& f = gFace[FACE_LATIN];
+    if (s.empty() || !f.ok || c.a == 0 || maxW <= 0) return;
+    int px = uiPx(slot);
+    const Shaped* sh = &shapeUI(slot, FACE_LATIN, px, s);
+    while (sh->width > maxW && px > 6) {
+        --px;
+        sh = &shapeUI(slot, FACE_LATIN, px, s);
+    }
+    f.setSize(px);
+    const int base = y + f.asc;
+    const float a = c.a / 255.f;
+    for (const auto& g : sh->g) drawGlyph(FACE_LATIN, px, g, x, base, c, a);
+}
 
 // =============================================================================
 // 7. Word banks and passage generation
@@ -912,7 +927,7 @@ void onText(const char* utf8) {
 // =============================================================================
 // 9. Buttons, pointer handling (mouse + touch, High-DPI aware)
 // =============================================================================
-enum BtnId { B_EN, B_HI, B_START, B_MINUS, B_PLUS, B_QUIT, B_SUBMIT, B_COUNT };
+enum BtnId { B_EN, B_HI, B_START, B_MINUS, B_PLUS, B_RESTART, B_QUIT, B_SUBMIT, B_COUNT };
 struct Btn { Rect r; Rect hit; float hov = 0, prs = 0; bool vis = false, disabled = false; };
 Btn gBtn[B_COUNT];
 
@@ -1019,6 +1034,7 @@ void activate(int id) {
         case B_START:  startTest(); break;
         case B_MINUS:  stepFont(-1); break;
         case B_PLUS:   stepFont(+1); break;
+        case B_RESTART: startTest(); break;
         case B_QUIT:   gQuitApp = true; break;
         case B_SUBMIT: if (gScreen == S_TYPING && gPhase == P_RUN) finishTest(false); break;
         default: break;
@@ -1357,28 +1373,47 @@ void drawUI() {
         panelI(dash, S(14), rgb(13, 18, 31), rgb(62, 82, 120), std::max(1, S(1)));
 
         const int gapB = std::max(4, S(6));
+        const int padX = S(16);
+        const int groupGap = std::max(S(8), gapB + 2);
         int fontBW = std::max(38, S(44));
+        int restartBW = std::max(S(56), textW(F_BUTTON, "RESTART") + S(22));
         int quitBW = std::max(S(68), textW(F_BUTTON, "QUIT") + S(22));
         int subBW  = std::max(S(76), textW(F_BUTTON, "SUBMIT") + S(22));
-        int buttonsWidth = fontBW * 2 + quitBW + subBW + gapB * 3;
-        const int minStatsTotal = S(264);
-        if (buttonsWidth + minStatsTotal + S(48) > dash.w) {
-            int availB = std::max(S(180), dash.w - minStatsTotal - S(48));
-            float k = (float)availB / (float)std::max(1, buttonsWidth);
-            fontBW = std::max(34, (int)std::lround(fontBW * k));
-            quitBW = std::max(S(54), (int)std::lround(quitBW * k));
-            subBW  = std::max(S(60), (int)std::lround(subBW * k));
-            buttonsWidth = fontBW * 2 + quitBW + subBW + gapB * 3;
+
+        // Compact fallbacks: shrink button paddings before letting groups collide on narrow phones.
+        const int fontMin = std::max(28, S(34));
+        const int restartMin = std::max(S(40), textW(F_BUTTON, "RESTART") + S(10));
+        const int quitMin = std::max(S(42), textW(F_BUTTON, "QUIT") + S(10));
+        const int subMin = std::max(S(46), textW(F_BUTTON, "SUBMIT") + S(10));
+        const int minStatTotal = 4 * S(40);
+        auto fontPairWOf = [&](int fw) { return fw * 2 + gapB; };
+        auto rightWOf = [&](int rw, int qw, int sw) { return rw + qw + sw + gapB * 2; };
+        {
+            const int avail = dash.w - padX * 2 - S(18) - minStatTotal - groupGap * 2;
+            const int need = fontPairWOf(fontBW) + rightWOf(restartBW, quitBW, subBW);
+            if (need > avail && need > 0) {
+                float k = (float)std::max(1, avail) / (float)need;
+                fontBW = std::max(fontMin, (int)std::lround(fontBW * k));
+                restartBW = std::max(restartMin, (int)std::lround(restartBW * k));
+                quitBW = std::max(quitMin, (int)std::lround(quitBW * k));
+                subBW = std::max(subMin, (int)std::lround(subBW * k));
+            }
         }
+        const int fontPairW = fontPairWOf(fontBW);
+        const int rightW = rightWOf(restartBW, quitBW, subBW);
+        const int statX0 = dash.x + S(18);
 
-        int statX = dash.x + S(20);
-        const int statWidth = std::max(S(64), std::min(S(150), (dash.w - buttonsWidth - S(52)) / 4));
+        const int fontX = dash.x + (dash.w - fontPairW) / 2;
+        const int rightX = dash.x + dash.w - padX - rightW;
+        const int statWidth = std::max(1, std::min(S(150), (fontX - groupGap - statX0) / 4));
 
+        int statX = statX0;
+        const int statMaxW = std::max(1, statWidth - S(12));
         auto stat = [&](const char* label, const std::string& value, SDL_Color valueColor, bool divider) {
-            drawTextTL(F_LABEL, label, statX, dash.y + S(14), rgb(186, 198, 218));
-            drawTextTL(F_VALUE, value, statX, dash.y + S(37), valueColor);
+            drawTextTLFit(F_LABEL, label, statX, dash.y + S(14), statMaxW, rgb(186, 198, 218));
+            drawTextTLFit(F_VALUE, value, statX, dash.y + S(37), statMaxW, valueColor);
             statX += statWidth;
-            if (divider) fillI(SDL_Rect{statX - S(12), dash.y + S(20), 1, dash.h - S(40)}, rgb(56, 72, 108));
+            if (divider) fillI(SDL_Rect{statX - S(10), dash.y + S(20), 1, dash.h - S(40)}, rgb(56, 72, 108));
         };
 
         const int accInt = (int)std::lround(gLiveAcc);
@@ -1399,17 +1434,21 @@ void drawUI() {
             s_canPlus  = (nextFontSize(+1) != gFontLogical);
         }
 
-        const int buttonX = dash.x + dash.w - buttonsWidth - S(16);
         const int btnH = std::max(34, std::min(dashH - S(16), S(42)));
         const int buttonY = dash.y + (dashH - btnH) / 2;
-        setBtn(B_MINUS,  SDL_Rect{buttonX, buttonY, fontBW, btnH}, !s_canMinus, std::max(36, fontBW), 44);
-        setBtn(B_PLUS,   SDL_Rect{buttonX + fontBW + gapB, buttonY, fontBW, btnH}, !s_canPlus, std::max(36, fontBW), 44);
-        setBtn(B_QUIT,   SDL_Rect{buttonX + (fontBW + gapB) * 2, buttonY, quitBW, btnH}, false, quitBW, 44);
-        setBtn(B_SUBMIT, SDL_Rect{buttonX + (fontBW + gapB) * 2 + quitBW + gapB, buttonY, subBW, btnH}, setup || gPhase != P_RUN, subBW, 44);
+        setBtn(B_MINUS,  SDL_Rect{fontX, buttonY, fontBW, btnH}, !s_canMinus, std::max(36, fontBW), 44);
+        setBtn(B_PLUS,   SDL_Rect{fontX + fontBW + gapB, buttonY, fontBW, btnH}, !s_canPlus, std::max(36, fontBW), 44);
+        const int rX = rightX;
+        const int qX = rX + restartBW + gapB;
+        const int sX = qX + quitBW + gapB;
+        setBtn(B_RESTART, SDL_Rect{rX, buttonY, restartBW, btnH}, false, restartBW, 44);
+        setBtn(B_QUIT,    SDL_Rect{qX, buttonY, quitBW, btnH}, false, quitBW, 44);
+        setBtn(B_SUBMIT,  SDL_Rect{sX, buttonY, subBW, btnH}, setup || gPhase != P_RUN, subBW, 44);
 
         drawButton(B_MINUS, "-", rgb(51, 56, 64), rgb(245, 247, 249));
         drawButton(B_PLUS, "+", rgb(51, 56, 64), rgb(245, 247, 249));
-        drawButton(B_QUIT, "QUIT", rgb(51, 56, 64), rgb(245, 247, 249));
+        drawButton(B_RESTART, "RESTART", rgb(51, 56, 64), rgb(245, 247, 249));
+        drawButton(B_QUIT, "QUIT", rgb(104, 44, 52), rgb(255, 236, 238));
         drawButton(B_SUBMIT, "SUBMIT", rgb(48, 112, 76), rgb(255, 255, 255));
     }
 }

@@ -912,6 +912,7 @@ static Pal palette(float m) {   // deep emerald-obsidian canvas with crisp card 
 
 // ---- config (same constants as the RN screen) -----------------------------
 static const char* PRIVACY_POLICY_URL = "";      // set a real URL -> opens in the browser instead of the in-app modal
+static const char* OFFICIAL_WEBSITE_URL = "https://ammaurya1947.github.io/typing-maestro-website/";
 static const int FEEDBACK_MAX_LEN = 500, FEEDBACK_MIN_LEN = 10;
 static const char* kCatId[3]    = {"bug", "suggestion", "praise"};
 static const char* kCatLabel[3] = {"Bug", "Suggestion", "Praise"};
@@ -1163,7 +1164,7 @@ enum Wid {
     W_BACK, W_AVATAR, W_EDIT, W_NAMEFIELD, W_SAVE,
     W_STAT0, W_STAT1, W_STAT2, W_BADGES_ALL,
     W_ACH0, W_ACH1, W_ACH2, W_ACH3, W_ACH4, W_ACH5, W_ACH6, W_ACH7, W_ACH8,
-    W_MSG, W_FB, W_PRIV, W_GEAR, W_EDITNAME, W_COUNT
+    W_MSG, W_FB, W_PRIV, W_GEAR, W_EDITNAME, W_WEB, W_COUNT
 };
 enum RightPage { RP_NONE, RP_MESSAGES, RP_FEEDBACK, RP_PRIVACY, RP_BADGES };
 enum RightWid {
@@ -1450,14 +1451,31 @@ struct Layout {
     std::vector<std::string> errLines, thanksLines;
     // privacy inside right panel
     float pvContent = 0;
-    std::vector<std::string> pvP1, pvP2; float pvW = -1;
+    std::vector<std::vector<std::string>> pvSections; float pvW = -1;
 };
 static Layout L;
 
-static const char* PV_P1 = "We collect only what's needed to run Typing Maestro: your chosen display name, practice statistics (WPM, accuracy, streak history), and optional feedback details you submit voluntarily.";
-static const char* PV_H  = "What we don't do";
-static const char* PV_P2 = "We never sell your data or share it with advertisers. Feedback submissions go directly to the product inbox so we can fix bugs and reply to you.";
-static const char* THANKS_TXT = "Your feedback has been sent to the team.";
+struct PrivacySection { const char* heading; const char* body; };
+static const PrivacySection kPrivacySections[] = {
+    {"Effective Dec 26, 2026 - Typing Maestro",
+     "Published by Typing Maestro (ammaurya1947) for package com.typingmaestro.hud across Android, Windows, macOS, and our official portal (https://ammaurya1947.github.io/typing-maestro-website/)."},
+    {"1. Local Profile & Practice Data",
+     "Your chosen display name, XP level, 36 achievement badges, 50-day calendar, WPM, accuracy, keymap heatmap diagnostics, custom paragraphs, and exported PDF reports are stored locally on your device inside TypingMaestro app storage."},
+    {"2. Anonymous Auth & Online Tests",
+     "Anywhere and Computer Lab Online Tests use a Firebase Anonymous UID without email or password sign-up. Chosen display names, live progress, and write-once exam results are synced to Firebase RTDB; stale rooms are cleaned up after 24 hours."},
+    {"3. Feedback, Ratings & Message Box",
+     "Bug reports, suggestions, praise, 1-5 star ratings, and replies sync via Firebase RTDB (/feedback and /messages) with our website Message Box. Optional phone numbers are never displayed publicly on the website and remain private to the submitting device and product team."},
+    {"4. Device Permissions",
+     "Typing Maestro uses only INTERNET and ACCESS_NETWORK_STATE (for Firebase sync, daily passages, and official website links) plus VIBRATE for optional tactile feedback. We never access contacts, camera, microphone, GPS location, or ad identifiers."},
+    {"5. Zero Ads & Data Sharing",
+     "We never sell, rent, or trade user data and display no third-party ads. Cloud sync runs on Google Firebase (Authentication & Realtime Database) and downloads/site hosting run on GitHub Pages & GitHub Releases."},
+    {"6. Retention, Control & Deletion",
+     "You can erase all local practice data anytime via OS app storage settings or uninstalling. To request deletion of a feedback thread, contact us in the Message Box or via github.com/ammaurya1947/Antigem-typing-code/issues."},
+    {"7. Children & Contact",
+     "Typing Maestro requires no personal registration accounts and performs no ad profiling. Full web policy: https://ammaurya1947.github.io/typing-maestro-website/privacy.html"}
+};
+static constexpr int kPrivacySectionCount = (int)(sizeof(kPrivacySections) / sizeof(kPrivacySections[0]));
+static const char* THANKS_TXT = "Your feedback is live in Messages and on the official website.";
 
 static void setW(int id, const R& r, bool on) { L.rect[id] = r; L.on[id] = on; L.clipOn[id] = false; }
 static void setWC(int id, const R& r, bool on, const R& clip) { L.rect[id] = r; L.on[id] = on; L.clip[id] = clip; L.clipOn[id] = true; }
@@ -1515,7 +1533,7 @@ static void layoutBase() {
 
     // 1. Hero (no card): avatar ring + crown, USER NAME label, big name + pencil, Edit Profile pill
     const bool narrowHero = inner < 390.f;
-    const float heroH = (narrowHero && A.editing) ? 132.f : 96.f;
+    const float heroH = (narrowHero && A.editing) ? 136.f : 100.f;
     L.heroCard = {cx0, y, inner, heroH};
     L.avCx = cx0 + (narrowHero ? 48.f : 58.5f);
     L.avCy = y + 48.6f;
@@ -1533,11 +1551,10 @@ static void layoutBase() {
         L.nameField = {rx0, y + 38.f, std::max(80.f, (right - 84.f - 10.f) - rx0), 36.f};
     }
     float nameSz = narrowHero ? 23.f : 30.f;
-    float nameMax = std::max(44.f, L.editChip.x - rx0 - 44.f);
+    float nameMax = std::max(44.f, right - rx0 - 44.f);
     L.nameShown = ellipsize(F_SANS_B, nameSz, A.userName.empty() ? "User" : A.userName, nameMax);
     L.nameDrawW = tw(F_SANS_B, nameSz, L.nameShown);
-    setWC(W_EDITNAME, R{rx0 + L.nameDrawW + 8.f, y + 53.7f - 20.f, 40.f, 40.f}, !A.editing, sr);
-    setWC(W_EDIT, R{L.editChip.x - 4.f, L.editChip.y - 5.f, L.editChip.w + 8.f, 44.f}, !A.editing, sr);
+    setWC(W_EDITNAME, R{rx0 + L.nameDrawW + 8.f, y + 36.f - 20.f, 40.f, 40.f}, !A.editing, sr);
     setWC(W_NAMEFIELD, L.nameField, A.editing, sr);
     setWC(W_SAVE, R{L.nameSave.x - 2.f, L.nameSave.y - 4.f, L.nameSave.w + 4.f, 44.f}, A.editing, sr);
     y += heroH;
@@ -1550,17 +1567,17 @@ static void layoutBase() {
     float statGap = narrowHero ? 8.f : 11.f;
     float sw = (inner - 2.f * statGap) / 3.f;
     for (int i = 0; i < 3; i++) {
-        L.stat[i] = {cx0 + i * (sw + statGap), y, sw, narrowHero ? 68.f : 63.f};
+        L.stat[i] = {cx0 + i * (sw + statGap), y, sw, 68.f};
         setWC(W_STAT0 + i, L.stat[i], true, sr);
     }
-    y += (narrowHero ? 68.f : 63.f) + gap;
+    y += 68.f + gap;
 
     // 4. This Week
     L.actCard = {cx0, y, inner, 91.f};
     y += 91.f + gap;
 
     // 5. Badges: 3 tiles + View All
-    L.achCard = {cx0, y, inner, 98.f};
+    L.achCard = {cx0, y, inner, 128.f};
     float vaw = tw(F_SANS_B, 12.5f, "View All") + 23.f;
     L.badgesAllBtn = {L.achCard.right() - 16.f - vaw + 2.f, y - 3.f, vaw + 12.f, 40.f};
     setWC(W_BADGES_ALL, L.badgesAllBtn, true, sr);
@@ -1569,16 +1586,16 @@ static void layoutBase() {
     float tileGap = narrowHero ? 7.f : 10.f;
     float tileW = (inner - 20.f - 2.f * tileGap) / 3.f;
     for (int i = 0; i < 3; i++) {
-        L.ach[i] = {cx0 + 10.f + i * (tileW + tileGap), y + 33.3f, tileW, 57.5f};
+        L.ach[i] = {cx0 + 10.f + i * (tileW + tileGap), y + 33.3f, tileW, 84.f};
         setWC(W_ACH0 + i, L.ach[i], true, sr);
     }
-    y += 98.f + gap;
+    y += 128.f + gap;
 
     // 6. Navigation card (Messages, Send feedback, Privacy policy)
-    L.supCard = {cx0, y, inner, 132.f};
-    const int sup[3] = {W_MSG, W_FB, W_PRIV};
-    for (int i = 0; i < 3; i++) setWC(sup[i], R{cx0, y + 3.f + i * 42.f, inner, 42.f}, true, sr);
-    y += 132.f;
+    L.supCard = {cx0, y, inner, 174.f};
+    const int sup[4] = {W_MSG, W_FB, W_PRIV, W_WEB};
+    for (int i = 0; i < 4; i++) setWC(sup[i], R{cx0, y + 3.f + i * 42.f, inner, 42.f}, true, sr);
+    y += 174.f;
 
     L.contentH = (y + sp) + 18.f - L.topH;
     L.scrollMax = std::max(0.f, L.contentH - sr.h);
@@ -1611,17 +1628,9 @@ static void popClip() { if (!gClips.empty()) gClips.pop_back(); applyClip(); }
 // Direct path = the original vector geometry; it is also what gets baked. Sprites are baked lazily, only once a
 // size has been stable for two frames, so animating heights never thrash the cache.
 static void drawCardDirect(const R& r, float rad, int kind, const Col* tint) {
-    const Col acc = palette(sat(A.modeT)).accent;
-    // Keep outer shadow glow strictly outside r so it does not bleed behind translucent CREAM glass.
-    if (kind == 1) { glowRR(r.x, r.y + 2.f, r.w, r.h, rad, 24.f, rgba(0, 0, 0, 1), 0.36f); glowRR(r, rad, 8.f, rgba(0, 0, 0, 1), 0.22f); }
-    else { glowRR(r.x, r.y + 1.5f, r.w, r.h, rad, 14.f, rgba(0, 0, 0, 1), 0.28f); }
-    fillRR(r, rad, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, CREAM}, {1.f, CREAM_DK}}));
-    if (tint) {
-        fillRR(r, rad, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, withA(*tint, 0.14f)}, {0.48f, withA(*tint, 0.0f)}, {1.f, withA(*tint, 0.0f)}}));
-    }
-    Col topRim = tint ? mixc(withA(acc, .62f), withA(*tint, .78f), 0.5f) : withA(acc, .58f);
-    Col botRim = tint ? withA(*tint, .30f) : withA(acc, .28f);
-    strokeRR(r, rad, 1.35f, linearG(r.x, r.y, r.x, r.bottom(), {{0.f, topRim}, {1.f, botRim}}));
+    (void)kind; (void)tint;
+    fillRR(r, rad, solid(rgba(255, 255, 255, 0.045f)));
+    strokeRR(r, rad, 1.f, solid(rgba(255, 255, 255, 0.09f)));
 }
 struct Sprite { SDL_Texture* tex = nullptr; int w = 0, h = 0, mg = 0; uint64_t used = 0, first = 0; bool seen = false, failed = false; };
 static std::unordered_map<std::string, Sprite> gSprites;
@@ -1696,31 +1705,6 @@ static void bakeBg(BgCache& bg, int which) {
     radialPx(0.f, 0.f, base * 0.55f, p.accent, 0.09f, 1.7f);
     radialPx(Wp, Hp, base * 0.48f, p.accent, 0.07f, 1.7f);
 
-    using PL = std::vector<std::pair<float, float>>;
-    auto bez = [](float x0, float y0, float x1, float y1, float x2, float y2, int n) {
-        PL o;
-        for (int i = 0; i <= n; i++) {
-            float t = (float)i / n, u = 1.f - t;
-            o.push_back({u * u * x0 + 2 * u * t * x1 + t * t * x2, u * u * y0 + 2 * u * t * y1 + t * t * y2});
-        }
-        return o;
-    };
-    const float lw = std::max(1.5f, base * 0.0016f);
-    // soft wave: fan from an anchor point out to a curve, brighter edge line on the curve
-    auto swoosh = [&](const PL& c, float ax, float ay, Col edge, Col far, float lineA) {
-        std::vector<SDL_Vertex> vv; std::vector<int> ii;
-        vv.push_back(mkv(ax, ay, far));
-        for (auto& q : c) vv.push_back(mkv(q.first, q.second, edge));
-        for (size_t i = 0; i + 1 < c.size(); i++) { ii.push_back(0); ii.push_back((int)(1 + i)); ii.push_back((int)(2 + i)); }
-        SDL_RenderGeometry(G.ren, nullptr, vv.data(), (int)vv.size(), ii.data(), (int)ii.size());
-        strokePolyPx(c, lw, solid(withA(p.accent, lineA)));
-    };
-    swoosh(bez(Wp * .27f, 0, Wp * .17f, Hp * .105f, 0, Hp * .14f, 28), 0, 0, withA(p.accent, .15f), withA(p.accent, .28f), .30f);
-    strokePolyPx(bez(Wp * .16f, 0, Wp * .09f, Hp * .045f, 0, Hp * .075f, 20), lw, solid(withA(p.accent, .20f)));
-    swoosh(bez(0, Hp * .62f, Wp * .15f, Hp * .715f, 0, Hp * .80f, 28), 0, Hp * .71f, withA(p.accent, .12f), withA(p.accent, .05f), .22f);
-    swoosh(bez(Wp, Hp * .945f, Wp * .80f, Hp * .955f, Wp * .66f, Hp, 28), Wp, Hp, withA(p.accent, .14f), withA(p.accent, .26f), .28f);
-    strokePolyPx(bez(Wp, Hp * .975f, Wp * .88f, Hp * .985f, Wp * .80f, Hp, 20), lw, solid(withA(p.accent, .18f)));
-
     SDL_SetRenderTarget(G.ren, prev);
     applyClip();
 }
@@ -1750,7 +1734,7 @@ static void drawBackground(BgCache& bg, const Pal& p, float widthDp, float heigh
         SDL_SetRenderDrawColor(G.ren, (Uint8)(q.g1.r * 255), (Uint8)(q.g1.g * 255), (Uint8)(q.g1.b * 255), 255);
         SDL_RenderClear(G.ren);
     }
-    if (A.lite) return;
+    return;   // minimal look: no floating dust
     float t = A.time;                             // bokeh dust with slow scroll parallax
     for (const Particle& q : A.parts) {
         float y01 = std::fmod(q.fy - t * 0.006f * q.spd + 4.f, 1.f);
@@ -2455,12 +2439,9 @@ static void drawHeroBlock(const Pal& pal) {
 
     float cx = L.avCx, cy = L.avCy, pulse = A.avPulse, press = A.pr[W_AVATAR];
     float sc = 1.f - 0.04f * press + 0.04f * pulse;
-    if (!A.lite) radialPx(PX(cx), PY(cy), (60.f + 10.f * pulse) * G.sc, pal.accent, 0.20f + 0.08f * pulse, 1.8f);
+    if (pulse > 0.01f) radialPx(PX(cx), PY(cy), (60.f + 10.f * pulse) * G.sc, pal.accent, 0.20f + 0.08f * pulse, 1.8f);
     float rr = 37.f * sc;
-    ColFn ringG = A.lite ? solid(pal.accent)
-                         : conicG(PX(cx), PY(cy), -PI_F * 0.5f,
-                                  even({mixc(pal.accent, C_WHITE, .30f), pal.accent, mixc(pal.accent, pal.av1, .45f), pal.accent, mixc(pal.accent, C_WHITE, .30f)}));
-    arcStroke(cx, cy, rr, 0, TAU_F, 2.8f, ringG, A.lite ? 0.f : 5.f, 0.22f, false, true);
+    circleStroke(cx, cy, rr, 1.5f, withA(pal.accent, 0.70f));
 
     float ar = 32.5f * sc;
     fillCircle(cx, cy, ar, linearG(cx - ar, cy - ar, cx + ar, cy + ar, {{0.f, pal.av0}, {1.f, pal.av1}}));
@@ -2473,34 +2454,30 @@ static void drawHeroBlock(const Pal& pal) {
     std::string letter = firstInitial(A.userName);
     float lp = A.letterPop * sc;
     text(F_SANS_B, 30.f, letter, cx, cy + 1.f, C_WHITE, 1, lp, lp);
-    iconCrown(cx + 12.5f * sc, cy - 41.f * sc, 8.5f, 0.28f, GOLD_DK);
-    if (!A.lite) radialPx(PX(cx + 31.f), PY(cy + 27.f), 14.f * G.sc, rgb(0x2BE35F), 0.35f, 1.8f);
-    fillCircle(cx + 31.f, cy + 27.f, 7.8f, rgb(0x04130E));
-    fillCircle(cx + 31.f, cy + 27.f, 6.2f, rgb(0x2BE35F));
-
     const bool narrowHero = r.w < 390.f;
     float rx0 = r.x + (narrowHero ? 98.f : 123.f);
     float a0 = G.alpha, e = easeInOutCubic(A.editT);
     if (e < 0.999f) {
         G.alpha = a0 * (1.f - e);
-        textSp(F_SANS_B, 10.5f, "USER NAME", rx0, r.y + 26.8f, MUTED, 0.7f);
-        text(F_SANS_B, narrowHero ? 23.f : 30.f, L.nameShown, rx0, r.y + 53.f, INK);
-        {   // pencil circle next to the name
-            R c = {rx0 + L.nameDrawW + (narrowHero ? 8.f : 12.f), r.y + 53.7f - 13.f, 26.f, 26.f};
-            float h = A.hv[W_EDITNAME], p = A.pr[W_EDITNAME], s = 1.f - 0.08f * p;
-            fillCircle(c.cx(), c.cy(), c.w * 0.5f * s, rgba(8, 30, 22, 0.80f + 0.10f * h));
-            circleStroke(c.cx(), c.cy(), c.w * 0.5f * s, 1.f, rgba(255, 255, 255, 0.24f + 0.16f * h));
-            iconPencil(c.cx(), c.cy(), 5.6f * s, 1.5f, INK);
+        const float ny = r.y + 36.f;
+        text(F_SANS_B, narrowHero ? 23.f : 28.f, L.nameShown, rx0, ny, INK);
+        {
+            float ex = rx0 + L.nameDrawW + 20.f, h = A.hv[W_EDITNAME];
+            fillCircle(ex, ny, 13.f, rgba(255, 255, 255, 0.06f + 0.08f * h));
+            iconPencil(ex, ny, 5.6f, 1.4f, MUTED);
         }
-        {   // Edit Profile pill
-            R c = L.editChip; float h = A.hv[W_EDIT], p = A.pr[W_EDIT];
-            R q = scaledR(c, 1.f - 0.05f * p);
-            if (!A.lite) glowRR(q, q.h / 2, 7.f, pal.accent, 0.10f + 0.10f * h);
-            fillRR(q, q.h / 2, solid(rgba(6, 30, 21, 0.78f + 0.10f * h)));
-            strokeRR(q, q.h / 2, 1.5f, solid(withA(pal.accent, 0.80f + 0.15f * h)));
-            iconPencil(q.x + (narrowHero ? 15.f : 20.f), q.cy(), 6.0f, 1.5f, pal.accent);
-            text(F_SANS_B, 12.5f, narrowHero ? "Edit" : "Edit Profile", q.x + (narrowHero ? 26.f : 34.f), q.cy(), INK);
-        }
+        // rank badge + unlocked-badge count
+        int got = 0;
+        for (const auto& b : evaluateBadgesCached()) got += b.unlocked ? 1 : 0;
+        float bx = rx0;
+        auto chip = [&](const std::string& label, Col c) {
+            R q{bx, r.y + 58.f, tw(F_SANS_B, 11.f, label) + 20.f, 22.f};
+            fillRR(q, 11.f, solid(withA(c, 0.13f)));
+            text(F_SANS_B, 11.f, label, q.cx(), q.cy(), c, 1);
+            bx = q.right() + 6.f;
+        };
+        chip(PD.rank, pal.accent);
+        chip(std::to_string(got) + (got == 1 ? " badge" : " badges"), GOLD_DK);
     }
     if (e > 0.001f) {
         G.alpha = a0 * e;
@@ -2532,15 +2509,6 @@ static void drawLevel(const Pal& pal) {
     float cy0 = r.y + 15.7f;
     text(F_SANS_B, 14.f, lv, r.x + 58.f, cy0, INK);
     std::string xpStr = fmtInt((int)std::lround(PD.xp * cnt(0.45f, 1.2f))) + " / " + fmtInt(PD.xpNext) + " XP";
-    float xpW = tw(F_SANS_B, 12.f, xpStr);
-    float lvw = tw(F_SANS_B, 14.f, lv), chipX = r.x + 58.f + lvw + 10.f;
-    float maxChipW = std::max(36.f, (r.right() - 14.f - xpW - 8.f) - chipX);
-    std::string rkShown = ellipsize(F_SANS_B, 10.5f, PD.rank, std::max(20.f, maxChipW - 18.f));
-    float rkw = std::min(maxChipW, tw(F_SANS_B, 10.5f, rkShown) + 20.f);
-    R rchip{chipX, cy0 - 9.5f, rkw, 19.f};
-    fillRR(rchip, 9.5f, solid(withA(pal.accent, 0.16f)));
-    strokeRR(rchip, 9.5f, 1.f, solid(withA(pal.accent, 0.60f)));
-    text(F_SANS_B, 11.2f, rkShown, rchip.cx(), rchip.cy(), pal.accent, 1);
     text(F_SANS_B, 12.f, xpStr, r.right() - 14.f, cy0, INK, 2);
 
     R tr{r.x + 17.f, r.y + 30.f, r.w - 34.f, 6.5f};
@@ -2553,22 +2521,6 @@ static void drawLevel(const Pal& pal) {
 }
 
 // ---- stats row: three tinted glass cards with a soft wave in the corner -----------------------------------
-static void statWave(const R& q, float rad, Col tint) {
-    const int N = 16;
-    float xs = q.x + q.w * 0.62f, xe = q.right(), yb = q.bottom(), yr = q.bottom() - q.h * 0.36f;
-    Pts curve;
-    for (int i = 0; i <= N; i++) {
-        float t = (float)i / N, s = t * t * (3.f - 2.f * t);
-        curve.push_back({xs + (xe - xs) * t, yb - (yb - yr) * s});
-    }
-    Pts poly = curve;
-    if (yr < yb - rad) poly.push_back({xe, yb - rad});
-    float ccx = xe - rad, ccy = yb - rad;
-    for (int i = 1; i < 6; i++) { float a = (PI_F * 0.5f) * i / 6.f; poly.push_back({ccx + rad * std::cos(a), ccy + rad * std::sin(a)}); }
-    poly.push_back({xs, yb});
-    fillPolyDp(poly, linearG(0, yr, 0, yb, {{0.f, withA(tint, .46f)}, {1.f, withA(tint, .12f)}}), 0.8f);
-    strokePolyPx(toPx(curve), std::max(1.f, 1.4f * G.sc), solid(withA(mixc(tint, C_WHITE, .30f), .60f)));
-}
 static void drawStats(const Pal& pal) {
     (void)pal;
     if (!vis(L.stat[0]) || !beginEnt(0.14f, 18.f)) { endEnt(); return; }
@@ -2580,36 +2532,12 @@ static void drawStats(const Pal& pal) {
         float h = A.hv[W_STAT0 + i], p = A.pr[W_STAT0 + i], pu = A.statPulse[i];
         R q = scaledR(L.stat[i], 1.f - 0.03f * p + 0.03f * pu); q.y -= 1.5f * h;
         Col t = d[i].tint;
-        cardShape(L.stat[i], q, 15.f, 0, &t);
-        fillRR(q, 15.f, linearG(q.x, q.y, q.right(), q.bottom(), {{0.f, withA(t, .20f)}, {.55f, withA(t, .05f)}, {1.f, withA(t, .13f)}}));
-        statWave(q, 15.f, t);
-        strokeRR(q, 15.f, 1.4f, linearG(q.x, q.y, q.x, q.bottom(), {{0.f, withA(t, .85f)}, {1.f, withA(t, .45f)}}));
-
+        cardShape(L.stat[i], q, 15.f);
         int v = (int)std::lround(d[i].val * cnt(0.35f + i * 0.08f, 1.0f));
-        std::string valStr = std::to_string(v) + d[i].suf;
-        float k = 1.f + 0.08f * h + 0.12f * pu;
-        if (q.w < 135.f) {
-            float icx2 = q.x + 22.f, icy2 = q.y + 22.f;
-            if (!A.lite) radialPx(PX(icx2), PY(icy2), 20.f * G.sc, t, 0.20f, 1.8f);
-            if (d[i].icon == IC_BOLT) iconBolt(icx2, icy2, 11.f * k, t);
-            else if (d[i].icon == IC_TARGET) iconTarget(icx2, icy2, 8.5f * k, t, A.time);
-            else iconFlame(icx2, icy2, 11.f * k, t, mixc(t, C_WHITE, .60f));
-            float tx = q.x + 38.f, mw = std::max(30.f, q.right() - 6.f - tx);
-            float valSz = tw(F_SANS_B, 22.f, valStr) > mw ? 18.f : 22.f;
-            text(F_SANS_B, valSz, valStr, tx, q.y + 22.5f, INK);
-            text(F_SANS, 11.4f, ellipsize(F_SANS, 11.4f, d[i].label, q.w - 16.f), q.x + 8.f, q.y + 49.f, mixc(MUTED, t, .30f));
-        } else {
-            float icx = q.x + 32.f, icy = q.cy();
-            if (!A.lite) radialPx(PX(icx), PY(icy), 30.f * G.sc, t, 0.22f, 1.8f);
-            if (d[i].icon == IC_BOLT) iconBolt(icx, icy, 15.5f * k, t);
-            else if (d[i].icon == IC_TARGET) iconTarget(icx, icy, 11.5f * k, t, A.time);
-            else iconFlame(icx, icy, 15.f * k, t, mixc(t, C_WHITE, .60f));
-
-            float tx = q.x + 66.f, mw = std::max(30.f, q.right() - 8.f - tx);
-            float valSz = tw(F_SANS_B, 28.f, valStr) > mw ? 22.f : 28.f;
-            text(F_SANS_B, valSz, valStr, tx, q.y + 23.5f, INK);
-            text(F_SANS, 11.5f, ellipsize(F_SANS, 11.5f, d[i].label, mw), tx, q.y + 46.f, mixc(MUTED, t, .30f));
-        }
+        text(F_SANS_B, 24.f, std::to_string(v) + d[i].suf, q.cx(), q.y + 26.f, INK, 1);
+        float lw = tw(F_SANS, 11.5f, d[i].label), lx = q.cx() - (lw + 10.f) / 2.f;
+        fillCircle(lx + 2.5f, q.y + 50.f, 2.5f, t);
+        text(F_SANS, 11.5f, d[i].label, lx + 10.f, q.y + 50.f, MUTED);
     }
     endEnt();
 }
@@ -2668,6 +2596,9 @@ static void drawAchievements(const Pal& pal) {
     cardShape(r, r, 16.f);
     iconMedal(r.x + 27.f, r.y + 15.5f, 9.f);
     text(F_SANS_B, 15.f, "Badges", r.x + 52.f, r.y + 16.5f, INK);
+    int got = 0;
+    for (const auto& b : evaluateBadgesCached()) got += b.unlocked ? 1 : 0;
+    text(F_SANS, 12.f, std::to_string(got) + "/" + std::to_string(kBadgeTotal), r.x + 60.f + tw(F_SANS_B, 15.f, "Badges"), r.y + 17.f, MUTED);
 
     {   // View All ->
         R vb = {r.right() - 16.f - (tw(F_SANS_B, 12.5f, "View All") + 23.f) + 2.f, r.y + 3.f, tw(F_SANS_B, 12.5f, "View All") + 33.f, 26.f};
@@ -2691,25 +2622,15 @@ static void drawAchievements(const Pal& pal) {
 
         Col tint = ev.unlocked ? rgb(0xF5B02E) : badgeTint(bd.metric, pal);
         bool sel = (A.rightPage == RP_BADGES && A.selectedBadge == bIdx);
-        fillRR(q, 13.f, linearG(q.x, q.y, q.right(), q.bottom(), {{0.f, withA(tint, (ev.unlocked ? .26f : .17f) + .04f * h)}, {1.f, withA(tint, .05f)}}));
-        strokeRR(q, 13.f, sel ? 1.8f : 1.2f, solid(withA(tint, sel ? .95f : (ev.unlocked ? .78f : .52f))));
-
-        bool narrowTile = q.w < 130.f;
-        float icx = q.x + (narrowTile ? 19.f : 26.f), icy = q.y + 24.f;
-        if (!A.lite) radialPx(PX(icx), PY(icy), (narrowTile ? 16.f : 22.f) * G.sc, tint, 0.16f, 1.8f);
-        drawIcon(bd.icon, icx, icy, bd.icon == IC_BOLT ? (narrowTile ? 9.5f : 12.5f) : (narrowTile ? 9.f : 11.5f), tint, A.time);
-
-        float tx = q.x + (narrowTile ? 37.f : 53.f);
-        float mw = std::max(28.f, q.right() - 5.f - tx);
-        text(F_SANS_B, narrowTile ? 10.8f : 11.8f, ellipsize(F_SANS_B, narrowTile ? 10.8f : 11.8f, bd.name, mw), tx, q.y + 18.5f, INK);
-        Col sub = mixc(tint, C_WHITE, .22f);
-        std::string subTxt = ev.unlocked ? std::string("Unlocked")
-                                         : (narrowTile ? ("Cont " + ev.progLabel) : ("Cont \xC2\xB7 " + ev.progLabel));
-        text(F_SANS_B, narrowTile ? 10.0f : 11.0f, ellipsize(F_SANS_B, narrowTile ? 10.0f : 11.0f, subTxt, mw), tx, q.y + 34.5f, sub);
-        R tr{q.x + 9.f, q.y + 49.f, q.w - 18.f, 4.f};
-        fillRR(tr, 2.f, solid(rgba(255, 255, 255, 0.10f)));
-        float fw = std::max(5.f, tr.w * (ev.unlocked ? 1.f : ev.pct));
-        fillRR(tr.x, tr.y, fw, tr.h, 2.f, linearG(tr.x, 0, tr.x + fw, 0, {{0.f, mixc(tint, rgba(0, 0, 0, 1), .22f)}, {1.f, mixc(tint, C_WHITE, .18f)}}));
+        fillRR(q, 13.f, solid(rgba(255, 255, 255, 0.04f + 0.03f * h)));
+        if (sel) strokeRR(q, 13.f, 1.4f, solid(withA(tint, .8f)));
+        drawIcon(bd.icon, q.cx(), q.y + 18.f, 10.f, tint, A.time);
+        float mw = q.w - 10.f;
+        text(F_SANS_B, 11.f, ellipsize(F_SANS_B, 11.f, bd.name, mw), q.cx(), q.y + 42.f, INK, 1);
+        text(F_SANS, 10.f, ev.unlocked ? std::string("Unlocked") : ev.progLabel, q.cx(), q.y + 58.f, MUTED, 1);
+        R tr{q.x + 14.f, q.y + 72.f, q.w - 28.f, 3.f};
+        fillRR(tr, 1.5f, solid(rgba(255, 255, 255, 0.10f)));
+        fillRR(tr.x, tr.y, std::max(3.f, tr.w * ev.pct), tr.h, 1.5f, solid(tint));
     }
     endEnt();
 }
@@ -2726,6 +2647,11 @@ static void drawRow(int wid, const R& r, int icon, Col tint, const char* title, 
     float s = 1.f - 0.04f * p, ix = r.x + 29.f, cy = r.cy();
     if (icon == IC_MAIL) iconMailFilled(ix, cy, 11.f * s, tint);
     else if (icon == IC_CHAT) iconChat(ix, cy, 9.5f * s, 1.8f, tint);
+    else if (icon == IC_INFO) {   // globe
+        circleStroke(ix, cy, 10.f * s, 1.5f, tint);
+        lineDp(ix - 10.f * s, cy, ix + 10.f * s, cy, 1.3f, tint);
+        strokeRR(ix - 4.5f * s, cy - 10.f * s, 9.f * s, 20.f * s, 4.5f * s, 1.3f, solid(tint));
+    }
     else {
         fillCircle(ix, cy, 14.f * s, rgba(255, 255, 255, 0.06f));
         iconShield(ix, cy, 8.6f * s, 1.6f, tint);
@@ -2757,9 +2683,12 @@ static void drawSettings(const Pal& pal) {
     if (!vis(L.supCard) || !beginEnt(0.32f, 18.f)) { endEnt(); return; }
     cardShape(L.supCard, L.supCard, 16.f);
     pushClipDp(L.supCard);
-    drawRow(W_MSG, L.rect[W_MSG], IC_MAIL, pal.accent, "Messages", A.rightPage == RP_MESSAGES ? "Showing in right panel" : nullptr, false, 2, 0, pal, A.rightPage == RP_MESSAGES);
-    drawRow(W_FB, L.rect[W_FB], IC_CHAT, rgb(0xF5B02E), "Send feedback", A.rightPage == RP_FEEDBACK ? "Showing in right panel" : nullptr, false, 1, 0, pal, A.rightPage == RP_FEEDBACK);
-    drawRow(W_PRIV, L.rect[W_PRIV], IC_LOCK, INK, "Privacy policy", A.rightPage == RP_PRIVACY ? "Showing in right panel" : nullptr, true, 1, 0, pal, A.rightPage == RP_PRIVACY);
+    std::string latest;
+    for (const auto& m : A.inbox) if (!m.read) { latest = m.title; break; }
+    drawRow(W_MSG, L.rect[W_MSG], IC_MAIL, pal.accent, "Messages", latest.empty() ? "All caught up" : latest.c_str(), false, 2, 0, pal, A.rightPage == RP_MESSAGES);
+    drawRow(W_FB, L.rect[W_FB], IC_CHAT, pal.accent, "Send feedback", A.rightPage == RP_FEEDBACK ? "Showing in right panel" : nullptr, false, 1, 0, pal, A.rightPage == RP_FEEDBACK);
+    drawRow(W_PRIV, L.rect[W_PRIV], IC_LOCK, INK, "Privacy policy", A.rightPage == RP_PRIVACY ? "Showing in right panel" : nullptr, false, 1, 0, pal, A.rightPage == RP_PRIVACY);
+    drawRow(W_WEB, L.rect[W_WEB], IC_INFO, pal.accent, "Official website", nullptr, true, 1, 0, pal);
     popClip();
     endEnt();
 }
@@ -2941,6 +2870,65 @@ static void failValidation(const char* m) { A.err = m; A.shake = 1.f; A.fbSc.tar
 static void rebuildInbox(const std::vector<InboxMsg>* remoteMsgs = nullptr, const std::vector<InboxMsg>* remoteFbs = nullptr);
 static void syncUnreadFromInbox();
 
+static std::vector<std::string> gUploadingLocalKeys;
+static bool isUploadingLocalKey(const std::string& k) {
+    return std::find(gUploadingLocalKeys.begin(), gUploadingLocalKeys.end(), k) != gUploadingLocalKeys.end();
+}
+static void syncPendingLocalFeedbacks() {
+    struct PendingUpload { std::string oldKey, json; };
+    std::vector<PendingUpload> batch;
+    for (const auto& lf : A.localFeedbacks) {
+        if (!lf.isFeedback) continue;
+        if (lf.fbKey.rfind("local_", 0) != 0 || isUploadingLocalKey(lf.fbKey)) continue;
+        if (trimStr(lf.body).empty()) continue;
+
+        std::string cat = lowerStr(trimStr(lf.category));
+        if (cat != "bug" && cat != "suggestion" && cat != "praise") cat = "suggestion";
+        std::string cc;
+        size_t sp = lf.phone.find(' ');
+        if (sp != std::string::npos && sp > 0) cc = lf.phone.substr(0, sp);
+        long long ts = lf.ts > 0 ? lf.ts : (long long)std::time(nullptr) * 1000LL;
+        std::string sender = trimStr(lf.from);
+        if (sender.empty()) sender = "User";
+
+        std::string json = "{\"senderName\":\"" + jsonEsc(sender) + "\",\"category\":\"" + jsonEsc(cat) +
+            "\",\"rating\":" + (lf.rating > 0 ? std::to_string(lf.rating) : std::string("null")) +
+            ",\"phone\":\"" + jsonEsc(lf.phone) + "\",\"countryCode\":\"" + jsonEsc(cc) +
+            "\",\"text\":\"" + jsonEsc(lf.body) + "\",\"timestamp\":" + std::to_string(ts) +
+            ",\"read\":false,\"status\":\"new\",\"source\":\"app\"}";
+        gUploadingLocalKeys.push_back(lf.fbKey);
+        batch.push_back({lf.fbKey, std::move(json)});
+    }
+    for (const auto& item : batch) {
+        std::string oldKey = item.oldKey;
+        FirebaseClient::rtdbPushAsync("feedback", item.json, [oldKey](const FirebaseClient::Response& r) {
+            gUploadingLocalKeys.erase(std::remove(gUploadingLocalKeys.begin(), gUploadingLocalKeys.end(), oldKey),
+                                      gUploadingLocalKeys.end());
+            if (!r.ok) return;
+            std::string newKey = FirebaseClient::jsonGetString(r.body, "name");
+            if (newKey.empty()) return;
+
+            std::vector<MsgReply> queuedReplies;
+            for (auto& lf : A.localFeedbacks) {
+                if (lf.fbKey == oldKey) {
+                    lf.fbKey = newKey;
+                    queuedReplies = lf.replies;
+                    break;
+                }
+            }
+            for (const auto& rp : queuedReplies) {
+                std::string rjson = "{\"author\":\"" + jsonEsc(rp.author) + "\",\"text\":\"" + jsonEsc(rp.text) +
+                                    "\",\"time\":\"" + jsonEsc(rp.time.empty() ? "Just now" : rp.time) +
+                                    "\",\"timestamp\":" + std::to_string(rp.ts > 0 ? rp.ts : (long long)std::time(nullptr) * 1000LL) + "}";
+                FirebaseClient::rtdbPushAsync("feedback/" + newKey + "/replies", rjson, {});
+            }
+            saveLocalFeedbackCache();
+            rebuildInbox();
+            showToast("Offline feedback synced", "Uploaded to Messages inbox & official website.", false);
+        });
+    }
+}
+
 static void handleSubmit() {
     A.err.clear();
     if (A.category < 0) { failValidation("Please choose a feedback type."); return; }
@@ -2961,7 +2949,7 @@ static void handleSubmit() {
     std::string json = "{\"senderName\":\"" + jsonEsc(name) + "\",\"category\":\"" + kCatId[A.category] + "\",\"rating\":" +
         (ratingVal > 0 ? std::to_string(ratingVal) : std::string("null")) + ",\"phone\":\"" + jsonEsc(fullPhone) +
         "\",\"countryCode\":\"" + c.code + "\",\"text\":\"" + jsonEsc(t) + "\",\"timestamp\":" +
-        std::to_string(nowMs) + ",\"read\":false,\"status\":\"new\"}";
+        std::to_string(nowMs) + ",\"read\":false,\"status\":\"new\",\"source\":\"app\"}";
 
     A.submitting = true; A.dd = false; setFocus(FO_NONE);
     uint64_t gen = ++A.fbGen;
@@ -2972,12 +2960,12 @@ static void handleSubmit() {
         return;
     }
     FirebaseClient::rtdbPushAsync("feedback", json, [=](const FirebaseClient::Response& r) {
-        if (gen != A.fbGen) return;
-        A.submitting = false;
+        std::string remoteKey = r.ok ? FirebaseClient::jsonGetString(r.body, "name") : "";
+        bool syncedOnline = r.ok && !remoteKey.empty();
 
         InboxMsg fb;
         fb.isFeedback = true;
-        fb.fbKey = r.ok ? FirebaseClient::jsonGetString(r.body, "name") : ("local_" + std::to_string(nowMs));
+        fb.fbKey = syncedOnline ? remoteKey : ("local_" + std::to_string(nowMs));
         fb.from = name;
         fb.category = catLabel;
         fb.rating = ratingVal;
@@ -2994,19 +2982,19 @@ static void handleSubmit() {
         rebuildInbox();
         if (!A.inbox.empty()) A.expandedMsgId = A.inbox.front().id;
 
-        if (r.ok) {
-            A.submitted = true;
-            A.thanksT = 0;
-            A.thanksTimer = 1.8f;
-            showToast("Feedback sent", "Added to Messages inbox where anyone can reply.", false);
+        if (gen != A.fbGen) return;
+        A.submitting = false;
+        A.submitted = true;
+        A.thanksT = 0;
+        A.thanksTimer = 1.8f;
+
+        if (syncedOnline) {
+            showToast("Feedback sent", "Live in Messages inbox & official website.", false);
         } else {
-            A.submitted = true;
-            A.thanksT = 0;
-            A.thanksTimer = 1.8f;
             std::string detail = (r.httpCode == 404)
-                ? "Saved to Messages locally (enable RTDB in Firebase Console)."
-                : "Saved to Messages locally (Firebase offline).";
-            showToast("Feedback saved in Messages", detail, false);
+                ? "Queued locally (enable RTDB in Firebase Console)."
+                : "Will upload to the website when back online.";
+            showToast("Saved offline \xE2\x80\x94 queued", detail, true);
         }
     });
 }
@@ -3200,6 +3188,7 @@ static void rebuildInbox(const std::vector<InboxMsg>* remoteMsgs, const std::vec
 
 static void syncMessagesFromFirebase() {
     initInboxIfEmpty();
+    syncPendingLocalFeedbacks();
     if (A.msgSyncing) return;
     A.msgSyncing = true;
     A.msgSyncNote = "Syncing...";
@@ -3265,7 +3254,8 @@ static void syncMessagesFromFirebase() {
                 m.ts = FirebaseClient::jsonGetInt(e.rawJson, "timestamp", 0);
                 m.body = txt;
                 m.read = FirebaseClient::jsonGetBool(e.rawJson, "read", false);
-                m.time = "Feedback";
+                std::string src = lowerStr(FirebaseClient::jsonGetString(e.rawJson, "source"));
+                m.time = (src == "website") ? "Website" : "App";
                 m.title = "Feedback \xC2\xB7 " + m.category +
                           (m.rating > 0 ? (" (" + std::to_string(m.rating) + "/5)") : "");
                 m.tint = rgb(0x38BDF8);
@@ -3350,6 +3340,10 @@ static void activate(int id) {
     case W_MSG: openRightPage(A.rightPage == RP_MESSAGES ? RP_NONE : RP_MESSAGES); break;
     case W_FB: openFeedback(); break;
     case W_PRIV: handlePrivacy(); break;
+    case W_WEB:
+        if (!*OFFICIAL_WEBSITE_URL) showToast("Website not set", "The official link has not been added yet.");
+        else if (!SDL_OpenURL(OFFICIAL_WEBSITE_URL)) showToast("Couldn't open link", "Please check your internet connection.");
+        break;
     default: break;
     }
 }
@@ -3359,7 +3353,7 @@ static bool widgetHas(int id, float x, float y) {
     return !L.clipOn[id] || L.clip[id].has(x, y);
 }
 static int hitTest(float x, float y) {
-    static const int base[] = {W_BACK, W_GEAR, W_SAVE, W_NAMEFIELD, W_EDIT, W_EDITNAME, W_BADGES_ALL, W_MSG, W_FB, W_PRIV,
+    static const int base[] = {W_BACK, W_GEAR, W_SAVE, W_NAMEFIELD, W_EDIT, W_EDITNAME, W_BADGES_ALL, W_MSG, W_FB, W_PRIV, W_WEB,
                                W_ACH0, W_ACH1, W_ACH2, W_ACH3, W_ACH4, W_ACH5, W_ACH6, W_ACH7, W_ACH8, W_STAT0, W_STAT1, W_STAT2, W_AVATAR};
     for (int id : base) if (widgetHas(id, x, y)) return id;
     return -1;
@@ -3561,6 +3555,12 @@ struct RightLayout {
 static void addRightHit(int id, const R& r) { RL.hits.push_back({r, R{}, false, id}); }
 static void addRightHitClip(int id, const R& r, const R& clip) { RL.hits.push_back({r, clip, true, id}); }
 
+// phone number is shown only on feedback sent from this device
+static bool showPhone(const InboxMsg& m) {
+    if (!m.isFeedback || m.phone.empty()) return false;
+    for (const auto& lf : A.localFeedbacks) if (!lf.fbKey.empty() && lf.fbKey == m.fbKey) return true;
+    return false;
+}
 static void buildRightLayout(float W, float H) {
     RL.W = W; RL.H = H; RL.topH = 54.f;
     RL.hits.clear();
@@ -3619,7 +3619,7 @@ static void buildRightLayout(float W, float H) {
             int showLines = exp ? (int)lines.size() : std::min(2, (int)lines.size());
             float extraH = 0.f;
             if (exp) {
-                if (m.isFeedback && !m.phone.empty()) extraH += 18.f;
+                if (showPhone(m)) extraH += 18.f;
                 for (const auto& rl : cw.replies) extraH += 22.f + rl.size() * 16.f + 8.f;
                 if (A.replyTargetId == m.id) extraH += 88.f;
                 else extraH += 36.f;
@@ -3736,14 +3736,22 @@ static void buildRightLayout(float W, float H) {
         RL.listTop = RL.topH + 10.f;
         RL.listR = {14.f, RL.listTop, std::max(140.f, W - 28.f), std::max(80.f, H - RL.listTop - 14.f)};
         float innerW = std::max(100.f, RL.listR.w - 32.f);
-        if (std::fabs(L.pvW - innerW) > 0.5f) {
+        if (std::fabs(L.pvW - innerW) > 0.5f || (int)L.pvSections.size() != kPrivacySectionCount) {
             L.pvW = innerW;
-            L.pvP1 = wrapText(F_SANS, 13.f, PV_P1, innerW);
-            L.pvP2 = wrapText(F_SANS, 13.f, PV_P2, innerW);
+            L.pvSections.clear();
+            L.pvSections.reserve(kPrivacySectionCount);
+            for (int i = 0; i < kPrivacySectionCount; ++i) {
+                L.pvSections.push_back(wrapText(F_SANS, 12.6f, kPrivacySections[i].body, innerW));
+            }
         }
-        L.pvContent = 20.f + L.pvP1.size() * 20.f + 16.f + 22.f + L.pvP2.size() * 20.f + 24.f;
+        float totalH = 14.f;
+        for (int i = 0; i < kPrivacySectionCount; ++i) {
+            totalH += 20.f + (float)L.pvSections[i].size() * 19.f + (i + 1 < kPrivacySectionCount ? 14.f : 12.f);
+        }
+        L.pvContent = totalH;
         RL.contentH = L.pvContent;
-        RL.scrollMax = std::max(0.f, L.pvContent - RL.listR.h);
+        float viewH = std::max(40.f, RL.listR.h - 24.f);
+        RL.scrollMax = std::max(0.f, L.pvContent - viewH);
     } else if (A.rightPage == RP_BADGES) {
         RL.bAll = evaluateBadgesCached();
         RL.bCountAll = kBadgeTotal; RL.bCountCont = 0; RL.bCountDone = 0;
@@ -4346,22 +4354,19 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
                 bool exp = (m.id == A.expandedMsgId);
                 const Col* tintPtr = (!m.read || exp) ? &m.tint : nullptr;
                 cardShape(cr, q, 15.f, 0, tintPtr);
-                if (!m.read) strokeRR(q, 15.f, 1.4f, solid(withA(m.tint, 0.45f)));
-                else if (exp) strokeRR(q, 15.f, 1.2f, solid(withA(pal.accent, 0.34f)));
+                if (exp) strokeRR(q, 15.f, 1.2f, solid(withA(pal.accent, 0.34f)));
 
                 float ix = q.x + 14.f, rx = q.right() - 14.f, row1 = q.y + 20.f;
-                if (!m.read) {
-                    fillCircle(ix + 4.f, row1, 4.f, m.tint);
-                    if (!A.lite) radialPx(PX(ix + 4.f), PY(row1), 8.f * G.sc, m.tint, 0.32f, 1.8f);
-                    ix += 14.f;
-                }
+                fillCircle(ix + 15.f, q.y + 30.f, 15.f, withA(m.tint, 0.16f));
+                text(F_SANS_B, 13.f, firstInitial(m.from), ix + 15.f, q.y + 30.f, m.tint, 1);
+                ix += 40.f;
                 float twTime = tw(F_SANS, 10.5f, m.time);
-                text(F_SANS_B, 11.f, ellipsize(F_SANS_B, 11.f, m.from, std::max(40.f, rx - twTime - 10.f - ix)), ix, row1, m.read ? MUTED : m.tint);
+                text(F_SANS_B, 11.f, ellipsize(F_SANS_B, 11.f, m.from, std::max(40.f, rx - twTime - 22.f - ix)), ix, row1, MUTED);
                 text(F_SANS, 10.5f, m.time, rx, row1, MUTED, 2);
+                if (!m.read) fillCircle(rx - twTime - 9.f, row1, 3.5f, pal.accent);
                 float row2 = row1 + 20.f;
-                text(F_SANS_B, 13.5f, ellipsize(F_SANS_B, 13.5f, m.title, q.w - 28.f), q.x + 14.f, row2, INK);
-
-                float bodyY = row2 + 18.f;
+                text(F_SANS_B, 13.5f, ellipsize(F_SANS_B, 13.5f, m.title, rx - ix), ix, row2, INK);
+                float bodyY = row2 + 20.f;
                 const auto& lines = RL.cardLines[k];
                 int showLines = exp ? (int)lines.size() : std::min(2, (int)lines.size());
                 for (int li = 0; li < showLines; ++li) {
@@ -4372,7 +4377,7 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
                 }
                 if (exp) {
                     float ry = bodyY + showLines * 17.5f + 4.f;
-                    if (m.isFeedback && !m.phone.empty()) {
+                    if (showPhone(m)) {
                         text(F_SANS_B, 10.5f, "Contact: " + m.phone, q.x + 14.f, ry + 6.f, MUTED);
                         ry += 18.f;
                     }
@@ -4430,16 +4435,20 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
         if (!A.submitted) scrollbarFor(A.fbSc, R{RL.W - 5.f, L.body.y + 4.f, 3.f, L.body.h - 8.f}, RL.contentH, L.body.h);
     } else if (A.rightPage == RP_PRIVACY) {
         R card = RL.listR;
-        card.h = std::min(card.h, L.pvContent + 14.f);
+        card.h = std::min(card.h, L.pvContent + 24.f);
         cardShape(card, card, 16.f, 0, &pal.accent);
-        R in{card.x + 16.f, card.y + 12.f, card.w - 32.f, card.h - 24.f};
+        R in{card.x + 16.f, card.y + 12.f, card.w - 32.f, std::max(40.f, card.h - 24.f)};
         pushClipDp(in);
         float y = in.y + 6.f - A.pvSc.snapped();
-        for (size_t i = 0; i < L.pvP1.size(); i++) text(F_SANS, 13.f, L.pvP1[i], in.x, y + i * 20.f + 10.f, rgb(0xCBD5E1));
-        y += L.pvP1.size() * 20.f + 16.f;
-        text(F_SANS_B, 13.5f, PV_H, in.x, y + 8.f, INK);
-        y += 22.f;
-        for (size_t i = 0; i < L.pvP2.size(); i++) text(F_SANS, 13.f, L.pvP2[i], in.x, y + i * 20.f + 10.f, rgb(0xCBD5E1));
+        for (int s = 0; s < kPrivacySectionCount && s < (int)L.pvSections.size(); ++s) {
+            text(F_SANS_B, 13.2f, kPrivacySections[s].heading, in.x, y + 8.f, s == 0 ? pal.accent : INK);
+            y += 20.f;
+            const auto& lines = L.pvSections[s];
+            for (size_t i = 0; i < lines.size(); i++) {
+                text(F_SANS, 12.6f, lines[i], in.x, y + i * 19.f + 9.f, rgb(0xCBD5E1));
+            }
+            y += (float)lines.size() * 19.f + 14.f;
+        }
         popClip();
         scrollbarFor(A.pvSc, R{RL.W - 5.f, card.y + 8.f, 3.f, card.h - 16.f}, L.pvContent, in.h);
     } else if (A.rightPage == RP_BADGES) {

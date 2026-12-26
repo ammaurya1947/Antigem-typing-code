@@ -88,11 +88,28 @@ mkdir -p /sdcard/Download
 cp -f "$APK" "$DEST"
 echo "==> Copied $(basename "$APK") ($(du -h "$APK" | cut -f1)) -> $DEST"
 
-if command -v termux-open >/dev/null 2>&1; then
-    termux-open "$DEST"
-elif command -v am >/dev/null 2>&1; then
-    am start -a android.intent.action.VIEW -t application/vnd.android.package-archive -d "file://$DEST" >/dev/null 2>&1 || true
-    echo "Open $DEST in your file manager to install."
+open_installer() {
+    local apk="$1" out=""
+    # AntiGem's built-in terminal: termux-open's broadcast is silently dropped,
+    # but the exported TermuxOpenActivity hands the APK to the system installer
+    # through AntiGem's FileProvider.
+    if command -v pm >/dev/null 2>&1 &&
+       pm list packages ai.antigem 2>/dev/null | grep -qx 'package:ai.antigem'; then
+        out="$(am start -n ai.antigem/.app.TermuxOpenActivity \
+            -a android.intent.action.VIEW -d "$apk" 2>&1 || true)"
+        if printf '%s\n' "$out" | grep -q '^Starting:'; then
+            return 0
+        fi
+    fi
+    if command -v termux-open >/dev/null 2>&1; then
+        termux-open --content-type application/vnd.android.package-archive "$apk" >/dev/null 2>&1 || true
+        return 0
+    fi
+    return 1
+}
+
+if open_installer "$DEST"; then
+    echo "==> Installer opened — tap Install / Update on your phone."
 else
-    echo "Open $DEST in your file manager to install."
+    echo "==> Open $DEST in Files to install."
 fi

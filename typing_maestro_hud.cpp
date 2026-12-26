@@ -2152,8 +2152,9 @@ static void drawPart1SectionTitle(float x, float ty_, float w, float s) {
 
 static float drawPart1ModesAndDual(float x, float y, float w, float mh, float mgap, float dualGap, float dualH, float t, float s, bool phoneCompact = false) {
     auto F = [&](float px) { return FS(px); };
-    // Phone layout keeps the previous compact mode-row width (5% narrower,
-    // centered) while the Online/Race cards stay at their current smaller size.
+    // Phone layout keeps the compact mode-row width (5% narrower, centered);
+    // the Online/Race pair is stretched slightly wider (was 0.81) while
+    // staying centered inside the column.
     float cardW = phoneCompact ? w * 0.95f : w;
     float cardX = x + (w - cardW) * 0.5f;
     for (int i = 0; i < 6; i++) {
@@ -2181,7 +2182,7 @@ static float drawPart1ModesAndDual(float x, float y, float w, float mh, float mg
     }
     y += dualGap - mgap;
     float cw = (w - 8 * s) / 2;
-    float dualW = phoneCompact ? cw * 0.81f : cw;   // phone: additional 10% reduction
+    float dualW = phoneCompact ? cw * 0.90f : cw;   // phone: wider left-right than the earlier 0.81 compact sizing
     float pairGap = phoneCompact ? 12 * s : 8 * s;
     float startX = phoneCompact ? x + (w - (dualW * 2 + pairGap)) * 0.5f : x;
     for (int i = 0; i < 2; i++) {
@@ -2568,12 +2569,18 @@ static float drawPart3RecentTests(float x3, float y, float w3, float cardH, int 
 
 static void drawPhoneBottomNav(float navX, float navY, float navW, float navH, float s) {
     auto F = [&](float px) { return FS(px); };
-    const Shape& barSh = shapeRR(navX, navY, navW, navH, 22 * s);
+    const Shape& barSh = shapeRR(navX, navY, navW, navH, 24 * s);
     CardStyle bst;
-    bst.top = hx(0x131D36, .97f); bst.bot = hx(0x070B18, .99f);
-    bst.border = hx(0x526EA6, .58f); bst.hot = hx(0x93C5FD, .75f);
-    bst.ambient = hx(0x38BDF8); bst.ambK = .10f; bst.bw = 1.35f; bst.gloss = .075f; bst.hairline = true;
+    bst.top = hx(0x14213F, .97f); bst.bot = hx(0x060A17, .995f);
+    bst.border = hx(0x5A78B4, .62f); bst.hot = hx(0xA8D8FF, .82f);
+    bst.ambient = hx(0x38BDF8); bst.ambK = .11f; bst.bw = 1.4f; bst.gloss = .09f; bst.hairline = true;
     drawCard(barSh, bst, 0.f, 0.f);
+
+    // Soft top sheen clipped strictly to the bar silhouette.
+    {
+        Shape rim = shapeClipRect(barSh, navX + 1.2f * s, navY + 1.2f * s, navX + navW - 1.2f * s, navY + navH * .48f);
+        if (rim.cnt >= 3) shapeFill(rim, linG(0, navY + 1.2f * s, 0, navY + navH * .48f, A(WHITE, .075f), A(WHITE, 0.f)), false);
+    }
 
     const float pad = 5.5f * s;
     const float slotW = (navW - 2 * pad) / 3.f;
@@ -2586,14 +2593,21 @@ static void drawPhoneBottomNav(float navX, float navY, float navW, float navH, f
     int i1 = std::clamp(i0 + 1, 0, 2);
     Col activeCol = mixc(tabAccent[i0], tabAccent[i1], gPhoneTabAnim - i0);
 
-    const Shape& pillSh = shapeRR(pillX, pillY, slotW, pillH, pillH * .46f);
-    shapeGlow(pillSh, 14 * s, activeCol, .24f, 0.f);
-    sFillV(pillSh, A(activeCol, .24f), A(mixc(activeCol, hx(0x0B1020), .56f), .34f));
-    {   // top gloss clipped strictly to the pill silhouette
-        Shape gl = shapeClipRect(pillSh, pillX - 1, pillY - 1, pillX + slotW + 1, pillY + pillH * .56f);
-        if (gl.cnt >= 3) shapeFill(gl, linG(0, pillY, 0, pillY + pillH * .56f, A(WHITE, .12f), A(WHITE, 0)), false);
+    const float pillR = pillH * .47f;
+    const Shape& pillSh = shapeRR(pillX, pillY, slotW, pillH, pillR);
+    shapeGlow(pillSh, 16 * s, activeCol, .28f, 0.f);
+    sFillV(pillSh, A(activeCol, .30f), A(mixc(activeCol, hx(0x0B1020), .66f), .27f));
+    {   // top gloss deeply clipped to the pill silhouette
+        Shape gl = shapeClipRect(pillSh, pillX - 1, pillY - 1, pillX + slotW + 1, pillY + pillH * .54f);
+        if (gl.cnt >= 3) shapeFill(gl, linG(0, pillY, 0, pillY + pillH * .54f, A(WHITE, .17f), A(WHITE, 0)), false);
     }
-    sStroke(pillSh, 1.25f * s, A(activeCol, .62f));
+    sStroke(pillSh, 1.3f * s, A(activeCol, .72f));
+    {   // subtle inner bevel ring following the pill silhouette
+        const float inset = 1.6f * s;
+        const Shape& inner = shapeRR(pillX + inset, pillY + inset, slotW - inset * 2.f, pillH - inset * 2.f,
+                                     std::max(1.f, pillR - inset));
+        sStroke(inner, .85f * s, A(WHITE, .10f));
+    }
 
     static const char* kLabels[3] = {"Home", "Analysis", "History"};
     for (int i = 0; i < 3; i++) {
@@ -2601,28 +2615,34 @@ static void drawPhoneBottomNav(float navX, float navY, float navW, float navH, f
         float wgt = clampf(1.f - std::fabs(gPhoneTabAnim - (float)i), 0.f, 1.f);
         float hvv = hv(ID_NAV_TAB + i);
         float act = std::max(wgt, hvv * .50f);
-        Col col = mixc(hx(0xCBD5E1), WHITE, act);
-        Col icoCol = mixc(hx(0xB8C6DC), tabAccent[i], std::max(wgt, hvv * .45f));
-        float icx = scx, icy = navY + navH * 0.375f;
-        if (act > .02f) radial(icx, icy, 21 * s, tabAccent[i], .17f * act);
-
-        if (i == 0) {
-            line(icx - 8.4f * s, icy + 1.0f * s, icx, icy - 6.8f * s, 2.0f * s, icoCol);
-            line(icx, icy - 6.8f * s, icx + 8.4f * s, icy + 1.0f * s, 2.0f * s, icoCol);
-            strokeRR(icx - 5.7f * s, icy - 0.2f * s, 11.4f * s, 8.2f * s, 1.8f * s, 1.8f * s, icoCol);
-            fillRR(icx - 1.8f * s, icy + 3.2f * s, 3.6f * s, 4.4f * s, 1.0f * s, icoCol);
-        } else if (i == 1) {
-            float ab = icy + 6.8f * s;
-            fillRR(icx - 7.6f * s, ab - 6.6f * s, 3.8f * s, 6.6f * s, 1.4f * s, icoCol);
-            fillRR(icx - 1.9f * s, ab - 10.8f * s, 3.8f * s, 10.8f * s, 1.4f * s, icoCol);
-            fillRR(icx + 3.8f * s, ab - 14.4f * s, 3.8f * s, 14.4f * s, 1.4f * s, icoCol);
-        } else {
-            ringC(icx, icy + 0.5f * s, 6.8f * s, 1.9f * s, icoCol);
-            line(icx, icy + 0.5f * s, icx, icy - 3.4f * s, 1.7f * s, icoCol);
-            line(icx, icy + 0.5f * s, icx + 3.6f * s, icy + 2.4f * s, 1.7f * s, icoCol);
-            circle(icx, icy + 0.5f * s, 1.35f * s, icoCol);
+        if (hvv > .01f && wgt < .35f) {
+            const Shape& slotSh = shapeRR(sx + 2.2f * s, navY + pad + 1.4f * s, slotW - 4.4f * s,
+                                          pillH - 2.8f * s, pillR * .92f);
+            sFill(slotSh, hx(0xFFFFFF, .055f * hvv));
         }
-        text(kLabels[i], scx, navY + navH * 0.735f, F(10.5f), col, 0, 1);
+        Col col = mixc(hx(0xBAC8DF), mixc(WHITE, tabAccent[i], .34f), act);
+        Col icoCol = mixc(hx(0xB4C3DB), mixc(tabAccent[i], WHITE, .16f), std::max(wgt, hvv * .45f));
+        float icx = scx, icy = navY + navH * 0.365f;
+        if (act > .02f) radial(icx, icy, 22 * s, tabAccent[i], .18f * act);
+
+        const float u = s * (0.97f + 0.06f * wgt);   // active icon grows a touch
+        if (i == 0) {
+            line(icx - 8.4f * u, icy + 1.0f * u, icx, icy - 6.8f * u, 2.0f * u, icoCol);
+            line(icx, icy - 6.8f * u, icx + 8.4f * u, icy + 1.0f * u, 2.0f * u, icoCol);
+            strokeRR(icx - 5.7f * u, icy - 0.2f * u, 11.4f * u, 8.2f * u, 1.8f * u, 1.8f * u, icoCol);
+            fillRR(icx - 1.8f * u, icy + 3.2f * u, 3.6f * u, 4.4f * u, 1.0f * u, icoCol);
+        } else if (i == 1) {
+            float ab = icy + 6.8f * u;
+            fillRR(icx - 7.6f * u, ab - 6.6f * u, 3.8f * u, 6.6f * u, 1.4f * u, icoCol);
+            fillRR(icx - 1.9f * u, ab - 10.8f * u, 3.8f * u, 10.8f * u, 1.4f * u, icoCol);
+            fillRR(icx + 3.8f * u, ab - 14.4f * u, 3.8f * u, 14.4f * u, 1.4f * u, icoCol);
+        } else {
+            ringC(icx, icy + 0.5f * u, 6.8f * u, 1.9f * u, icoCol);
+            line(icx, icy + 0.5f * u, icx, icy - 3.4f * u, 1.7f * u, icoCol);
+            line(icx, icy + 0.5f * u, icx + 3.6f * u, icy + 2.4f * u, 1.7f * u, icoCol);
+            circle(icx, icy + 0.5f * u, 1.35f * u, icoCol);
+        }
+        text(kLabels[i], scx, navY + navH * 0.715f, F(10.8f), col, 0, 1);
         addHit(ID_NAV_TAB + i, sx, navY, slotW, navH);
     }
 }

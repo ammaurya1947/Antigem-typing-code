@@ -201,9 +201,12 @@ void setPublishHandler(std::function<void(const HostCreateDraft&)> fn);
 void showExternalError(const std::string& msg);
 void setPublishedBusy(bool busy);
 bool escapePressed();                           // closes popup first; returns true when it consumed ESC
+bool isParaPopupFullscreen(int fw, int fh);     // phone passage popup covers the full window
 
 void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int areaH);
+void onEventFullscreenPopup(const SDL_Event& e, float lx, float ly, int fw, int fh);
 bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embeddedInHub = true);
+void stepAndDrawParaPopupFullscreen(SDL_Renderer* ren, float dt, int fw, int fh);
 }  // namespace HostConfigUI
 
 // Exam-style pre-test screen (instructions + full test details + "I'm ready" checkbox).

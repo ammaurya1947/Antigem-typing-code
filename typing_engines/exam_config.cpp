@@ -2379,10 +2379,9 @@ void renderFrame() {
         const float cautionH = caution ? 10.f + footH + 10.f : 0.f;
 
         const float hH = 10.f + textH(11.f, true) + 2.f + textH(16.5f, true) + 10.f;
-        const float tileH = 74.f, tileGap = 6.f;
+        const float tileH = 74.f, tileGap = 5.f;
         const int tileCount = (int)tiles.size();
-        int tileCols = 5;
-        if ((IW - 4.f * tileGap) / 5.f < 72.f) tileCols = 3;
+        const int tileCols = 5;   // keep all 5 detail tiles in one row on every screen size
         const float tileW = (IW - (tileCols - 1) * tileGap) / tileCols;
         const int tileRows = (tileCount + tileCols - 1) / tileCols;
         const float tilesH = tileRows * tileH + (tileRows - 1) * tileGap;
@@ -2409,7 +2408,7 @@ void renderFrame() {
         float cy = sy + hH + 12.f;
         const float tx0 = CX + PADC;
 
-        // stat tiles (5 across when each tile is wide enough, otherwise a centered 3+2 grid)
+        // stat tiles in a single 5-column row
         for (int i = 0; i < tileCount; i++) {
             const Tile& tl = tiles[i];
             const int row = i / tileCols;
@@ -2420,7 +2419,9 @@ void renderFrame() {
             fillRRect(tx, ty, tileW, tileH, 12.f, tl.tint);
             ringRRect(tx, ty, tileW, tileH, 12.f, 1.f, rgba(18, 50, 74, 0.07f));
             float cxm = tx + tileW * 0.5f;
-            drawTextCxWt(fitText(tl.label, 9.8f, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, 9.8f, INK2, WT_SEMI);
+            float lfs = 9.8f;
+            while (lfs > 7.4f && textW(tl.label, lfs, WT_SEMI) > tileW - 4.f) lfs -= 0.3f;
+            drawTextCxWt(fitText(tl.label, lfs, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, lfs, INK2, WT_SEMI);
             std::string big = fitText(tl.big, 16.f, tileW - 8.f, WT_BOLD);
             float bw = textW(big, 16.f, WT_BOLD), uw = tl.unit.empty() ? 0.f : textW(tl.unit, 9.8f, WT_SEMI);
             float total = bw + (uw > 0.f ? 3.f + uw : 0.f);
@@ -2447,22 +2448,21 @@ void renderFrame() {
                     std::string l1, l2;
                     for (const auto& w : words) {
                         std::string cand = l1.empty() ? w : l1 + " " + w;
-                        if (l1.empty() || textW(cand, fs2, WT_MED) <= subMax) {
-                            if (!l1.empty() && !l2.empty()) { l2 += " " + w; continue; }
+                        if (l2.empty() && (l1.empty() || textW(cand, fs2, WT_MED) <= subMax)) {
                             l1 = cand;
                         } else {
                             l2 = l2.empty() ? w : l2 + " " + w;
                         }
                     }
-                    if (l2.empty()) {
-                        // Single very long word: split in half
-                        size_t mid = l1.size() / 2;
-                        if (mid > 0 && mid < l1.size()) { l2 = l1.substr(mid); l1 = l1.substr(0, mid); }
-                    }
                     const float lh2 = textH(fs2, false);
                     const float y2 = ty + tileH - 5.f - lh2;
-                    if (!l1.empty()) drawTextCxWt(fitText(l1, fs2, subMax, WT_MED), cxm, y2 - lh2 - 1.f, fs2, withA(INK2, 0.9f), WT_MED);
-                    if (!l2.empty()) drawTextCxWt(fitText(l2, fs2, subMax, WT_MED), cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
+                    if (l2.empty()) {
+                        // Whole sub-label fits on one line at fs2 (or is a single long word).
+                        if (!l1.empty()) drawTextCxWt(fitText(l1, fs2, subMax, WT_MED), cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
+                    } else {
+                        if (!l1.empty()) drawTextCxWt(fitText(l1, fs2, subMax, WT_MED), cxm, y2 - lh2 - 1.f, fs2, withA(INK2, 0.9f), WT_MED);
+                        drawTextCxWt(fitText(l2, fs2, subMax, WT_MED), cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
+                    }
                 }
             }
         }

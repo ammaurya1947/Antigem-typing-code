@@ -82,7 +82,7 @@ struct State {
 
     // Config state (Own Text tab + Notebook tab)
     bool notebook = false;
-    bool paragraphFocused = true;
+    bool paragraphFocused = false;
     bool targetFocused = false;
 
     std::string customText;
@@ -649,22 +649,21 @@ void drawVectorIcon(IconKind kind, float x, float y, float s, const Color& c) {
         thickLine(mx - k, cy + k, mx + k, cy - k, 1.15f, c);
     } else if (kind == ICO_GLOBE) {
         float r = s * 0.40f;
-        Color gc = rgb(0x2E86C1);
-        strokeCircle(cx, cy, r, 1.2f, gc);
-        thickLine(cx - r, cy, cx + r, cy, 1.0f, gc);
-        thickLine(cx, cy - r, cx, cy + r, 1.0f, gc);
+        fillRRect(cx - r, cy - r, r * 2.f, r * 2.f, r, Color{0x38, 0xBD, 0xF8, 64});
+        strokeCircle(cx, cy, r, 1.2f, c);
+        thickLine(cx - r, cy, cx + r, cy, 1.0f, c);
+        thickLine(cx, cy - r, cx, cy + r, 1.0f, c);
     } else if (kind == ICO_SPARKLE) {
-        Color sp = rgb(0xD4AC0D);
         float r = s * 0.42f;
-        fillTriangle(cx, cy - r, cx - r * 0.25f, cy, cx + r * 0.25f, cy, sp);
-        fillTriangle(cx, cy + r, cx - r * 0.25f, cy, cx + r * 0.25f, cy, sp);
-        fillTriangle(cx - r, cy, cx, cy - r * 0.25f, cx, cy + r * 0.25f, sp);
-        fillTriangle(cx + r, cy, cx, cy - r * 0.25f, cx, cy + r * 0.25f, sp);
+        fillTriangle(cx, cy - r, cx - r * 0.25f, cy, cx + r * 0.25f, cy, c);
+        fillTriangle(cx, cy + r, cx - r * 0.25f, cy, cx + r * 0.25f, cy, c);
+        fillTriangle(cx - r, cy, cx, cy - r * 0.25f, cx, cy + r * 0.25f, c);
+        fillTriangle(cx + r, cy, cx, cy - r * 0.25f, cx, cy + r * 0.25f, c);
     } else if (kind == ICO_TARGET) {
         float r = s * 0.40f;
-        strokeCircle(cx, cy, r, 1.2f, rgb(0xE74C3C));
-        strokeCircle(cx, cy, r * 0.50f, 1.1f, rgb(0xE74C3C));
-        fillRRect(cx - s * 0.08f, cy - s * 0.08f, s * 0.16f, s * 0.16f, s * 0.08f, rgb(0xE74C3C));
+        strokeCircle(cx, cy, r, 1.2f, c);
+        strokeCircle(cx, cy, r * 0.50f, 1.1f, c);
+        fillRRect(cx - s * 0.08f, cy - s * 0.08f, s * 0.16f, s * 0.16f, s * 0.08f, c);
     } else if (kind == ICO_GEAR) {
         float r = s * 0.28f;
         strokeCircle(cx, cy, r, 1.4f, c);
@@ -749,7 +748,7 @@ void restoreClip() {
 }
 
 // ── UI Components ────────────────────────────────────────────────────────────
-const float TRACK_W = 43.f, TRACK_H = 21.f, THUMB_SIZE = 17.f, THUMB_OFF = 2.f;
+const float TRACK_W = 44.f, TRACK_H = 22.f, THUMB_SIZE = 18.f, THUMB_OFF = 2.f;
 const float THUMB_ON = TRACK_W - THUMB_SIZE - THUMB_OFF;
 
 void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& value) {
@@ -761,64 +760,64 @@ void drawIOSToggle(float x, float y, float rowY, float rowW, float rowH, bool& v
     if (std::fabs(target - it->second) < 0.005f) it->second = target;
     float a = it->second;
 
-    Color off = rgb(0xE5E5EA), on = rgb(0x34C759);
+    Color off = rgb(0xCBD5E1), on = rgb(0x16A34A);
     Color track{(Uint8)(off.r + (on.r - off.r) * a), (Uint8)(off.g + (on.g - off.g) * a),
                 (Uint8)(off.b + (on.b - off.b) * a), 255};
     fillRRect(x, y, TRACK_W, TRACK_H, TRACK_H * 0.5f, track);
     float tx = x + THUMB_OFF + (THUMB_ON - THUMB_OFF) * a;
     float ty = y + (TRACK_H - THUMB_SIZE) * 0.5f;
-    fillRRect(tx - 1, ty + 0.5f, THUMB_SIZE + 2, THUMB_SIZE + 2, (THUMB_SIZE + 2) * 0.5f, BLACK, 0.16f);
+    shadowRRect(tx, ty, THUMB_SIZE, THUMB_SIZE, THUMB_SIZE * 0.5f, 1.f, 2.5f, BLACK, 0.20f);
     fillRRect(tx, ty, THUMB_SIZE, THUMB_SIZE, THUMB_SIZE * 0.5f, WHITE);
 
     bool* vp = &value;
     addHit(SDL_FRect{x + TRACK_W - rowW, rowY, rowW, rowH}, [vp] { *vp = !*vp; });
 }
 
-float labelH() { return std::max(fh(SEMI, 11.2f), 20.f) + 9.f; }
-float pillH() { return std::max(40.f, 18.f + fh(SEMI, 13)); }
-float timePillH() { return std::max(38.f, 16.f + fh(MED, 13)); }
+float labelH() { return fh(SEMI, 11.2f) + 6.f; }
+float pillH() { return std::max(38.f, 14.f + fh(SEMI, 12.5f)); }
+float timePillH() { return std::max(36.f, 12.f + fh(MED, 12.5f)); }
 float timeGridH() { return 2 * timePillH() + 6.f; }
 float measureToggleRowH(const char* label, float w) {
-    float maxW = std::max(40.f, w - TRACK_W - 14.f);
+    float maxW = std::max(40.f, w - 44.f - 14.f);
     auto lines = wrapText(label, REG, 12.5f, maxW);
     float lineH = fh(REG, 12.5f) + 1.f;
     float textH = std::max(1, (int)lines.size()) * lineH;
-    return std::max(40.f, std::max(textH, TRACK_H) + 10.f);
+    return std::max(38.f, std::max(textH, 22.f) + 10.f);
 }
 
 void drawCardBg(float x, float y, float w, float h) {
-    shadowRRect(x, y, w, h, 16, 2.f, 7.f, BLACK, 0.20f);
+    shadowRRect(x, y, w, h, 16, 3.f, 8.f, BLACK, 0.20f);
     fillRRect(x, y, w, h, 16, WHITE);
-    strokeRRect(x, y, w, h, 16, 1.3f, rgb(0x9EC3AE));
+    strokeRRect(x, y, w, h, 16, 1.35f, rgb(0x9EC3AE));
 }
 
 void drawCardLabel(float x, float y, const std::string& txt, IconKind ico) {
-    Color badgeBg = rgb(0xEBF5FF), icoCol = rgb(0x0284C7);
-    if (ico == ICO_SPARKLE)        { badgeBg = rgb(0xFEF9E7); icoCol = rgb(0xD4AC0D); }
-    else if (ico == ICO_TARGET)    { badgeBg = rgb(0xFDEDEC); icoCol = rgb(0xE74C3C); }
-    else if (ico == ICO_BACKSPACE) { badgeBg = rgb(0xF5EEF8); icoCol = rgb(0x7D3C98); }
-    else if (ico == ICO_STOPWATCH) { badgeBg = rgb(0xE8F8F5); icoCol = rgb(0x117A65); }
-    else if (ico == ICO_GEAR)      { badgeBg = rgb(0xE8F6F3); icoCol = rgb(0x0E6655); }
-    const float box = 20.f, IS = 12.f;
-    fillRRect(x, y, box, box, 6.f, badgeBg);
-    drawVectorIcon(ico, x + (box - IS) * 0.5f, y + (box - IS) * 0.5f, IS, icoCol);
-    drawTextSpaced(txt, x + box + 8.f, y + (box - fh(SEMI, 10)) * 0.5f, SEMI, 10, rgb(0x334155), 0.6f);
+    Color icoCol = rgb(0x475569);
+    if (ico == ICO_GLOBE)          icoCol = rgb(0x0284C7);
+    else if (ico == ICO_PARAGRAPH) icoCol = rgb(0x0284C7);
+    else if (ico == ICO_STOPWATCH) icoCol = rgb(0x475569);
+    else if (ico == ICO_BACKSPACE) icoCol = rgb(0x334155);
+    else if (ico == ICO_SPARKLE)   icoCol = rgb(0xFBBF24);
+    else if (ico == ICO_TARGET)    icoCol = rgb(0xE74C3C);
+    const float IS = 14.f;
+    float lh = fh(SEMI, 11.2f);
+    drawVectorIcon(ico, x, y + lh * 0.5f - IS * 0.5f, IS, icoCol);
+    drawText(txt, x + 19.f, y, SEMI, 11.2f, rgb(0x334155));
 }
 
 void pillPair(float x, float y, float w, const char* a, const char* b, bool aActive, bool bActive,
               std::function<void()> onA, std::function<void()> onB) {
-    float pw = (w - 8.f) * 0.5f, ph = pillH();
+    float pw = (w - 10.f) * 0.5f, ph = pillH();
     auto one = [&](float px, const char* label, bool active, std::function<void()> fn) {
-        if (active) {
-            boxBordered(px, y, pw, ph, 9, 1.3f, rgb(0x60A5FA), rgb(0x0F4C81));
-        } else {
-            boxBordered(px, y, pw, ph, 9, 1.25f, rgb(0xB8C7D9), rgb(0xEAF0F6));
-        }
-        drawTextCentered(label, SDL_FRect{px, y, pw, ph}, active ? SEMI : SEMI, 13, active ? WHITE : rgb(0x0F2942));
-        addHit(SDL_FRect{px, y, pw, ph}, std::move(fn));
+        SDL_FRect r{px, y, pw, ph};
+        float am = pressedRect(r) ? 0.84f : 1.f;
+        fillRRect(px, y, pw, ph, 10, active ? rgb(0x0F4C81) : rgb(0xEAF0F6), am);
+        strokeRRect(px, y, pw, ph, 10, 1.25f, active ? rgb(0x0F4C81) : rgb(0xB8C7D9), am);
+        drawTextCentered(label, r, SEMI, 13.f, active ? WHITE : rgb(0x0F2942), am);
+        addHit(r, std::move(fn));
     };
     one(x, a, aActive, std::move(onA));
-    one(x + pw + 8.f, b, bActive, std::move(onB));
+    one(x + pw + 10.f, b, bActive, std::move(onB));
 }
 
 void flatPill(float x, float y, float w, float h, const std::string& label, bool active, std::function<void()> fn) {
@@ -839,14 +838,24 @@ void flatPillPair(float x, float y, float w, float h, const char* a, const char*
 }
 
 void timeGrid(float x, float y, float w, int current, std::function<void(int)> onPick) {
-    float pw = (w - 18.f) * 0.25f, ph = timePillH();
+    const float gap = 6.f;
+    float pw = (w - 3.f * gap) / 4.f, ph = timePillH();
     for (int i = 0; i < 8; ++i) {
-        float px = x + (i % 4) * (pw + 6.f), py = y + (i / 4) * (ph + 6.f);
+        float px = x + (i % 4) * (pw + gap), py = y + (i / 4) * (ph + gap);
         bool active = TIME_OPTIONS[i] == current;
         SDL_FRect r{px, py, pw, ph};
-        if (active) boxBordered(px, py, pw, ph, 9, 1.3f, rgb(0x60A5FA), rgb(0x0F4C81));
-        else boxBordered(px, py, pw, ph, 9, 1.25f, rgb(0xB8C7D9), rgb(0xEAF0F6));
-        drawTextCentered(std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : SEMI, 13, active ? WHITE : rgb(0x0F2942));
+        bool pr = pressedRect(r);
+        float am = pr ? 0.84f : 1.f;
+        if (active) {
+            fillRRect(px, py, pw, ph, 9, rgb(0x0F4C81), am);
+            strokeRRect(px, py, pw, ph, 9, 1.25f, rgb(0x60A5FA), am);
+        } else {
+            bool hov = !S().dragging && pointIn(r, S().mx, S().my);
+            fillRRect(px, py, pw, ph, 9, (pr || hov) ? rgb(0xDCE6F2) : rgb(0xEAF0F6), 1.f);
+            strokeRRect(px, py, pw, ph, 9, 1.2f, rgb(0xC2D0E0), 1.f);
+        }
+        drawTextCentered(std::to_string(TIME_OPTIONS[i]), r, active ? BOLD : SEMI, 13.f,
+                         active ? WHITE : rgb(0x0F2942), am);
         int v = TIME_OPTIONS[i];
         addHit(r, [onPick, v] { onPick(v); });
     }
@@ -863,21 +872,18 @@ void timeRowNb(float x, float y, float w, int current, std::function<void(int)> 
 }
 
 float toggleRow(float x, float y, float w, const char* label, bool& value, bool isLast = false) {
-    float maxW = std::max(40.f, w - TRACK_W - 14.f);
+    (void)isLast;
+    float maxW = std::max(40.f, w - 44.f - 14.f);
     auto lines = wrapText(label, REG, 12.5f, maxW);
     float lineH = fh(REG, 12.5f) + 1.f;
     float textH = std::max(1, (int)lines.size()) * lineH;
-    float rh = std::max(40.f, std::max(textH, TRACK_H) + 10.f);
+    float rh = std::max(38.f, std::max(textH, 22.f) + 10.f);
     float ty = y + (rh - textH) * 0.5f;
     for (const auto& ln : lines) {
-        drawText(ln, x, ty, REG, 12.5f, rgb(0x333333));
+        drawText(ln, x, ty, REG, 12.5f, rgb(0x1E293B));
         ty += lineH;
     }
-    drawIOSToggle(x + w - TRACK_W, y + (rh - TRACK_H) * 0.5f, y, w, rh, value);
-    if (!isLast) {
-        fillRect(x, y + rh, w, 1, rgb(0xE5E5EA));
-        return rh + 1.f;
-    }
+    drawIOSToggle(x + w - 44.f, y + (rh - 22.f) * 0.5f, y, w, rh, value);
     return rh;
 }
 
@@ -1020,16 +1026,13 @@ void open(SDL_Window* win, SDL_Renderer* ren, int midW, int midH) {
     st.hasFinger = false;
     st.scroll.y = 0.f;
     st.scrollVel = 0.f;
-    st.paragraphFocused = !st.notebook;
+    st.paragraphFocused = false;   // keyboard opens only after the user taps the paragraph box
     st.targetFocused = false;
     st.textDirty = true;
     st.wrapValid = false;
     st.toastTimer = 0.f;
     syncMetrics(midW, midH);
-    if (st.win) {
-        if (!st.notebook && st.paragraphFocused) startTextInputPlain(false);
-        else SDL_StopTextInput(st.win);
-    }
+    if (st.win) SDL_StopTextInput(st.win);
 }
 
 void close() {
@@ -1096,7 +1099,12 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT && (!st.seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
-            if (!inside) { st.paragraphFocused = false; st.targetFocused = false; break; }
+            if (!inside) {
+                st.paragraphFocused = false;
+                st.targetFocused = false;
+                if (st.win) SDL_StopTextInput(st.win);
+                break;
+            }
             st.mx = st.downX = vx;
             st.my = st.downY = vy;
             st.down = true;
@@ -1113,14 +1121,18 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
             st.down = false;
             st.dragging = false;
             if (tap && inside) {
+                bool hadFocus = st.paragraphFocused || st.targetFocused;
+                st.paragraphFocused = false;
                 st.targetFocused = false;
                 for (size_t i = st.hits.size(); i-- > 0;) {
                     if (pointIn(st.hits[i].r, st.mx, st.my)) {
                         auto fn = st.hits[i].fn;
                         fn();
+                        if (hadFocus && !st.paragraphFocused && !st.targetFocused && st.win) SDL_StopTextInput(st.win);
                         return;
                     }
                 }
+                if (hadFocus && st.win) SDL_StopTextInput(st.win);
             }
         }
         break;
@@ -1168,6 +1180,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
             st.down = false;
             st.dragging = false;
             if (tap && inside) {
+                bool hadFocus = st.paragraphFocused || st.targetFocused;
+                st.paragraphFocused = false;
                 st.targetFocused = false;
                 for (size_t i = st.hits.size(); i-- > 0;) {
                     if (pointIn(st.hits[i].r, st.mx, st.my)) {
@@ -1175,9 +1189,11 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int midW, int 
                         st.mx = st.my = -1e5f;
                         st.scrollVel = 0.f;
                         fn();
+                        if (hadFocus && !st.paragraphFocused && !st.targetFocused && st.win) SDL_StopTextInput(st.win);
                         return;
                     }
                 }
+                if (hadFocus && st.win) SDL_StopTextInput(st.win);
             }
             st.mx = st.my = -1e5f;
         }
@@ -1298,25 +1314,25 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
     const float cw = std::min(W - cardMargin * 2.f, 490.f);
     const float cx = (W - cw) * 0.5f;
     {
-        float pH = pillH() + 4.f;
-        float ch = pH + 10.f;
-        shadowRRect(cx, navH, cw, ch, 15, 2.f, 7.f, BLACK, 0.24f);
-        fillRRect(cx, navH, cw, ch, 15, rgb(0x092E1A), 0.88f);
-        strokeRRect(cx, navH, cw, ch, 15, 1.2f, rgb(0x4ADE80), 0.36f);
+        const float pH = 35.2f;    // 20% shorter than the previous 44dp segments
+        const float ch = pH + 8.f;
+        shadowRRect(cx, navH, cw, ch, 13, 2.f, 7.f, BLACK, 0.24f);
+        fillRRect(cx, navH, cw, ch, 13, rgb(0x092E1A), 0.88f);
+        strokeRRect(cx, navH, cw, ch, 13, 1.2f, rgb(0x4ADE80), 0.36f);
 
         float gap = 8.f;
         float sw = (cw - 12.f - gap) * 0.5f;
-        float sx0 = cx + 6.f, sx1 = sx0 + sw + gap, sy = navH + 5.f;
+        float sx0 = cx + 6.f, sx1 = sx0 + sw + gap, sy = navH + (ch - pH) * 0.5f;
         auto drawModeSeg = [&](float bx, const char* lbl, IconKind ico, bool active,
                                const Color& actFill, const Color& actRim, std::function<void()> fn) {
             SDL_FRect br{bx, sy, sw, pH};
             float am = pressedRect(br) ? 0.84f : 1.f;
             if (active) {
-                shadowRRect(bx, sy, sw, pH, 11, 1.5f, 5.f, BLACK, 0.30f);
-                fillRRect(bx, sy, sw, pH, 11, actFill, am);
-                strokeRRect(bx, sy, sw, pH, 11, 1.2f, actRim, 0.65f * am);
+                shadowRRect(bx, sy, sw, pH, 10, 1.5f, 5.f, BLACK, 0.30f);
+                fillRRect(bx, sy, sw, pH, 10, actFill, am);
+                strokeRRect(bx, sy, sw, pH, 10, 1.2f, actRim, 0.65f * am);
             } else {
-                fillRRect(bx, sy, sw, pH, 11, WHITE, 0.06f * am);
+                fillRRect(bx, sy, sw, pH, 10, WHITE, 0.06f * am);
             }
             const float isz = 13.5f, ig = 7.f;
             float lw = textW(lbl, active ? BOLD : SEMI, 13.f);
@@ -1372,7 +1388,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             }
             const auto& lines = st.wrapLines;
             float textH = lines.size() * lineH;
-            float boxH = std::clamp(textH + 2 * (tb + tpad), 96.f, 168.f);
+            // 30% shorter paste box while keeping the scroll/caret window usable.
+            float boxH = std::clamp(textH + 2 * (tb + tpad), 96.f * 0.70f, 168.f * 0.70f);
 
             const std::string actText = hasText ? "Clear All" : "Paste";
             const float icoSz = 13.f, icoGap = 6.f;
@@ -1383,7 +1400,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             float h = 10.f + lblH + boxH + 8.f + rowH + 10.f;
 
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "YOUR PARAGRAPH", ICO_PARAGRAPH);
+            drawCardLabel(ix, y + 9.f, "YOUR PARAGRAPH", ICO_PARAGRAPH);
 
             float by = y + 10.f + lblH;
             boxBordered(ix, by, iw, boxH, 10, tb,
@@ -1456,7 +1473,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             float h = 10.f + lblH + pillH() + 10.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "LANGUAGE", ICO_GLOBE);
+            drawCardLabel(ix, y + 9.f, "LANGUAGE", ICO_GLOBE);
             pillPair(ix, y + 10.f + lblH, iw, "English", "Hindi",
                      st.language == "en", st.language == "hi",
                      [] { S().language = "en"; },
@@ -1468,7 +1485,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             float h = 10.f + lblH + timeGridH() + 10.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "TIME DURATION (MINUTES)", ICO_STOPWATCH);
+            drawCardLabel(ix, y + 9.f, "TIME DURATION (MINUTES)", ICO_STOPWATCH);
             timeGrid(ix, y + 10.f + lblH, iw, st.duration, [](int v) { S().duration = v; });
             y += h + cardGap;
         }
@@ -1478,7 +1495,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             float rh0 = measureToggleRowH("Use Backspace", iw);
             float h = 10.f + lblH + rh0 + 8.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "BACKSPACE", ICO_BACKSPACE);
+            drawCardLabel(ix, y + 9.f, "BACKSPACE", ICO_BACKSPACE);
             toggleRow(ix, y + 10.f + lblH, iw, "Use Backspace", st.useBackspace, true);
             y += h + cardGap;
         }
@@ -1488,9 +1505,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             const char* l0 = "Highlight current word";
             const char* l1 = "Highlight wrong word (while typing)";
             const char* l2 = "Highlight correct/wrong word (typed)";
-            float h = 10.f + lblH + measureToggleRowH(l0, iw) + 1.f + measureToggleRowH(l1, iw) + 1.f + measureToggleRowH(l2, iw) + 10.f;
+            float h = 10.f + lblH + measureToggleRowH(l0, iw) + measureToggleRowH(l1, iw) + measureToggleRowH(l2, iw) + 8.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "WORD HIGHLIGHT", ICO_SPARKLE);
+            drawCardLabel(ix, y + 9.f, "WORD HIGHLIGHT", ICO_SPARKLE);
             float ty = y + 10.f + lblH;
             ty += toggleRow(ix, ty, iw, l0, st.highlightRunning);
             ty += toggleRow(ix, ty, iw, l1, st.highlightWrong);
@@ -1503,7 +1520,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             float h = 10.f + lblH + pillH() + 10.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "LANGUAGE", ICO_GLOBE);
+            drawCardLabel(ix, y + 9.f, "LANGUAGE", ICO_GLOBE);
             flatPillPair(ix, y + 10.f + lblH, iw, pillH(), "English", "Hindi", st.nbLanguage == "en",
                          [] { S().nbLanguage = "en"; },
                          [] { S().nbLanguage = "hi"; });
@@ -1514,7 +1531,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             float h = 10.f + lblH + timeGridH() + 10.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "TIME DURATION (MINUTES)", ICO_STOPWATCH);
+            drawCardLabel(ix, y + 9.f, "TIME DURATION (MINUTES)", ICO_STOPWATCH);
             timeRowNb(ix, y + 10.f + lblH, iw, st.nbDuration, [](int v) { S().nbDuration = v; });
             y += h + cardGap;
         }
@@ -1525,7 +1542,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
             float trH = measureToggleRowH("Set a target", iw);
             float h = 10.f + lblH + trH + (st.targetOn ? 8.f + pillH() + 8.f + inH : 0.f) + 10.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "TARGET LIMIT", ICO_TARGET);
+            drawCardLabel(ix, y + 9.f, "TARGET LIMIT", ICO_TARGET);
             float ty = y + 10.f + lblH;
             ty += toggleRow(ix, ty, iw, "Set a target", st.targetOn, true);
             if (st.targetOn) {
@@ -1559,9 +1576,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int midW, int midH) {
         {
             const char* l0 = "Use Backspace";
             const char* l1 = "Highlight current word";
-            float h = 10.f + lblH + measureToggleRowH(l0, iw) + 1.f + measureToggleRowH(l1, iw) + 10.f;
+            float h = 10.f + lblH + measureToggleRowH(l0, iw) + measureToggleRowH(l1, iw) + 8.f;
             drawCardBg(cx, y, cw, h);
-            drawCardLabel(ix, y + 10.f, "TYPING SETTINGS", ICO_GEAR);
+            drawCardLabel(ix, y + 9.f, "TYPING SETTINGS", ICO_GEAR);
             float ty = y + 10.f + lblH;
             ty += toggleRow(ix, ty, iw, l0, st.nbBackspace);
             toggleRow(ix, ty, iw, l1, st.nbHighlight, true);

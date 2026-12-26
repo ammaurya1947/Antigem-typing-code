@@ -107,10 +107,14 @@ void rebuildCardLayouts(const std::vector<ParagraphBank::ParagraphItem>& items, 
 
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& p = items[i];
-        std::vector<std::string> lines = wrapText(u.cs, p.preview.empty() ? p.text : p.preview, MED, PREVIEW_TXT, previewW);
+        // Preview text aligns under the heading column (to the right of the number badge).
+        const std::string num = std::to_string(i + 1);
+        const float badgeW = std::max(BADGE_R * 2.f, textWidth(u.cs, num, SEMI, BADGE_TXT) + 9.f);
+        const float wrapW = std::max(40.f, previewW - (badgeW + BADGE_GAP));
+        std::vector<std::string> lines = wrapText(u.cs, p.preview.empty() ? p.text : p.preview, MED, PREVIEW_TXT, wrapW);
         if (lines.size() > 2) {
             lines.resize(2);
-            lines[1] = ellipsize(u.cs, lines[1], MED, PREVIEW_TXT, previewW, true);
+            lines[1] = ellipsize(u.cs, lines[1], MED, PREVIEW_TXT, wrapW, true);
         }
         float contentH = headRowH + HEAD_GAP + lines.size() * previewLineH + PREVIEW_GAP + metaH;
         u.cardCache[i].cardH = 2.f * off + contentH;
@@ -560,10 +564,12 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             strokeRR(u.cs, cx, badgeY, badgeW, badgeH, badgeH * 0.5f, isSelected ? 1.3f : 1.f, badgeBorder);
             drawTextCentered(u.cs, num, SDL_FRect{cx, badgeY, badgeW, badgeH}, SEMI, BADGE_TXT, badgeText);
 
-            float tx = cx;
+            const float contentX = cx + badgeW + BADGE_GAP;
+            const float contentW = std::max(40.f, previewW - (badgeW + BADGE_GAP));
+            float tx = contentX;
             if (!para.topic.empty()) {
-                float hx = cx + badgeW + BADGE_GAP;
-                float hw = std::max(40.f, previewW - (badgeW + BADGE_GAP));
+                float hx = contentX;
+                float hw = contentW;
                 std::string top = ellipsize(u.cs, para.topic, SEMI, HEAD_TXT, hw);
                 float th = fontHeight(u.cs, SEMI, HEAD_TXT);
                 drawText(u.cs, top, hx, cy + (headRowH - th) * 0.5f, SEMI, HEAD_TXT, isSelected ? NAVY : rgb(0x0F172A));
