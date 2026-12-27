@@ -208,9 +208,15 @@ void launchArPassage(const ArTypingBank::ArPassage& p) {
 
 void handleArStartClick() {
     auto& st = shared();
+    const auto& arSnap = ArTypingBank::state();
+    if (arSnap.hasError && arSnap.isNetworkError) {
+        pushToast("No internet connection. Please connect to load AR Typing passages.");
+        return;
+    }
     const auto& items = ArTypingBank::listFor(st.cfg.language);
     if (items.empty()) {
-        pushToast("No AR passages available");
+        pushToast(arSnap.isNetworkError ? "No internet connection. Please connect to load AR Typing passages."
+                                        : "No AR passages available");
         return;
     }
     const ArTypingBank::ArPassage* chosen = nullptr;
@@ -490,7 +496,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
 
     float totalH = 4.f;
     if (isArMode) {
-        if (arItems.empty()) totalH = vp.h;
+        if (arItems.empty() || (arSnap.hasError && arSnap.isNetworkError)) totalH = vp.h;
         else for (const auto& c : u.arCache) totalH += c.cardH + 2.f;
         totalH += 4.f;
     } else {
@@ -542,7 +548,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             fillRR(u.cs, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 8.f, NAVY);
             drawTextCentered(u.cs, "Refresh", rbtn, BOLD, 12.f, WHITE);
             addHit(rbtn, [] { ArTypingBank::refreshIfNeeded(true); });
-        }
+        } else {
 
         const float titleSz = 12.5f;
         const float titleH = fontHeight(u.cs, REG, titleSz);
@@ -591,6 +597,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             });
 
             y += rowH + 2.f;
+        }
         }
     } else {
         if (items.empty()) {
@@ -685,8 +692,10 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     bool hasSelection = false;
     if (!st.cfg.selectedParagraphId.empty()) {
         if (isArMode) {
-            for (const auto& it : arItems) {
-                if (it.id == st.cfg.selectedParagraphId) { hasSelection = true; break; }
+            if (!(arSnap.hasError && arSnap.isNetworkError)) {
+                for (const auto& it : arItems) {
+                    if (it.id == st.cfg.selectedParagraphId) { hasSelection = true; break; }
+                }
             }
         } else {
             for (const auto& it : items) {

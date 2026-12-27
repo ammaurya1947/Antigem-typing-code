@@ -6,27 +6,6 @@
 
 namespace AppPrefs {
 
-struct OnlineHostPrefs {
-    bool saved = false;
-    std::string language = "en";
-    int durationMin = 2;
-    bool useBackspace = true;
-    bool highlightRunning = true;
-    bool highlightWrong = true;
-    bool colorCorrect = true;
-    bool qualifyEnabled = false;
-    int targetWpm = 30;
-
-    bool secondSessionEnabled = false;
-    int breakSec = 30;
-    std::string language2 = "en";
-    int durationMin2 = 2;
-    bool useBackspace2 = true;
-    bool highlightRunning2 = true;
-    bool highlightWrong2 = true;
-    bool colorCorrect2 = true;
-};
-
 struct State {
     // Home HUD
     int homeLang = 0;          // 0 = EN, 1 = HI
@@ -94,10 +73,6 @@ struct State {
     bool learnFingerGuide = true;
     bool learnWordSetsSaved = false;
     std::vector<std::string> learnCheckedSets;
-
-    // Online Test Host Config ("room" and "live")
-    OnlineHostPrefs onlineRoom;
-    OnlineHostPrefs onlineLive;
 };
 
 const State& get();

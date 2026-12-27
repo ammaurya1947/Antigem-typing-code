@@ -36,6 +36,20 @@ int64_t g_lastExpiredPatchMs = 0;
 std::string g_lastExpiredPatchRoom;
 int64_t g_lastCompletedPatchMs = 0;
 std::string g_lastCompletedPatchRoom;
+int g_pollFailCount = 0;
+bool g_localOffline = false;
+std::string g_lastNormalBanner;
+
+std::string formatErr(const FirebaseClient::Response& r, const char* fallback, const char* offlineMsg) {
+    if (r.isNetworkError) return offlineMsg;
+    return r.error.empty() ? std::string(fallback) : r.error;
+}
+
+void markActionOffline() {
+    g_localOffline = true;
+    g_st.statusBanner = "No internet connection. Action could not be synced.";
+    ++g_st.revision;
+}
 
 struct PendingResultRetry {
     float delaySec = 0.f;
@@ -307,6 +321,7 @@ void parseRoomSnapshot(const std::string& roomId, const std::string& json, bool 
     } else {
         g_st.statusBanner.clear();
     }
+    g_lastNormalBanner = g_st.statusBanner;
 
     if (g_st.inRoom && !g_st.myParticipantId.empty() && !g_st.launchPending && !g_st.examFinished && !g_st.flowStarted &&
         g_st.room.status == OnlineTest::RoomStatus::Running && !g_st.room.effectiveCompleted && g_st.room.startedAtMs > 0) {
@@ -338,7 +353,24 @@ void pollRoomNow() {
     FirebaseClient::rtdbGetWithEtagAsync("AnywhereTests/rooms/" + rid, g_roomEtag, [rid, gen](const FirebaseClient::Response& r) {
         if (gen != g_sessionGen) return;
         g_pollInFlight = false;
-        if (!g_st.inRoom || g_st.room.roomId != rid || !r.ok) return;
+        if (!g_st.inRoom || g_st.room.roomId != rid) return;
+        if (!r.ok) {
+            if (r.isNetworkError) {
+                ++g_pollFailCount;
+                if (g_pollFailCount >= 2 && !g_localOffline) {
+                    g_localOffline = true;
+                    g_st.statusBanner = "No internet connection. Reconnecting...";
+                    ++g_st.revision;
+                }
+            }
+            return;
+        }
+        g_pollFailCount = 0;
+        if (g_localOffline) {
+            g_localOffline = false;
+            g_st.statusBanner = g_lastNormalBanner;
+            ++g_st.revision;
+        }
         if (r.notModified) {
             if (evaluateTimeouts(g_st.room, g_st.candidates)) ++g_st.revision;
             if (g_st.room.status == OnlineTest::RoomStatus::Expired) {
@@ -438,6 +470,9 @@ void reset() {
     g_lastExpiredPatchRoom.clear();
     g_lastCompletedPatchMs = 0;
     g_lastCompletedPatchRoom.clear();
+    g_pollFailCount = 0;
+    g_localOffline = false;
+    g_lastNormalBanner.clear();
     g_resultRetries.clear();
 }
 
@@ -513,13 +548,18 @@ void tick(float dt) {
 }
 
 void fetchLiveRooms(std::function<void(bool ok, const std::vector<OnlineTest::RoomInfo>&, const std::string& err)> cb) {
-    auto runFetch = [cb = std::move(cb)]() mutable {
-        FirebaseClient::ensureAnonymousAuthAsync([cb = std::move(cb)](bool, const std::string& uid, const std::string&) {
+    static constexpr const char* kOfflineLobby = "No internet connection. Please check your connection and retry.";
+    auto runFetch = [cb]() {
+        FirebaseClient::ensureAnonymousAuthAsync([cb](bool authOk, const std::string& uid, const std::string&) {
+            if (!authOk && FirebaseClient::authIsNetworkError()) {
+                if (cb) cb(false, {}, kOfflineLobby);
+                return;
+            }
             std::string myUid = !uid.empty() ? uid : FirebaseClient::authUid();
             FirebaseClient::rtdbGetAsync("AnywhereTests/rooms", [cb, myUid](const FirebaseClient::Response& r) {
                 std::vector<OnlineTest::RoomInfo> list;
                 if (!r.ok) {
-                    if (cb) cb(false, list, r.error.empty() ? "Could not fetch live tests" : r.error);
+                    if (cb) cb(false, list, formatErr(r, "Could not fetch live tests", kOfflineLobby));
                     return;
                 }
                 const bool synced = FirebaseClient::serverOffsetSynced();
@@ -552,7 +592,13 @@ void fetchLiveRooms(std::function<void(bool ok, const std::vector<OnlineTest::Ro
     };
     if (!FirebaseClient::serverOffsetSynced()) {
         g_lastClockSyncMs = steadyNowMs();
-        FirebaseClient::syncServerTimeOffsetAsync([runFetch = std::move(runFetch)](bool, int64_t) mutable { runFetch(); });
+        FirebaseClient::syncServerTimeOffsetAsync([runFetch, cb](bool ok, int64_t) {
+            if (!ok && FirebaseClient::clockSyncNetworkError()) {
+                if (cb) cb(false, {}, kOfflineLobby);
+                return;
+            }
+            runFetch();
+        });
     } else {
         maybeSyncServerClock();
         runFetch();
@@ -562,10 +608,15 @@ void fetchLiveRooms(std::function<void(bool ok, const std::vector<OnlineTest::Ro
 void createRoom(const OnlineTest::HostCreateDraft& draft,
                 const std::string& hostName,
                 std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
+    static constexpr const char* kOfflineCreate = "No internet connection. Please connect to create a test.";
     maybeSyncServerClock();
     const uint64_t reqGen = g_sessionGen;
-    FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+    FirebaseClient::ensureAnonymousAuthAsync([=](bool authOk, const std::string& uid, const std::string&) {
         if (reqGen != g_sessionGen) return;
+        if (!authOk && FirebaseClient::authIsNetworkError()) {
+            if (cb) cb(false, {}, kOfflineCreate);
+            return;
+        }
         std::string myUid = !uid.empty() ? uid : FirebaseClient::authUid();
         std::string rid = genId("ar_");
         OnlineTest::RoomInfo rm;
@@ -587,7 +638,7 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
         FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + rid, rJson, [=](const FirebaseClient::Response& rr) {
             if (reqGen != g_sessionGen) return;
             if (!rr.ok) {
-                if (cb) cb(false, {}, rr.error.empty() ? "Failed to create test" : rr.error);
+                if (cb) cb(false, {}, formatErr(rr, "Failed to create test", kOfflineCreate));
                 return;
             }
             if (liveTest) {
@@ -624,7 +675,7 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
                                          OnlineTest::candidateToJson(host), [=](const FirebaseClient::Response& pr) {
                 if (reqGen != g_sessionGen) return;
                 if (!pr.ok) {
-                    if (cb) cb(false, {}, pr.error.empty() ? "Failed to add host participant" : pr.error);
+                    if (cb) cb(false, {}, formatErr(pr, "Failed to add host participant", kOfflineCreate));
                     return;
                 }
                 ++g_sessionGen;
@@ -651,14 +702,19 @@ void createRoom(const OnlineTest::HostCreateDraft& draft,
 void joinRoomById(const std::string& roomId,
                   const std::string& candidateName,
                   std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
+    static constexpr const char* kOfflineJoin = "No internet connection. Please connect to join this test.";
     maybeSyncServerClock();
     const uint64_t reqGen = g_sessionGen;
-    FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+    FirebaseClient::ensureAnonymousAuthAsync([=](bool authOk, const std::string& uid, const std::string&) {
         if (reqGen != g_sessionGen) return;
+        if (!authOk && FirebaseClient::authIsNetworkError()) {
+            if (cb) cb(false, {}, kOfflineJoin);
+            return;
+        }
         FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
             if (reqGen != g_sessionGen) return;
             if (!r.ok || r.body.empty() || r.body == "null") {
-                if (cb) cb(false, {}, r.error.empty() ? "Live test not found or expired" : r.error);
+                if (cb) cb(false, {}, r.ok ? "Live test not found or expired" : formatErr(r, "Live test not found or expired", kOfflineJoin));
                 return;
             }
             OnlineTest::RoomInfo rm = OnlineTest::parseRoomJson(roomId, r.body);
@@ -797,7 +853,7 @@ void joinRoomById(const std::string& roomId,
             auto onJoinResp = [reqGen, cb, pid, aid, candName, renamed, reqClean, renamedMsg, rm, ce, roomId, bodyPtr](const FirebaseClient::Response& pr) {
                 if (reqGen != g_sessionGen) return;
                 if (!pr.ok) {
-                    if (cb) cb(false, {}, pr.error.empty() ? "Failed to join live test" : pr.error);
+                    if (cb) cb(false, {}, formatErr(pr, "Failed to join live test", kOfflineJoin));
                     return;
                 }
                 ++g_sessionGen;
@@ -845,14 +901,19 @@ void joinRoomById(const std::string& roomId,
 
 void openRoomForReview(const std::string& roomId,
                        std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
+    static constexpr const char* kOfflineReview = "No internet connection. Please connect to view review.";
     maybeSyncServerClock();
     const uint64_t reqGen = g_sessionGen;
-    FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+    FirebaseClient::ensureAnonymousAuthAsync([=](bool authOk, const std::string& uid, const std::string&) {
         if (reqGen != g_sessionGen) return;
+        if (!authOk && FirebaseClient::authIsNetworkError()) {
+            if (cb) cb(false, {}, kOfflineReview);
+            return;
+        }
         FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
             if (reqGen != g_sessionGen) return;
             if (!r.ok || r.body.empty() || r.body == "null") {
-                if (cb) cb(false, {}, r.error.empty() ? "Room not found or expired" : r.error);
+                if (cb) cb(false, {}, r.ok ? "Room not found or expired" : formatErr(r, "Room not found or expired", kOfflineReview));
                 return;
             }
             OnlineTest::RoomInfo rm = OnlineTest::parseRoomJson(roomId, r.body);
@@ -900,14 +961,19 @@ void openRoomForReview(const std::string& roomId,
 
 void openLiveAnalysis(const std::string& roomId,
                       std::function<void(bool ok, const OnlineTest::RoomInfo&, const std::string& err)> cb) {
+    static constexpr const char* kOfflineAnalysis = "No internet connection. Please connect to view live analysis.";
     maybeSyncServerClock();
     const uint64_t reqGen = g_sessionGen;
-    FirebaseClient::ensureAnonymousAuthAsync([=](bool, const std::string& uid, const std::string&) {
+    FirebaseClient::ensureAnonymousAuthAsync([=](bool authOk, const std::string& uid, const std::string&) {
         if (reqGen != g_sessionGen) return;
+        if (!authOk && FirebaseClient::authIsNetworkError()) {
+            if (cb) cb(false, {}, kOfflineAnalysis);
+            return;
+        }
         FirebaseClient::rtdbGetAsync("AnywhereTests/rooms/" + roomId, [=](const FirebaseClient::Response& r) {
             if (reqGen != g_sessionGen) return;
             if (!r.ok || r.body.empty() || r.body == "null") {
-                if (cb) cb(false, {}, r.error.empty() ? "Live test not found or expired" : r.error);
+                if (cb) cb(false, {}, r.ok ? "Live test not found or expired" : formatErr(r, "Live test not found or expired", kOfflineAnalysis));
                 return;
             }
             OnlineTest::RoomInfo rm = OnlineTest::parseRoomJson(roomId, r.body);
@@ -981,7 +1047,11 @@ void toggleReady() {
                     ",\"lastSeen\":{\".sv\":\"timestamp\"}}";
     const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/participants/" + g_st.myParticipantId,
-                                   p, [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
+                                   p, [gen](const FirebaseClient::Response& r) {
+        if (gen != g_sessionGen) return;
+        if (!r.ok && r.isNetworkError) markActionOffline();
+        else pollRoomNow();
+    });
 }
 
 void startExam() {
@@ -990,14 +1060,22 @@ void startExam() {
     const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPatchAsync("AnywhereTests/rooms/" + rid,
                                    "{\"status\":\"running\",\"startedAt\":{\".sv\":\"timestamp\"},\"hostLastSeen\":{\".sv\":\"timestamp\"}}",
-                                   [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
+                                   [gen](const FirebaseClient::Response& r) {
+        if (gen != g_sessionGen) return;
+        if (!r.ok && r.isNetworkError) markActionOffline();
+        else pollRoomNow();
+    });
 }
 
 void removeCandidate(const std::string& pid) {
     if (!g_st.inRoom || !g_st.isHost || pid.empty() || g_st.room.status != OnlineTest::RoomStatus::Waiting) return;
     const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbDeleteAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/participants/" + pid,
-                                    [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
+                                    [gen](const FirebaseClient::Response& r) {
+        if (gen != g_sessionGen) return;
+        if (!r.ok && r.isNetworkError) markActionOffline();
+        else pollRoomNow();
+    });
 }
 
 void cancelRoom(std::function<void()> onDone) {
@@ -1015,6 +1093,10 @@ void cancelRoom(std::function<void()> onDone) {
                 g_st.statusBanner = (g_st.room.settings.roomMode == "live")
                                         ? "Live Test ended by Creator."
                                         : "Room cancelled by Host.";
+                g_lastNormalBanner = g_st.statusBanner;
+            } else if (r.isNetworkError) {
+                g_localOffline = true;
+                g_st.statusBanner = "No internet connection. Failed to cancel room.";
             } else {
                 g_st.statusBanner = "Failed to cancel room (" + (r.error.empty() ? "network error" : r.error) + ").";
             }
@@ -1030,7 +1112,11 @@ void updatePreTestSettings(const OnlineTest::TestSettings& ts) {
     const uint64_t gen = g_sessionGen;
     FirebaseClient::rtdbPutAsync("AnywhereTests/rooms/" + g_st.room.roomId + "/testSettings",
                                  OnlineTest::settingsToJson(ts),
-                                 [gen](const FirebaseClient::Response&) { if (gen == g_sessionGen) pollRoomNow(); });
+                                 [gen](const FirebaseClient::Response& r) {
+        if (gen != g_sessionGen) return;
+        if (!r.ok && r.isNetworkError) markActionOffline();
+        else pollRoomNow();
+    });
 }
 
 void notifyExamLaunched() {
@@ -1083,8 +1169,13 @@ void patchParticipantAfterResult(const std::string& rid, const std::string& pid,
                                    [gen](const FirebaseClient::Response& pr) {
         if (gen != g_sessionGen) return;
         if (!pr.ok) {
-            g_st.statusBanner = "Saved result, but status update failed (" +
-                                (pr.error.empty() ? "network error" : pr.error) + ").";
+            if (pr.isNetworkError) {
+                g_localOffline = true;
+                g_st.statusBanner = "Saved result, but no internet connection for status update.";
+            } else {
+                g_st.statusBanner = "Saved result, but status update failed (" +
+                                    (pr.error.empty() ? "network error" : pr.error) + ").";
+            }
             ++g_st.revision;
         }
         pollRoomNow();
@@ -1093,7 +1184,12 @@ void patchParticipantAfterResult(const std::string& rid, const std::string& pid,
 
 void reportResultSaveError(uint64_t gen, const std::string& err) {
     if (gen != g_sessionGen) return;
-    g_st.statusBanner = "Failed to save test result (" + (err.empty() ? "network error" : err) + ").";
+    if (err.find("No internet") != std::string::npos) {
+        g_localOffline = true;
+        g_st.statusBanner = "No internet connection. Failed to save test result.";
+    } else {
+        g_st.statusBanner = "Failed to save test result (" + (err.empty() ? "network error" : err) + ").";
+    }
     ++g_st.revision;
 }
 

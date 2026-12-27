@@ -209,15 +209,27 @@ void refreshIfNeeded(bool force) {
     FirebaseClient::initialize();
     FirebaseClient::ensureAnonymousAuthAsync([gen](bool authOk, const std::string&, const std::string&) {
         if (gen != g_reqGen) return;
+        if (!authOk && FirebaseClient::authIsNetworkError()) {
+            g_authFailedOffline = true;
+            g_snap.loading = false;
+            g_lastFetchMs = FirebaseClient::localEpochMs();
+            g_snap.hasError = true;
+            g_snap.isNetworkError = true;
+            g_snap.errorMessage = "No internet connection. Please connect to load AR Typing passages.";
+            g_snap.revision++;
+            return;
+        }
         g_authFailedOffline = !authOk && !FirebaseClient::usingRealFirebaseAuth();
         FirebaseClient::syncServerTimeOffsetAsync({});
         FirebaseClient::rtdbGetAsync("arTypingDaily", [gen](const FirebaseClient::Response& r) {
             if (gen != g_reqGen) return;
+            if (!r.ok && r.error == "Request superseded") return;
             g_snap.loading = false;
             g_lastFetchMs = FirebaseClient::localEpochMs();
             if (!r.ok) {
                 g_snap.hasError = true;
-                g_snap.isNetworkError = (r.httpCode == 0) || g_authFailedOffline;
+                g_snap.isNetworkError = r.isNetworkError || (r.httpCode == 0 && r.error != "HTTP client shutting down" &&
+                                                             r.error != "HTTP response exceeded size limit") || g_authFailedOffline;
                 if (g_snap.isNetworkError) {
                     g_snap.errorMessage = "No internet connection. Please connect to load AR Typing passages.";
                 } else {

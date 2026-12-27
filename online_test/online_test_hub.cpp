@@ -115,11 +115,15 @@ struct HubState {
     std::vector<OnlineTest::RoomInfo> liveRooms;
     std::vector<size_t> shownRoomIdx;  // reusable scratch index list (avoids per-frame RoomInfo copies)
     bool lobbyLoading = false;
+    bool lobbyHasError = false;
+    bool lobbyIsNetError = false;
+    std::string lobbyErrorMsg;
     bool joinLoading = false;
     bool skipNextLeaveRefresh = false;
     float lobbyRefreshT = 0.f;
     std::string toast;
     float toastT = 0.f;
+    bool toastIsError = false;
 
     // Join-by-name modal for published Live Tests (creator does not participate)
     bool nameModalOpen = false;
@@ -134,7 +138,8 @@ struct HubState {
 };
 
 static HubState& S() { static HubState s; return s; }
-static void toastMsg(const std::string& m) { S().toast = m; S().toastT = 2.6f; }
+static void toastMsg(const std::string& m) { S().toast = m; S().toastT = 2.6f; S().toastIsError = false; }
+static void toastErr(const std::string& m) { S().toast = m; S().toastT = 3.8f; S().toastIsError = true; }
 static void submitNameModal();
 
 // ---- Embedded Font & Typing-Race Glass Rendering Helpers ----
@@ -485,8 +490,15 @@ static void refreshLobby(bool quiet = false) {
     AnywhereOnlineTest::fetchLiveRooms([quiet](bool ok, const std::vector<OnlineTest::RoomInfo>& list, const std::string& err) {
         S().lobbyLoading = false;
         if (!ok) {
-            if (!quiet && !err.empty()) toastMsg(err);
+            if (err == "Request superseded") return;
+            S().lobbyHasError = true;
+            S().lobbyErrorMsg = err;
+            S().lobbyIsNetError = (err.find("No internet") != std::string::npos || err.find("no internet") != std::string::npos);
+            if (!quiet && !err.empty()) toastErr(err);
         } else {
+            S().lobbyHasError = false;
+            S().lobbyIsNetError = false;
+            S().lobbyErrorMsg.clear();
             S().liveRooms = list;
         }
     });
@@ -679,7 +691,7 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
             s.joinLoading = true;
             AnywhereOnlineTest::openLiveAnalysis(rc.roomId, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
                 S().joinLoading = false;
-                if (!ok) { toastMsg(err); return; }
+                if (!ok) { toastErr(err); return; }
                 openRoomConsole();
             });
             return;
@@ -709,7 +721,7 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
         s.joinLoading = true;
         AnywhereOnlineTest::openRoomForReview(rc.roomId, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
             S().joinLoading = false;
-            if (!ok) { toastMsg(err); return; }
+            if (!ok) { toastErr(err); return; }
             openRoomConsole();
             const auto& ast = AnywhereOnlineTest::state();
             OnlineTest::RoomScreen::updateState(ast.room, ast.candidates, ast.myParticipantId,
@@ -735,7 +747,7 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
     // Every room is open — join directly, no PIN / password gate.
     AnywhereOnlineTest::joinRoomById(rc.roomId, nm, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
         S().joinLoading = false;
-        if (!ok) { toastMsg(err); return; }
+        if (!ok) { toastErr(err); return; }
         openRoomConsole();
         const auto& ast = AnywhereOnlineTest::state();
         if (ast.nameAdjusted && !ast.nameAdjustedMsg.empty()) {
@@ -778,7 +790,7 @@ static void submitNameModal() {
     AnywhereOnlineTest::joinRoomById(st.pendingNameRoom.roomId, nm,
                                      [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
         S().joinLoading = false;
-        if (!ok) { toastMsg(err); return; }
+        if (!ok) { toastErr(err); return; }
         S().nameModalOpen = false;
         if (S().win) SDL_StopTextInput(S().win);
         // A published Live Test is already Running: the exam launches automatically
@@ -1178,6 +1190,19 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
     }
 
     float contentTop = y + 40.f;
+    if (!shown.empty() && st.lobbyHasError && st.lobbyIsNetError) {
+        float bh = 36.f;
+        boxRR(g, x, contentTop, w, bh, 11.f, 1.2f, withA(RED, 195), rgb(0x3B1118, 225));
+        float rbW = 76.f, rbH = 26.f;
+        SDL_FRect rb{x + w - rbW - 6.f, contentTop + (bh - rbH) * 0.5f, rbW, rbH};
+        bool rh = ptIn(rb, g.mx, g.my);
+        fillRR(g, rb.x, rb.y, rb.w, rb.h, 8.f, rh ? rgb(0x3B82F6) : rgb(0x2563EB));
+        drawC(g, "Retry", rb, BOLD, 10.5f, PUREW);
+        addHit(g, rb, [] { refreshLobby(false); });
+        drawT(g, clipT(g, "No internet connection — showing saved list", SEMI, 11.5f, std::max(40.f, rb.x - x - 20.f)),
+              x + 14.f, contentTop + (bh - fh(g, SEMI, 11.5f)) * 0.5f, SEMI, 11.5f, rgb(0xFFD2D7));
+        contentTop += bh + 10.f;
+    }
     SDL_FRect vp{x, contentTop, w, std::max(80.f, y + h - contentTop)};
     g.scrollY = std::clamp(g.scrollY, 0.f, std::max(0.f, g.contentH - vp.h));
     clipR(g, vp);
@@ -1185,7 +1210,41 @@ static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h,
     g.hitClip = vp;
 
     float origin = vp.y - g.scrollY;
-    if (shown.empty()) {
+    if (shown.empty() && st.lobbyHasError) {
+        bool big = wide;
+        float cw2 = big ? std::min(560.f, vp.w - 32.f) : vp.w - 24.f;
+        float ch2 = big ? 248.f : 212.f;
+        float cx2 = vp.x + (vp.w - cw2) * 0.5f;
+        float cy2 = vp.y + std::max(0.f, (vp.h - ch2) * 0.42f);
+
+        radialGlow(g, cx2 + cw2 * 0.5f, cy2 + ch2 * 0.40f, cw2 * 0.48f, withA(RED, 28));
+        shadowRR(g, cx2, cy2, cw2, ch2, 18.f, 8.f, 18.f, BLACK, 0.34f);
+        gradG(g, cx2, cy2, cw2, ch2, 18.f, rgb(0x1E1522), rgb(0x101320));
+        strokeRR(g, cx2, cy2, cw2, ch2, 18.f, 1.35f, withA(RED, 165));
+        hGrad(g, cx2 + 24.f, cy2 + 1.5f, cw2 - 48.f, 1.3f, withA(RED, 180), withA(RED, 0));
+
+        float icx = cx2 + cw2 * 0.5f, icy = cy2 + (big ? 58.f : 48.f);
+        float ib = big ? 50.f : 42.f;
+        gradG(g, icx - ib * 0.5f, icy - ib * 0.5f, ib, ib, ib * 0.30f, rgb(0xF76874), rgb(0xC92A38));
+        iconG(g, OnlineTest::Gfx::IC_X, icx, icy, big ? 24.f : 20.f, PUREW, 1.f, 2.8f);
+
+        const char* et = st.lobbyIsNetError ? "NO INTERNET CONNECTION" : "COULDN'T LOAD TESTS";
+        std::string es = st.lobbyIsNetError ? "Check your internet connection and try again."
+                                            : (st.lobbyErrorMsg.empty() ? "Please try again." : st.lobbyErrorMsg);
+        drawC(g, clipT(g, et, BOLD, big ? 17.f : 14.5f, cw2 - 28.f),
+              SDL_FRect{cx2 + 14.f, cy2 + (big ? 102.f : 84.f), cw2 - 28.f, 26.f}, BOLD, big ? 17.f : 14.5f, rgb(0xFF9EA7));
+        drawC(g, clipT(g, es, MED, big ? 12.5f : 11.f, cw2 - 32.f),
+              SDL_FRect{cx2 + 16.f, cy2 + (big ? 132.f : 110.f), cw2 - 32.f, 22.f}, MED, big ? 12.5f : 11.f, GREY);
+
+        float rbW = 148.f, rbH = 40.f;
+        SDL_FRect rb{cx2 + (cw2 - rbW) * 0.5f, cy2 + (big ? 172.f : 148.f), rbW, rbH};
+        bool rh = ptIn(rb, g.mx, g.my);
+        float ra = animTo(g, "cta.retry", rh ? 1.f : 0.f, 14.f);
+        fillRR(g, rb.x, rb.y, rb.w, rb.h, 12.f, blendC(rgb(0x2E76E8), PUREW, 0.12f * ra));
+        labelIconG(g, rb, "Retry", BOLD, 13.f, PUREW, OnlineTest::Gfx::IC_REFRESH, 15.f, false);
+        addHit(g, rb, [] { refreshLobby(false); });
+        g.contentH = vp.h;
+    } else if (shown.empty()) {
         bool big = wide;
         float cw2 = big ? std::min(600.f, vp.w - 40.f) : vp.w - 24.f;
         float ch2 = big ? 262.f : 206.f;
@@ -1583,6 +1642,10 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
     st.viewingRemoteReview = false;
     st.nameModalOpen = false;
     st.joinLoading = false;
+    st.lobbyHasError = false;
+    st.lobbyIsNetError = false;
+    st.lobbyErrorMsg.clear();
+    st.toastIsError = false;
     st.lobbyRefreshT = 0.f;
     st.mainGfx.scrollY = 0.f;
     st.mainGfx.tAnim = 0.f;
@@ -1632,6 +1695,10 @@ void close() {
     st.viewingRemoteReview = false;
     st.nameModalOpen = false;
     st.joinLoading = false;
+    st.lobbyHasError = false;
+    st.lobbyIsNetError = false;
+    st.lobbyErrorMsg.clear();
+    st.toastIsError = false;
     st.liveRooms.clear();
     st.shownRoomIdx.clear();
     st.mainGfx.anim.clear();
@@ -1886,7 +1953,8 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
         std::string msg = clipT(g, st.toast, SEMI, 12.f, maxTw - 28.f);
         float tws = std::min(maxTw, tw(g, msg, SEMI, 12.f) + 28.f);
         float tx = (g.W - tws) * 0.5f, ty = g.H - 52.f;
-        boxRR(g, tx, ty, tws, 32.f, 16.f, 1.f, CYAN, rgb(0x131B2E), ta);
+        Color tc = st.toastIsError ? RED : CYAN;
+        boxRR(g, tx, ty, tws, 32.f, 16.f, st.toastIsError ? 1.2f : 1.f, tc, st.toastIsError ? rgb(0x2A1016) : rgb(0x131B2E), ta);
         drawC(g, msg, SDL_FRect{tx, ty, tws, 32.f}, SEMI, 12.f, PUREW, ta);
     }
 

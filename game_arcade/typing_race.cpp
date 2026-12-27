@@ -1138,12 +1138,13 @@ public:
     bool poll(NetEvent& e) { std::lock_guard<std::mutex> l(m_); if (evq_.empty()) return false; e = std::move(evq_.front()); evq_.pop_front(); return true; }
     int state() const { return state_; }
     bool offline() const { return offline_; }
+    void retryNow() { retryNow_.store(true, std::memory_order_release); }
     std::string status() { std::lock_guard<std::mutex> l(m_); return status_; }
     void setToken(uint64_t t) { token_ = t; }
 
 private:
     struct Link { sock_t fd = SOCK_BAD; void* ssl = nullptr; MiniTls* mini = nullptr; bool ws = false; std::vector<uint8_t> wsIn, wire; };
-    std::thread th_; std::atomic<bool> running_{false}, want_{false}; std::atomic<int> state_{NS_IDLE}; std::atomic<uint64_t> token_{0};
+    std::thread th_; std::atomic<bool> running_{false}, want_{false}, retryNow_{false}; std::atomic<int> state_{NS_IDLE}; std::atomic<uint64_t> token_{0};
     std::mutex m_; std::condition_variable cv_; std::deque<NetEvent> evq_; std::vector<uint8_t> outq_; std::string host_, name_, status_; int port_ = DEFAULT_PORT;
     TlsApi tls_; std::mt19937 rng_{std::random_device{}()}; std::atomic<bool> offline_{false}, netFail_{false};
 
@@ -1236,14 +1237,14 @@ private:
         double tmo = ep.scheme ? 75.0 : 5.0;  // free hosts need up to ~1 minute to wake up
         if (ep.scheme == 2) setStatus("Connecting securely (server may be waking up, ~1 min)...");
         else if (ep.scheme == 1) setStatus("Connecting (WebSocket)...");
-        l.fd = tcpConnect(ep.host, ep.port, 15.0, err); if (l.fd == SOCK_BAD) return false;
+        l.fd = tcpConnect(ep.host, ep.port, 6.0, err); if (l.fd == SOCK_BAD) return false;
         if (ep.scheme == 2) {
             std::string miniErr = "disabled";
             if (!getenv("TM_NO_MINITLS")) {  // built-in TLS 1.2 first (works everywhere, incl. Android)
                 l.mini = new MiniTls(); if (l.mini->handshake(l.fd, ep.host, want_, miniErr)) goto tlsDone;
                 delete l.mini; l.mini = nullptr; sockClose(l.fd); l.fd = SOCK_BAD;
                 if (!want_) { err = "Canceled"; return false; }
-                l.fd = tcpConnect(ep.host, ep.port, 15.0, err); if (l.fd == SOCK_BAD) return false;
+                l.fd = tcpConnect(ep.host, ep.port, 6.0, err); if (l.fd == SOCK_BAD) return false;
             }
             if (!want_) { closeLink(l); err = "Canceled"; return false; }
             if (!tls_.init()) { err = "TLS failed (" + miniErr + ")"; closeLink(l); return false; }
@@ -1289,6 +1290,7 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(15)); continue;  // plain sleep: condition_variable::wait_for needs API 30+ on Android
             }
             if (l.fd == SOCK_BAD) {
+                if (retryNow_.exchange(false, std::memory_order_acq_rel)) nextTry = 0.0;
                 double t = nowSec(); if (t < nextTry) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
                 state_ = ever ? NS_RECONNECTING : NS_CONNECTING;
                 Endpoint ep; { std::lock_guard<std::mutex> g(m_); ep = parseEndpoint(host_, port_); }
@@ -2422,6 +2424,7 @@ struct RaceView {
     uint64_t startAtMs = 0, forcedEndMs = 0; double limitSec = 90, endedAt = 0; int mySlot = 255, lastCount = 99; RacerView r[4];
     struct Un { uint32_t seq; char c; }; std::deque<Un> unacked; uint32_t seq = 0, idx = 0, lcorrect = 0, lwrong = 0;
     float wrongFlash = 0, pulse = 0, scroll = 0, dispWpm = 0, dispAcc = 100, nitroFlash = 0; int streak = 0, best = 0, lastPlace = 0; std::vector<float> charX; RaceEndInfo end;
+    bool autoNitro = false; float autoNitroTimer = 0.f, autoNitroPopupCd = 0.f, fastCharInt = 0.32f, slowCharInt = 0.38f, liveBurstWpm = 0.f; double lastHitSec = 0.0; int autoHits = 0;
     struct Pop { std::string s; float t = 0, x = 0; Col c; }; Pop pops[6]; int popN = 0;
 };
 struct Bot { bool on = false; float wpm = 40, acc = 0.95f; int style = 0; double due = 0, nextNitro = 0; uint32_t seq = 0, rng = 1; };
@@ -2808,7 +2811,7 @@ private:
             fx.draw(g, cam);
         }
         g.setClip(nullptr); drawPalmsTop(g, cam, tt, aw);
-        if (useView) { bool myN = view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_NITRO);
+        if (useView) { bool myN = view.mySlot < 4 && ((view.r[view.mySlot].snap.flags & SF_NITRO) || view.autoNitro);
             if (myN || view.nitroFlash > 0) { Col nc, nc2; nitroCols(view.r[view.mySlot < 4 ? view.mySlot : 0].nitroCol, raceT, nc, nc2); for (int i = 0; i < 24; i++) { float x = std::fmod(i * 131.f - raceT * 1500.f + 20000.f, aw + 300) - 150, y = 10 + std::fmod(i * 53.f, 390.f); g.hgrad(x, y, 120 + (i % 5) * 30.f, 2, rgba(255, 255, 255, 0), rgba(255, 255, 255, 100)); } g.hgrad(0, 0, 150, ah, withA(nc2, 90), withA(nc2, 0)); g.hgrad(aw - 150, 0, 150, ah, withA(nc2, 0), withA(nc2, 90)); } }
         g.hgrad(0, 0, 70, ah, rgba(0, 0, 0, 70), rgba(0, 0, 0, 0)); g.hgrad(aw - 70, 0, 70, ah, rgba(0, 0, 0, 0), rgba(0, 0, 0, 70)); g.vgrad(0, 0, aw, 40, rgba(0, 0, 0, 60), rgba(0, 0, 0, 0));
         g.setViewport( nullptr);
@@ -2823,8 +2826,20 @@ private:
         case HM_IDLE: drawHero(sx, sy, sw, sh); break;
         case HM_GARAGE: drawGarage(sx, sy, sw, sh); break;
         case HM_HISTORY: drawHistory(sx, sy, sw, sh); break;
-        case HM_CONNECT: { float cx = sx + sw / 2, cy = sy + sh / 2; bool off = net.offline(); if (!off) g.arc(cx, cy - 20, 36, 7, T * 5, T * 5 + 4.2f, withA(C_CYAN, 40), C_CYAN); else g.circle(cx, cy - 20, 10, C_RED);
-            g.text(cx, cy + 34, off ? "No internet connection" : "Connecting...", 3.0f, off ? C_RED : C_WHITE, 1, true); if (btn("Cancel", cx - 80, cy + 90, 160, 46, C_RED, true, 2.0f)) { pending = PA_NONE; hm = HM_IDLE; } break; }
+        case HM_CONNECT: {
+            float cx = sx + sw / 2, cy = sy + sh / 2; bool off = net.offline();
+            if (!off) g.arc(cx, cy - 28, 36, 7, T * 5, T * 5 + 4.2f, withA(C_CYAN, 40), C_CYAN);
+            else { g.glow(cx, cy - 28, 52, withA(C_RED, 70)); g.circle(cx, cy - 28, 28, rgba(120, 24, 34, 230)); g.arc(cx, cy - 28, 28, 2.5f, 0, 6.283f, C_RED, C_RED); g.thickLine(cx - 10, cy - 38, cx + 10, cy - 18, 4.f, C_WHITE); g.thickLine(cx + 10, cy - 38, cx - 10, cy - 18, 4.f, C_WHITE); }
+            g.text(cx, cy + 20, off ? "No internet connection" : "Connecting...", 3.0f, off ? C_RED : C_WHITE, 1, true);
+            if (off) {
+                g.text(cx, cy + 60, "Check your internet connection and try again.", 1.8f, C_GREY, 1);
+                if (btn("Retry", cx - 166, cy + 100, 154, 46, C_BLUE, true, 2.0f)) { net.retryNow(); toast("Retrying connection..."); }
+                if (btn("Cancel", cx + 12, cy + 100, 154, 46, C_RED, true, 2.0f)) { pending = PA_NONE; hm = HM_IDLE; }
+            } else {
+                if (btn("Cancel", cx - 80, cy + 90, 160, 46, C_RED, true, 2.0f)) { pending = PA_NONE; hm = HM_IDLE; }
+            }
+            break;
+        }
         case HM_RESULT: drawResultStage(sx, sy, sw, sh); break;
         default: break;
         }
@@ -3030,15 +3045,30 @@ private:
         dial(ax, cy, r, wpm, 150, 120, 50, wpm + std::sin(raceT * 30) * (wpm > 5 ? 0.7f : 0.f)); dial(bx2, cy, r, acc, 100, 101, 50, acc);
         snprintf(b, sizeof(b), "%.0f", wpm); g.text(ax, cy + r + 18, alive ? b : "-", 3.2f, C_WHITE, 1, true); g.text(ax, cy + r + 52, "WPM", 1.4f, C_CYAN, 1);
         snprintf(b, sizeof(b), "%.0f%%", acc); g.text(bx2, cy + r + 18, alive ? b : "-", 3.2f, C_WHITE, 1, true); g.text(bx2, cy + r + 52, "ACCURACY", 1.4f, C_CYAN, 1);
-        // nitro: shows up periodically (no charging) as a floating pill above the text card
-        if (alive) { const RacerSnap& s = view.r[view.mySlot].snap; if (s.nitro > 0 && !(s.flags & SF_NITRO)) { Col nc, nc2; nitroCols(view.r[view.mySlot].nitroCol, raceT, nc, nc2); float pw = 330, px = tx0 + tw / 2 - pw / 2, py = y0 - 52, pul = 0.6f + 0.4f * std::sin(T * 8);
-                g.glow(px + pw / 2, py + 22, pw * 0.5f, withA(nc2, (int)(90 * pul))); panel(px, py, pw, 44, 22, Col{20, 40, 90, 235}); g.rrectLine(px, py, pw, 44, 22, withA(nc2, 230)); g.tri(px + 22, py + 8, px + 22, py + 36, px + 44, py + 22, mixc(nc, C_WHITE, 0.6f), mixc(nc, C_WHITE, 0.6f), nc2); g.glow(px + 28, py + 22, 18, withA(nc2, 140));
-                g.text(px + 58, py + 7, "NITRO READY", 1.9f, C_WHITE, 0, true); g.text(px + 58, py + 27, "press TAB or tap", 1.2f, C_GREY, 0); g.rrect(px + pw - 98, py + 17, 80, 10, 5, rgba(255, 255, 255, 36)); g.rrectG(px + pw - 98, py + 17, std::max(8.f, 80.f * s.nitro / 100.f), 10, 5, nc, nc2);
-                if (inRectA(px, py, pw, 44) && clicked && !uiBlocked) { clicked = false; doNitro(); } } }
+        // Auto-nitro status pill: activates automatically when typing fast or increasing speed (no TAB needed).
+        if (alive) {
+            const RacerSnap& s = view.r[view.mySlot].snap;
+            bool nitOn = (s.flags & SF_NITRO) || view.autoNitro;
+            if (nitOn) {
+                Col nc, nc2; nitroCols(view.r[view.mySlot].nitroCol, raceT, nc, nc2);
+                float pw = 290, px = tx0 + tw / 2 - pw / 2, py = y0 - 52, pul = 0.6f + 0.4f * std::sin(T * 10);
+                g.glow(px + pw / 2, py + 22, pw * 0.55f, withA(nc2, (int)(110 * pul)));
+                panel(px, py, pw, 42, 21, Col{20, 40, 90, 235});
+                g.rrectLine(px, py, pw, 42, 21, withA(nc2, 235));
+                g.tri(px + 20, py + 8, px + 20, py + 34, px + 40, py + 21, mixc(nc, C_WHITE, 0.6f), mixc(nc, C_WHITE, 0.6f), nc2);
+                g.glow(px + 26, py + 21, 18, withA(nc2, 150));
+                g.text(px + 52, py + 7, "NITRO BOOST", 1.85f, C_WHITE, 0, true);
+                g.text(px + 52, py + 26, "AUTO SPEED FX", 1.15f, nc, 0);
+                float bar = clampv(view.autoNitroTimer / 1.6f, 0.f, 1.f);
+                if (s.flags & SF_NITRO) bar = 1.f;
+                g.rrect(px + pw - 92, py + 16, 76, 10, 5, rgba(255, 255, 255, 36));
+                g.rrectG(px + pw - 92, py + 16, std::max(8.f, 76.f * bar), 10, 5, nc, nc2);
+            }
+        }
         setContent(); (void)clock;
     }
     void drawRace() {
-        double clock = raceClock(); bool myN = view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_NITRO); float cam = camX + (myN ? std::sin(raceT * 70) * 1.6f : 0.f);
+        double clock = raceClock(); bool myN = view.mySlot < 4 && ((view.r[view.mySlot].snap.flags & SF_NITRO) || view.autoNitro); float cam = camX + (myN ? std::sin(raceT * 70) * 1.6f : 0.f);
         g.setViewport( nullptr); drawLaneScene(0, 0, gW, RV_H, cam, true); setContent(); drawTopHud(clock); drawDock(clock);
         if (clock < 1.0) { float a = 1.f; char c[8] = ""; if (clock < -3) { snprintf(c, sizeof(c), "READY"); a = 0.9f; } else if (clock < 0) { snprintf(c, sizeof(c), "%d", (int)std::ceil(-clock)); } else { snprintf(c, sizeof(c), "GO!"); a = 1.f - (float)clock; }
             float ph = clock < -3 ? 0.f : (float)(-clock - std::floor(-clock));
@@ -3086,8 +3116,32 @@ private:
     void popup(const std::string& s, Col c) { RaceView::Pop& p = view.pops[view.popN++ % 6]; p.s = s; p.t = 1.4f; p.c = c; p.x = 220 + frand01(rngState) * 840; }
     void typeChar(char c) {
         if (view.idx >= view.text.size()) return; view.seq++; view.unacked.push_back({view.seq, c}); if (view.unacked.size() > 512) view.unacked.pop_front();
-        if (view.text[view.idx] == c) { view.idx++; view.lcorrect++; view.pulse = 1; audio.play(SFX_TYPE); view.streak++; view.best = std::max(view.best, view.streak);
-            if (view.streak == 10 || view.streak == 25 || view.streak == 50 || view.streak == 100) { popup("COMBO x" + std::to_string(view.streak) + "!", C_GOLD); audio.play(SFX_POS); } }
+        if (view.text[view.idx] == c) {
+            view.idx++; view.lcorrect++; view.pulse = 1; audio.play(SFX_TYPE); view.streak++; view.best = std::max(view.best, view.streak);
+            double tNow = nowSec();
+            if (view.lastHitSec > 0.0) {
+                double d = tNow - view.lastHitSec;
+                if (d >= 0.025 && d < 2.2) {
+                    view.fastCharInt = view.fastCharInt * 0.65f + (float)d * 0.35f;
+                    view.slowCharInt = view.slowCharInt * 0.92f + (float)d * 0.08f;
+                } else if (d >= 2.2) {
+                    view.fastCharInt = 0.40f;
+                }
+            }
+            view.lastHitSec = tNow;
+            view.autoHits++;
+            view.liveBurstWpm = clampv(12.f / std::max(0.05f, view.fastCharInt), 0.f, 220.f);
+            float baseWpm = clampv(12.f / std::max(0.05f, view.slowCharInt), 0.f, 220.f);
+            bool fastBurst = (view.autoHits >= 5 && view.streak >= 4 && view.liveBurstWpm >= 45.f);
+            bool speedingUp = (view.autoHits >= 8 && view.streak >= 4 && view.liveBurstWpm >= 22.f &&
+                               view.liveBurstWpm >= baseWpm * 1.15f);
+            if (fastBurst || speedingUp) {
+                view.autoNitro = true;
+                view.autoNitroTimer = 1.6f;
+                doNitro();
+            }
+            if (view.streak == 10 || view.streak == 25 || view.streak == 50 || view.streak == 100) { popup("COMBO x" + std::to_string(view.streak) + "!", C_GOLD); audio.play(SFX_POS); }
+        }
         else { view.lwrong++; view.wrongFlash = 1; view.streak = 0; audio.play(SFX_ERROR); }
         if (view.practice) core.onChar(0, view.seq, c, nowSec()); else { Writer w; w.u32(view.seq); w.u8((uint8_t)c); net.send(C_TYPE, w); }
     }
@@ -3112,18 +3166,25 @@ private:
         raceT += dt; double clock = raceClock(); if (view.practice) practiceStep(clock);
         if (clock < 0) { int n = clock < -3 ? 4 : (int)std::ceil(-clock); if (n != view.lastCount) { view.lastCount = n; if (n <= 3) audio.play(SFX_BEEP); } }
         if (clock >= 0 && !view.goPlayed) { view.goPlayed = true; audio.play(SFX_GO); }
-        view.wrongFlash = std::max(0.f, view.wrongFlash - dt * 4); view.pulse = std::max(0.f, view.pulse - dt * 6); for (auto& p : view.pops) p.t = std::max(0.f, p.t - dt);
+        view.wrongFlash = std::max(0.f, view.wrongFlash - dt * 4); view.pulse = std::max(0.f, view.pulse - dt * 6); view.autoNitroPopupCd = std::max(0.f, view.autoNitroPopupCd - dt); for (auto& p : view.pops) p.t = std::max(0.f, p.t - dt);
         bool canType = view.mySlot < 4 && clock >= 0 && !view.haveEnd && !confirmLeave && view.idx < view.text.size();
-        if (shotDir && canType) { for (int q = 0; q < 3 && view.idx < view.text.size(); q++) typeChar(view.text[view.idx]); if (view.r[view.mySlot].snap.nitro > 0) doNitro(); }
-        if (canType) { for (unsigned char ch : typed) if (ch >= 32 && ch <= 126) typeChar((char)ch); if (kTab) doNitro(); }
+        if (shotDir && canType) { for (int q = 0; q < 3 && view.idx < view.text.size(); q++) typeChar(view.text[view.idx]); }
+        if (canType) { for (unsigned char ch : typed) if (ch >= 32 && ch <= 126) typeChar((char)ch); }
+        if (view.autoNitro) {
+            view.autoNitroTimer -= dt;
+            if (view.autoNitroTimer <= 0.f || !canType || (view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_FINISHED))) {
+                view.autoNitro = false;
+                view.autoNitroTimer = 0.f;
+            }
+        }
         if (kEsc) confirmLeave = !confirmLeave;
         float mySpeed = 0; int leader = 0; float lead = -1; const float k = 1.f - std::exp(-dt * 8.f);
         for (int i = 0; i < 4; i++) {
             RacerView& r = view.r[i]; if (!r.active) continue; float tgt = r.target;
             if (i == view.mySlot) { float len = (float)std::max<size_t>(1, view.text.size()); float sc = r.snap.score100 / 100.f + ((float)view.idx - (float)r.snap.progress); tgt = (r.snap.flags & SF_FINISHED) ? 1.f : std::min(sc / len, 0.985f); }
-            float prev = r.disp; r.disp = smoothDamp(r.disp, tgt, r.vel, 0.24f, dt); if (r.disp < prev) { r.disp = prev; r.vel = std::max(0.f, r.vel); } r.disp = std::min(r.disp, 1.f); float sp = (r.disp - prev) * WORLD_LEN / std::max(dt, 0.001f); r.speed += (sp - r.speed) * 0.2f; (void)k; r.wheel += r.speed * dt / 36.f; bool nit = r.snap.flags & SF_NITRO;
+            float prev = r.disp; r.disp = smoothDamp(r.disp, tgt, r.vel, 0.24f, dt); if (r.disp < prev) { r.disp = prev; r.vel = std::max(0.f, r.vel); } r.disp = std::min(r.disp, 1.f); float sp = (r.disp - prev) * WORLD_LEN / std::max(dt, 0.001f); r.speed += (sp - r.speed) * 0.2f; (void)k; r.wheel += r.speed * dt / 36.f; bool nit = (r.snap.flags & SF_NITRO) || (i == view.mySlot && view.autoNitro);
             r.flame += ((nit ? 1.f + 0.25f * std::sin(raceT * 45 + i) : 0.f) - r.flame) * std::min(1.f, dt * 14);
-            if (nit && !r.nitroSeen && i == view.mySlot) { audio.play(SFX_NITRO); view.nitroFlash = 1; popup("NITRO!", kNitro[r.nitroCol].b); } r.nitroSeen = nit;
+            if (nit && !r.nitroSeen && i == view.mySlot && view.autoNitroPopupCd <= 0.f) { audio.play(SFX_NITRO); view.nitroFlash = 1; popup("NITRO!", kNitro[r.nitroCol].b); view.autoNitroPopupCd = 3.2f; } r.nitroSeen = nit;
             float cx = START_X + r.disp * WORLD_LEN, cy = laneY(i), L = kCars[r.car].L; r.emit += dt * r.speed * 0.16f;
             int emitted = 0;
             while (r.emit >= 1.f && emitted < 4) { r.emit -= 1.f; emitted++; float jx = frand01(rngState), jy = frand01(rngState); fx.emit(cx - L * 0.5f, cy + (jy - 0.5f) * 30, -30 - r.speed * 0.25f, (jy - 0.5f) * 60, 0.55f, 5 + 4 * jx, rgba(190, 160, 112, 170), 0); }
@@ -3133,7 +3194,7 @@ private:
             if (i == view.mySlot) mySpeed = r.speed; if (r.disp > lead) { lead = r.disp; leader = i; }
         }
         if (view.mySlot < 4) { int pl = view.r[view.mySlot].snap.place; if (view.lastPlace && pl && pl < view.lastPlace && clock > 1) audio.play(SFX_POS); if (pl) view.lastPlace = pl; }
-        float eng = view.mySlot < 4 ? clampv(mySpeed / 170.f, 0.f, 1.f) : 0.f; if (clock < 0 || view.haveEnd) eng = clock < 0 ? 0.12f : 0.f; shownEngine += (eng - shownEngine) * 0.12f; audio.engine = shownEngine; audio.nitroOn = view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_NITRO);
+        float eng = view.mySlot < 4 ? clampv(mySpeed / 170.f, 0.f, 1.f) : 0.f; if (clock < 0 || view.haveEnd) eng = clock < 0 ? 0.12f : 0.f; shownEngine += (eng - shownEngine) * 0.12f; audio.engine = shownEngine; audio.nitroOn = view.mySlot < 4 && ((view.r[view.mySlot].snap.flags & SF_NITRO) || view.autoNitro);
         int fs = view.mySlot < 4 ? view.mySlot : leader; float want = START_X + view.r[fs].disp * WORLD_LEN - 420.f; want = clampv(want, 0.f, std::max(0.f, FINISH_X + 260.f - gW)); camX = smoothDamp(camX, want, camVel, 0.34f, dt); view.nitroFlash = std::max(0.f, view.nitroFlash - dt * 2.2f);
         float wpm = view.mySlot < 4 ? view.r[view.mySlot].snap.wpm10 / 10.f : 0.f; view.dispWpm += (wpm - view.dispWpm) * (1.f - std::exp(-dt * 5.f)); float acc = view.mySlot < 4 ? view.r[view.mySlot].snap.acc10 / 10.f : 100.f; view.dispAcc += (acc - view.dispAcc) * (1.f - std::exp(-dt * 4.f));
         if (view.haveEnd && !view.recorded && T > view.endedAt + 1.4) showResults();
@@ -3149,6 +3210,7 @@ private:
     // ---------------------------------------------------------------- online control + network events
     void startOnline(Pending pa) {
         pending = pa; if (net.state() == NS_CONNECTED && welcomed) { runPending(); return; }
+        if (net.offline()) { toast("No internet connection"); net.retryNow(); }
         if (net.state() == NS_IDLE) { welcomed = false; net.connectTo(gServerHost, 443, cfg.name); } hm = HM_CONNECT;
     }
     void runPending() {
@@ -3189,7 +3251,7 @@ private:
         setContent();
         if (overlay) { g.setViewport(nullptr); g.rect(0, 0, gW, 720, rgba(2, 6, 16, 190)); setContent(); panel(400, 230, 480, 240); g.text(640, 258, "LEAVE THE RACE?", 3.2f, C_WHITE, 1, true); g.text(640, 304, view.practice ? "Your race will be abandoned." : "You will forfeit this race.", 2, C_GREY, 1);
             uiBlocked = false; if (btn("Resume", 430, 370, 190, 56, C_GREEN, true, 2.4f)) confirmLeave = false; if (btn("Leave", 660, 370, 190, 56, C_RED, true, 2.4f)) { confirmLeave = false; if (view.practice) { view.live = false; hm = HM_IDLE; } else leaveRoom(); goTo(SC_HOME); } }
-        if (net.state() == NS_RECONNECTING && (inRoom || screen == SC_RACE)) { g.rrect(390, 80, 500, 44, 12, rgba(120, 30, 30, 235)); g.arc(414, 102, 12, 3, T * 6, T * 6 + 4.f, rgba(255, 255, 255, 40), C_WHITE); g.text(640, 93, "Connection lost - reconnecting...", 2.0f, C_WHITE, 1); }
+        if (net.state() == NS_RECONNECTING && (inRoom || screen == SC_RACE)) { g.rrect(360, 80, 560, 44, 12, rgba(120, 30, 30, 235)); g.arc(386, 102, 12, 3, T * 6, T * 6 + 4.f, rgba(255, 255, 255, 40), C_WHITE); g.text(650, 93, net.offline() ? "No internet connection - reconnecting..." : "Connection lost - reconnecting...", 2.0f, C_WHITE, 1); }
         if (toastT > 0) { float a = std::min(1.f, toastT * 2.f); float w = std::min(1100.f, g.measure(toastText.c_str(), 2.1f) + 60); g.rrect(640 - w / 2, 670, w, 44, 14, rgba(8, 16, 40, (int)(235 * a))); g.rrectLine(640 - w / 2, 670, w, 44, 14, withA(C_CYAN, (int)(200 * a))); g.text(640, 682, toastText.c_str(), 2.1f, withA(C_WHITE, (int)(255 * a)), 1); }
         g.setViewport( nullptr); if (fade > 0.001f) g.rect(0, 0, gW, 720, withA(C_BG0, (int)(clampv(fade, 0.f, 1.f) * 255))); g.endFrame(T);
         syncTextInput();

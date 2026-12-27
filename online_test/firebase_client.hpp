@@ -25,6 +25,7 @@ struct Response {
     std::string error;
     std::string etag;
     bool notModified = false;
+    bool isNetworkError = false;
 };
 
 using Callback = std::function<void(const Response&)>;
@@ -40,6 +41,8 @@ void ensureAnonymousAuthAsync(std::function<void(bool ok, const std::string& uid
 bool ensureAnonymousAuthSync();
 bool authReady();
 bool usingRealFirebaseAuth();
+bool authIsNetworkError();
+bool clockSyncNetworkError();
 std::string authUid();
 std::string authToken();
 std::string authError();

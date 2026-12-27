@@ -1676,50 +1676,6 @@ std::string normLang(const std::string& v, const std::string& def = "en") {
     return def;
 }
 
-void writeHostPrefs(std::ostringstream& os, const char* prefix, const OnlineHostPrefs& hp) {
-    os << prefix << "saved=" << (hp.saved ? 1 : 0) << "\n"
-       << prefix << "lang=" << normLang(hp.language) << "\n"
-       << prefix << "dur=" << std::clamp(hp.durationMin, 1, 20) << "\n"
-       << prefix << "bs=" << (hp.useBackspace ? 1 : 0) << "\n"
-       << prefix << "hl_run=" << (hp.highlightRunning ? 1 : 0) << "\n"
-       << prefix << "hl_wrong=" << (hp.highlightWrong ? 1 : 0) << "\n"
-       << prefix << "col=" << (hp.colorCorrect ? 1 : 0) << "\n"
-       << prefix << "qual=" << (hp.qualifyEnabled ? 1 : 0) << "\n"
-       << prefix << "target_wpm=" << std::clamp(hp.targetWpm, 0, 200) << "\n"
-       << prefix << "s2=" << (hp.secondSessionEnabled ? 1 : 0) << "\n"
-       << prefix << "break_sec=" << std::clamp(hp.breakSec, 5, 600) << "\n"
-       << prefix << "lang2=" << normLang(hp.language2) << "\n"
-       << prefix << "dur2=" << std::clamp(hp.durationMin2, 1, 20) << "\n"
-       << prefix << "bs2=" << (hp.useBackspace2 ? 1 : 0) << "\n"
-       << prefix << "hl_run2=" << (hp.highlightRunning2 ? 1 : 0) << "\n"
-       << prefix << "hl_wrong2=" << (hp.highlightWrong2 ? 1 : 0) << "\n"
-       << prefix << "col2=" << (hp.colorCorrect2 ? 1 : 0) << "\n";
-}
-
-bool parseHostPrefKey(const std::string& k, const std::string& v, const char* prefix, OnlineHostPrefs& hp) {
-    const size_t plen = std::strlen(prefix);
-    if (k.compare(0, plen, prefix) != 0) return false;
-    std::string sub = k.substr(plen);
-    if (sub == "saved") hp.saved = parseBoolVal(v, hp.saved);
-    else if (sub == "lang") hp.language = normLang(v, hp.language);
-    else if (sub == "dur") hp.durationMin = parseIntVal(v, 1, 20, hp.durationMin);
-    else if (sub == "bs") hp.useBackspace = parseBoolVal(v, hp.useBackspace);
-    else if (sub == "hl_run") hp.highlightRunning = parseBoolVal(v, hp.highlightRunning);
-    else if (sub == "hl_wrong") hp.highlightWrong = parseBoolVal(v, hp.highlightWrong);
-    else if (sub == "col") hp.colorCorrect = parseBoolVal(v, hp.colorCorrect);
-    else if (sub == "qual") hp.qualifyEnabled = parseBoolVal(v, hp.qualifyEnabled);
-    else if (sub == "target_wpm") hp.targetWpm = parseIntVal(v, 0, 200, hp.targetWpm);
-    else if (sub == "s2") hp.secondSessionEnabled = parseBoolVal(v, hp.secondSessionEnabled);
-    else if (sub == "break_sec") hp.breakSec = parseIntVal(v, 5, 600, hp.breakSec);
-    else if (sub == "lang2") hp.language2 = normLang(v, hp.language2);
-    else if (sub == "dur2") hp.durationMin2 = parseIntVal(v, 1, 20, hp.durationMin2);
-    else if (sub == "bs2") hp.useBackspace2 = parseBoolVal(v, hp.useBackspace2);
-    else if (sub == "hl_run2") hp.highlightRunning2 = parseBoolVal(v, hp.highlightRunning2);
-    else if (sub == "hl_wrong2") hp.highlightWrong2 = parseBoolVal(v, hp.highlightWrong2);
-    else if (sub == "col2") hp.colorCorrect2 = parseBoolVal(v, hp.colorCorrect2);
-    return true;
-}
-
 std::string serializeState(const State& s) {
     std::ostringstream os;
     os << "version=1\n"
@@ -1781,8 +1737,6 @@ std::string serializeState(const State& s) {
         os << escStr(s.learnCheckedSets[i]);
     }
     os << "\n";
-    writeHostPrefs(os, "ol_room_", s.onlineRoom);
-    writeHostPrefs(os, "ol_live_", s.onlineLive);
     return os.str();
 }
 
@@ -1898,8 +1852,6 @@ void load() {
                 if (!item.empty()) g_prefs.learnCheckedSets.push_back(std::move(item));
             }
         }
-        else if (parseHostPrefKey(k, v, "ol_room_", g_prefs.onlineRoom)) {}
-        else if (parseHostPrefKey(k, v, "ol_live_", g_prefs.onlineLive)) {}
     }
 }
 

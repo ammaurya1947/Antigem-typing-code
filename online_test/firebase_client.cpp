@@ -82,6 +82,7 @@ std::string gAuthErr;
 int64_t     gTokenExpiryEpochSec = 0;
 bool        gAuthLoaded = false;
 bool        gUsingRealAuth = false;
+bool        gAuthNetErr = false;
 bool        gAuthInFlight = false;
 std::vector<AuthCb> gAuthWaiters;
 std::atomic<uint64_t> gUidVersion{0};
@@ -89,6 +90,23 @@ std::atomic<bool> gAuthReadyAtomic{false};
 
 std::atomic<int64_t> gServerOffsetMs{0};
 std::atomic<bool> gServerOffsetSynced{false};
+std::atomic<bool> gClockNetErr{false};
+
+bool isCurlNetworkError(CURLcode rc, long httpCode) {
+    if (httpCode != 0) return false;
+    switch (rc) {
+        case CURLE_COULDNT_RESOLVE_PROXY:
+        case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_COULDNT_CONNECT:
+        case CURLE_OPERATION_TIMEDOUT:
+        case CURLE_SEND_ERROR:
+        case CURLE_RECV_ERROR:
+        case CURLE_GOT_NOTHING:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct PendingResult {
     Callback cb;
@@ -741,9 +759,14 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r.httpCode);
     if (rc != CURLE_OK) {
         r.ok = false;
-        r.error = (rc == CURLE_WRITE_ERROR && r.body.size() >= kMaxHttpBodyBytes)
-                      ? "HTTP response exceeded size limit"
-                      : curl_easy_strerror(rc);
+        if (rc == CURLE_WRITE_ERROR && r.body.size() >= kMaxHttpBodyBytes) {
+            r.error = "HTTP response exceeded size limit";
+        } else if (isCurlNetworkError(rc, r.httpCode)) {
+            r.isNetworkError = true;
+            r.error = "No internet connection";
+        } else {
+            r.error = curl_easy_strerror(rc);
+        }
     } else if (r.httpCode == 304) {
         r.ok = true;
         r.notModified = true;
@@ -822,6 +845,7 @@ bool refreshOrSignUpSync(CURL* reusedCurl, const std::string& rejectedToken = {}
                     gUid = uid;
                     gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
                     gUsingRealAuth = true;
+                    gAuthNetErr = false;
                     gAuthErr.clear();
                     refreshEffectiveUidLocked();
                     fbCopy = gFallbackUid;
@@ -831,9 +855,10 @@ bool refreshOrSignUpSync(CURL* reusedCurl, const std::string& rejectedToken = {}
                 saveCachedAuthOutsideLock(cfg.projectId, fbCopy, uidCopy, refCopy);
                 return true;
             }
-        } else if (!curUid.empty() && (rr.httpCode == 0 || rr.httpCode == 429 || rr.httpCode >= 500)) {
-            // Do not silently switch Firebase UID mid-session on transient refresh failure.
+        } else if (rr.isNetworkError || (!curUid.empty() && (rr.httpCode == 0 || rr.httpCode == 429 || rr.httpCode >= 500))) {
+            // Do not silently switch Firebase UID mid-session or waste another timeout on sign-up when offline.
             std::lock_guard<std::mutex> lk(gAuthMtx);
+            gAuthNetErr = rr.isNetworkError;
             gAuthErr = rr.error.empty() ? "Token refresh temporarily unavailable" : rr.error;
             return false;
         }
@@ -861,6 +886,7 @@ bool refreshOrSignUpSync(CURL* reusedCurl, const std::string& rejectedToken = {}
                 gUid = uid;
                 gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
                 gUsingRealAuth = true;
+                gAuthNetErr = false;
                 gAuthErr.clear();
                 refreshEffectiveUidLocked();
                 fbCopy = gFallbackUid;
@@ -875,6 +901,7 @@ bool refreshOrSignUpSync(CURL* reusedCurl, const std::string& rejectedToken = {}
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
         gUsingRealAuth = false;
+        gAuthNetErr = rs.isNetworkError;
         gAuthErr = rs.error.empty() ? "Anonymous auth unavailable" : rs.error;
     }
     return false;
@@ -1182,6 +1209,15 @@ bool usingRealFirebaseAuth() {
     return gUsingRealAuth && !gIdToken.empty();
 }
 
+bool authIsNetworkError() {
+    std::lock_guard<std::mutex> lk(gAuthMtx);
+    return gAuthNetErr;
+}
+
+bool clockSyncNetworkError() {
+    return gClockNetErr.load(std::memory_order_acquire);
+}
+
 std::string authUid() {
     thread_local uint64_t tCachedVer = 0;
     thread_local std::string tCachedUid;
@@ -1269,6 +1305,7 @@ void syncServerTimeOffsetAsync(std::function<void(bool ok, int64_t offsetMs)> cb
         bool ok = false;
         int64_t off = gServerOffsetMs.load(std::memory_order_relaxed);
         if (r.ok) {
+            gClockNetErr.store(false, std::memory_order_release);
             int64_t srv = static_cast<int64_t>(jsonGetInt(r.body, "ts", 0));
             if (srv > 1000000000000LL) {
                 int64_t mid = t0 + (t1 - t0) / 2;
@@ -1277,6 +1314,8 @@ void syncServerTimeOffsetAsync(std::function<void(bool ok, int64_t offsetMs)> cb
                 gServerOffsetSynced.store(true, std::memory_order_release);
                 ok = true;
             }
+        } else {
+            gClockNetErr.store(r.isNetworkError, std::memory_order_release);
         }
         if (cb) enqueueMain([cb = std::move(cb), ok, off]() { cb(ok, off); }, false);
     }, false, "clockPing");

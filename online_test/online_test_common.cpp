@@ -1,5 +1,4 @@
 #include "online_test_common.hpp"
-#include "app_prefs.hpp"
 #include "review_page.hpp"
 #include "exam_typing.hpp"
 #include "firebase_client.hpp"
@@ -1487,6 +1486,7 @@ struct HCState {
     float openT = 0.f;
     std::string toast;
     float toastT = 0.f;
+    bool toastIsError = false;
     std::string createMode = "room";
     WrapCache wrap[3];           // 0/1 = config sessions, 2 = paste popup
 
@@ -1512,7 +1512,8 @@ struct HCState {
 };
 
 static HCState& HC() { static HCState s; return s; }
-static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f; }
+static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f; HC().toastIsError = false; }
+static void pushErrorToast(const std::string& m) { HC().toast = m; HC().toastT = 3.8f; HC().toastIsError = true; }
 
 // Heuristic: phones get the passage picker as a full-window overlay (so it reaches the very top
 // and uses the whole screen height); tablets / desktops keep the content-sized card in the config.
@@ -1708,8 +1709,12 @@ static void commitParaPopup() {
     if (!st.paraPopup) return;
     const bool hasSelection = paraPopupHasSelection(st);
     if (!hasSelection) {
-        pushToast(st.paraPopup == 1 ? "Paste or type a paragraph first"
-                                    : (st.paraPopup == 3 ? "Choose an AR passage first" : "Choose a passage first"));
+        if (st.paraPopup == 3 && ArTypingBank::state().hasError && ArTypingBank::state().isNetworkError) {
+            pushErrorToast("No internet connection. Please connect to load AR Typing passages.");
+        } else {
+            pushToast(st.paraPopup == 1 ? "Paste or type a paragraph first"
+                                        : (st.paraPopup == 3 ? "Choose an AR passage first" : "Choose a passage first"));
+        }
         return;
     }
     SessRef r = sref(st.cur);
@@ -1763,63 +1768,6 @@ static void handleBackspace() {
     if (std::string* p = focusedPassage()) TTS::Utils::popLastUtf8(*p);
 }
 
-static void saveHostPrefs(const HCState& st) {
-    if (!st.open) return;
-    const TestSettings& s = st.draft.settings;
-    const bool live = (s.roomMode == "live");
-    AppPrefs::update([&](AppPrefs::State& p) {
-        AppPrefs::OnlineHostPrefs& hp = live ? p.onlineLive : p.onlineRoom;
-        hp.saved = true;
-        hp.language = (s.language == "hi") ? "hi" : "en";
-        hp.durationMin = std::clamp(s.durationMin, 1, 20);
-        hp.useBackspace = s.useBackspace;
-        hp.highlightRunning = s.highlightRunning;
-        hp.highlightWrong = s.highlightWrong;
-        hp.colorCorrect = s.colorCorrect;
-        hp.qualifyEnabled = st.qualifyEnabled;
-        hp.targetWpm = std::clamp(s.targetWpm, 0, 200);
-        if (live) {
-            hp.secondSessionEnabled = s.secondSessionEnabled;
-            hp.breakSec = std::clamp(s.breakSec, 5, 600);
-            hp.language2 = (s.language2 == "hi") ? "hi" : "en";
-            hp.durationMin2 = std::clamp(s.durationMin2, 1, 20);
-            hp.useBackspace2 = s.useBackspace2;
-            hp.highlightRunning2 = s.highlightRunning2;
-            hp.highlightWrong2 = s.highlightWrong2;
-            hp.colorCorrect2 = s.colorCorrect2;
-        }
-    });
-}
-
-static void loadHostPrefsInto(HCState& st) {
-    const auto& pr = AppPrefs::get();
-    const bool live = (st.createMode == "live");
-    const AppPrefs::OnlineHostPrefs& hp = live ? pr.onlineLive : pr.onlineRoom;
-    if (!hp.saved) return;
-    TestSettings& s = st.draft.settings;
-    s.language = (hp.language == "hi") ? "hi" : "en";
-    s.durationMin = std::clamp(hp.durationMin, 1, 20);
-    s.useBackspace = hp.useBackspace;
-    s.highlightRunning = hp.highlightRunning;
-    s.highlightWrong = hp.highlightWrong;
-    s.colorCorrect = hp.colorCorrect;
-    s.colorWrong = hp.colorCorrect;
-    st.qualifyEnabled = hp.qualifyEnabled;
-    s.targetWpm = std::clamp(hp.targetWpm, 0, 200);
-    st.targetStr = std::to_string(s.targetWpm > 0 ? s.targetWpm : 30);
-    if (live) {
-        s.secondSessionEnabled = hp.secondSessionEnabled;
-        s.breakSec = std::clamp(hp.breakSec, 5, 600);
-        s.language2 = (hp.language2 == "hi") ? "hi" : "en";
-        s.durationMin2 = std::clamp(hp.durationMin2, 1, 20);
-        s.useBackspace2 = hp.useBackspace2;
-        s.highlightRunning2 = hp.highlightRunning2;
-        s.highlightWrong2 = hp.highlightWrong2;
-        s.colorCorrect2 = hp.colorCorrect2;
-        s.colorWrong2 = hp.colorCorrect2;
-    }
-}
-
 static void setLanguage(const std::string& lang) {
     HCState& st = HC();
     SessRef r = sref(st.cur);
@@ -1828,7 +1776,6 @@ static void setLanguage(const std::string& lang) {
     if (st.cur == 0) st.draft.settings.language = lang;
     if (!r.custom && !r.text.empty()) { r.text.clear(); r.topic.clear(); pushToast("Language changed - choose the passage again"); }
     if (st.paraPopup) { st.draftLang = lang; st.draftText.clear(); st.draftTopic.clear(); st.paraScrollY = 0.f; }
-    saveHostPrefs(st);
 }
 
 static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float ly, bool inside) {
@@ -1938,26 +1885,27 @@ static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float l
 }
 
 static bool g_arMode = false;
-}  // namespace
 
-void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int areaW, int areaH) {
-    HCState& st = HC();
-    st.ui.win = win;
-    st.ui.ren = ren;
-    st.hostName = hostName.empty() ? "Host" : hostName;
-    st.publishBusy = false;
+static void resetHostDraftDefaults(HCState& st) {
     st.scrollY = 0.f;
-    st.toastT = 0.f;
-    st.openT = 0.f;
     st.cur = 0;
     st.drop = 0;
     st.paraPopup = 0;
     releaseParaBlur(st);
     st.paraScrollY = 0.f;
-    st.draftLang.clear(); st.draftTopic.clear(); st.draftText.clear();
+    st.draftLang.clear();
+    st.draftTopic.clear();
+    st.draftText.clear();
     st.targetStr = "30";
     g_arMode = false;
-    for (auto& w : st.wrap) { w.h = 0; w.cachedText.clear(); w.cachedLang.clear(); w.cachedWords = 0; w.lines.clear(); }
+    st.focus = FOC_NONE;
+    for (auto& w : st.wrap) {
+        w.h = 0;
+        w.cachedText.clear();
+        w.cachedLang.clear();
+        w.cachedWords = 0;
+        w.lines.clear();
+    }
 
     st.draft = HostCreateDraft{};
     TestSettings& s = st.draft.settings;
@@ -1978,8 +1926,19 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
     s.passageIsCustom2 = true;
     s.language2 = "en";
     st.qualifyEnabled = false;
-    loadHostPrefsInto(st);
-    st.focus = FOC_NONE;
+}
+}  // namespace
+
+void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int areaW, int areaH) {
+    HCState& st = HC();
+    st.ui.win = win;
+    st.ui.ren = ren;
+    st.hostName = hostName.empty() ? "Host" : hostName;
+    st.publishBusy = false;
+    st.toastT = 0.f;
+    st.toastIsError = false;
+    st.openT = 0.f;
+    resetHostDraftDefaults(st);
     st.open = true;
 
     applyGeometry(st, areaW, areaH);
@@ -1989,18 +1948,13 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
 void close() {
     HCState& st = HC();
     if (!st.open) return;
-    saveHostPrefs(st);
     st.open = false;
-    st.drop = 0;
-    st.paraPopup = 0;
-    releaseParaBlur(st);
-    st.focus = FOC_NONE;
+    resetHostDraftDefaults(st);
     if (st.ui.win) SDL_StopTextInput(st.ui.win);
 }
 
 bool isOpen() { return HC().open; }
 void setCreateMode(const std::string& mode) {
-    if (HC().open) saveHostPrefs(HC());
     HC().createMode = (mode == "live") ? "live" : "room";
 }
 std::string createMode() { return HC().createMode; }
@@ -2036,7 +1990,7 @@ bool isArMode() { return g_arMode; }
 void setArMode(bool ar) { g_arMode = ar; }
 void setBackHandler(std::function<void()> fn) { HC().onBack = std::move(fn); }
 void setPublishHandler(std::function<void(const HostCreateDraft&)> fn) { HC().onPublish = std::move(fn); }
-void showExternalError(const std::string& msg) { HC().publishBusy = false; pushToast(msg); }
+void showExternalError(const std::string& msg) { HC().publishBusy = false; pushErrorToast(msg); }
 void setPublishedBusy(bool busy) { HC().publishBusy = busy; }
 
 void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int areaW, int areaH) {
@@ -2100,7 +2054,6 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
                         [v, isDur] {
                             if (isDur) sref(HC().cur).dur = v; else HC().draft.settings.breakSec = v;
                             HC().drop = 0;
-                            saveHostPrefs(HC());
                         }, cellW);
     }
 }
@@ -2395,10 +2348,12 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
                              ui::BOLD, 12.f, ui::rgb(0x1E3A8A));
             ui::drawCentered(U, "Loading from Firebase", SDL_FRect{arBox.x, visTop + 48.f, arBox.w, 18.f},
                              ui::REG, 10.5f, ui::rgb(0x64748B));
-        } else if (arSt.hasError && arList.empty()) {
+        } else if (arSt.hasError && (arSt.isNetworkError || arList.empty())) {
             ui::drawCentered(U, arSt.isNetworkError ? "No Internet Connection" : "Unable to Load AR Passages",
                              SDL_FRect{arBox.x, visTop + 24.f, arBox.w, 22.f}, ui::BOLD, 13.f, ui::rgb(0xB91C1C));
-            std::string subMsg = arSt.errorMessage.empty() ? "Check internet connection and retry." : arSt.errorMessage;
+            std::string subMsg = arSt.isNetworkError
+                ? "Connect to the internet to load AR Typing passages."
+                : (arSt.errorMessage.empty() ? "Check internet connection and retry." : arSt.errorMessage);
             ui::drawCentered(U, ui::clipToW(U, subMsg, ui::REG, 10.5f, arBox.w - 28.f),
                              SDL_FRect{arBox.x + 12.f, visTop + 50.f, arBox.w - 24.f, 20.f},
                              ui::REG, 10.5f, ui::rgb(0x64748B));
@@ -2466,7 +2421,8 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
         std::string msg = ui::clipToW(U, st.toast, ui::SEMI, 11.5f, iw - 40.f);
         float tw = ui::textW(U, msg, ui::SEMI, 11.5f) + 32.f;
         float tx = mx0 + (mw - tw) * 0.5f, ty = by - 40.f;
-        ui::box(U, tx, ty, tw, 30.f, 15.f, 1.f, ui::GOLD, ui::rgb(0x131B2E), ta);
+        ui::Color tc = st.toastIsError ? ui::RED : ui::GOLD;
+        ui::box(U, tx, ty, tw, 30.f, 15.f, 1.f, tc, st.toastIsError ? ui::rgb(0x2A1016) : ui::rgb(0x131B2E), ta);
         ui::drawCentered(U, msg, SDL_FRect{tx, ty, tw, 30.f}, ui::SEMI, 11.5f, ui::PUREW, ta);
     }
 }
@@ -2589,7 +2545,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                     s2.draft.settings.secondSessionEnabled = true;
                     s2.cur = 1;
                     setFocus(s2, FOC_NONE);
-                    saveHostPrefs(s2);
                 });
             } else {
                 // break-time dropdown between session 1 and session 2
@@ -2609,7 +2564,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                     float xcx = t2.x + t2.w - 2.f, xcy = t2.y + 2.f;
                     ui::fillRRect(U, xcx - 9.f, xcy - 9.f, 18.f, 18.f, 9.f, ui::rgb(0xB12A35));
                     ui::icon(U, Gfx::IC_X, xcx, xcy, 10.f, ui::PUREW, 1.f, 3.f);
-                    ui::addHit(U, SDL_FRect{xcx - 20.f, xcy - 20.f, 40.f, 40.f}, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; saveHostPrefs(HC()); });
+                    ui::addHit(U, SDL_FRect{xcx - 20.f, xcy - 20.f, 40.f, 40.f}, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; });
                 }
             }
         }
@@ -2709,7 +2664,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         ui::drawToggleSm(U, dt, x + w - 42.f, yy + (h - 18.f) * 0.5f, val, [] {
             HC().draft.settings.colorWrong = HC().draft.settings.colorCorrect;
             HC().draft.settings.colorWrong2 = HC().draft.settings.colorCorrect2;
-            saveHostPrefs(HC());
         });
     };
     auto stagger = [&](int idx, float y) {
@@ -2918,7 +2872,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 if (s2.draft.settings.targetWpm <= 0) { s2.targetStr = "30"; s2.draft.settings.targetWpm = 30; }
                 setFocus(s2, FOC_TARGET);
             } else if (s2.focus == FOC_TARGET) setFocus(s2, FOC_NONE);
-            saveHostPrefs(s2);
         });
         if (on) {
             SDL_FRect in{x + w - 16.f - inW, yy + (h - 40.f) * 0.5f, inW, 40.f};
@@ -3024,7 +2977,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             }
             out.settings.targetAccuracy = 0;
             if (!s.qualifyEnabled) out.settings.targetWpm = 0;
-            saveHostPrefs(s);
             s.publishBusy = true;
             if (s.onPublish) s.onPublish(out);
         });
@@ -3037,10 +2989,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         float tws = std::min(maxTw, ui::textW(U, msg, ui::SEMI, 11.5f) + 48.f);
         float tx = (W - tws) * 0.5f, ty = H - footH - 44.f + (1.f - ta) * 8.f;
         U.amul = ta;
+        ui::Color tc = st.toastIsError ? ui::RED : accent;
         ui::shadow(U, tx, ty, tws, 32.f, 16.f, 4.f, 12.f, ui::BLACK, 0.5f);
-        ui::fillRRect(U, tx, ty, tws, 32.f, 16.f, ui::rgb(0x131B2E));
-        ui::strokeRRect(U, tx, ty, tws, 32.f, 16.f, 1.2f, accent);
-        ui::icon(U, Gfx::IC_CHECK, tx + 18.f, ty + 16.f, 13.f, accent, 1.f, 2.6f);
+        ui::fillRRect(U, tx, ty, tws, 32.f, 16.f, st.toastIsError ? ui::rgb(0x2A1016) : ui::rgb(0x131B2E));
+        ui::strokeRRect(U, tx, ty, tws, 32.f, 16.f, 1.2f, tc);
+        ui::icon(U, st.toastIsError ? Gfx::IC_X : Gfx::IC_CHECK, tx + 18.f, ty + 16.f, 13.f, tc, 1.f, 2.6f);
         ui::drawText(U, msg, tx + 32.f, ty + (32.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f, ui::SEMI, 11.5f, ui::PUREW);
         U.amul = 1.f;
     }
@@ -3219,6 +3172,7 @@ struct EIState {
     float scrollY = 0.f, contentH = 0.f, vpH = 0.f;
     std::string toast;
     float toastT = 0.f;
+    bool toastIsError = false;
     float openT = 0.f;
     // wrapped instruction cache
     std::vector<std::vector<std::string>> instr;
@@ -3251,8 +3205,8 @@ static void tryStart() {
     EIState& st = EI();
     if (st.busy) return;
     std::string trimmed = trimNameStr(st.name);
-    if (trimmed.empty()) { st.toast = "Please enter your name"; st.toastT = 2.4f; st.nameFocus = true; return; }
-    if (!st.checked) { st.toast = "Tick the confirmation box to continue"; st.toastT = 2.4f; return; }
+    if (trimmed.empty()) { st.toast = "Please enter your name"; st.toastT = 2.4f; st.toastIsError = false; st.nameFocus = true; return; }
+    if (!st.checked) { st.toast = "Tick the confirmation box to continue"; st.toastT = 2.4f; st.toastIsError = false; return; }
     st.name = trimmed;
     st.busy = true;
     if (st.ops.onStart) st.ops.onStart(trimmed);
@@ -3403,7 +3357,8 @@ void setBusy(bool busy) { EI().busy = busy; }
 void showError(const std::string& msg) {
     EI().busy = false;
     EI().toast = msg;
-    EI().toastT = 3.2f;
+    EI().toastT = 3.8f;
+    EI().toastIsError = true;
 }
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
@@ -3835,10 +3790,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     if (st.toastT > 0.f && !st.toast.empty()) {
         float ta = std::min(1.f, st.toastT * 2.5f);
-        float tws = ui::textW(U, st.toast, ui::SEMI, 12.f) + 32.f;
+        float maxTw = std::max(80.f, W - 24.f);
+        std::string msg = ui::clipToW(U, st.toast, ui::SEMI, 12.f, maxTw - 32.f);
+        float tws = std::min(maxTw, ui::textW(U, msg, ui::SEMI, 12.f) + 32.f);
         float tx = (W - tws) * 0.5f, ty = H - 56.f;
-        ui::box(U, tx, ty, tws, 34.f, 17.f, 1.2f, ui::GOLD, ui::rgb(0x131B2E), ta);
-        ui::drawCentered(U, st.toast, SDL_FRect{tx, ty, tws, 34.f}, ui::SEMI, 12.f, ui::PUREW, ta);
+        ui::Color tc = st.toastIsError ? ui::RED : ui::GOLD;
+        ui::box(U, tx, ty, tws, 34.f, 17.f, 1.2f, tc, st.toastIsError ? ui::rgb(0x2A1016) : ui::rgb(0x131B2E), ta);
+        ui::drawCentered(U, msg, SDL_FRect{tx, ty, tws, 34.f}, ui::SEMI, 12.f, ui::PUREW, ta);
     }
     return st.open;
 }
@@ -4764,8 +4722,9 @@ static void drawWaitingRoom(RSState& st, float dt) {
             ui::drawText(U, ui::clipToW(U, msg, ui::BOLD, 10.5f, cw - 20.f), pad + 10.f, y + 8.f, ui::BOLD, 10.5f, ui::rgb(0xCAE0FE));
             y += 38.f;
         } else if (!st.statusBanner.empty()) {
-            ui::box(U, pad, y, cw, 30.f, 9.f, 1.f, ui::CYAN, ui::rgb(0x2C406E, 210));
-            ui::drawText(U, ui::clipToW(U, st.statusBanner, ui::SEMI, 10.5f, cw - 20.f), pad + 10.f, y + 8.f, ui::SEMI, 10.5f, ui::PUREW);
+            const bool netErr = (st.statusBanner.find("No internet") != std::string::npos || st.statusBanner.find("no internet") != std::string::npos);
+            ui::box(U, pad, y, cw, 30.f, 9.f, netErr ? 1.2f : 1.f, netErr ? ui::RED : ui::CYAN, netErr ? ui::rgb(0x450A0F, 225) : ui::rgb(0x2C406E, 210));
+            ui::drawText(U, ui::clipToW(U, st.statusBanner, netErr ? ui::BOLD : ui::SEMI, 10.5f, cw - 20.f), pad + 10.f, y + 8.f, netErr ? ui::BOLD : ui::SEMI, 10.5f, ui::PUREW);
             y += 38.f;
         }
         {   // compact details card
@@ -4997,8 +4956,9 @@ static void drawWaitingRoom(RSState& st, float dt) {
         ui::drawText(U, msg, sx + 14.f, y + 9.f, ui::BOLD, 11.5f, ui::rgb(0xCAE0FE));
         y += 44.f;
     } else if (!st.statusBanner.empty()) {
-        ui::box(U, sx, y, sw, 34.f, 10.f, 1.f, ui::CYAN, ui::rgb(0x2C406E, 210));
-        ui::drawText(U, st.statusBanner, sx + 14.f, y + 9.f, ui::SEMI, 11.5f, ui::PUREW);
+        const bool netErr = (st.statusBanner.find("No internet") != std::string::npos || st.statusBanner.find("no internet") != std::string::npos);
+        ui::box(U, sx, y, sw, 34.f, 10.f, netErr ? 1.2f : 1.f, netErr ? ui::RED : ui::CYAN, netErr ? ui::rgb(0x450A0F, 225) : ui::rgb(0x2C406E, 210));
+        ui::drawText(U, ui::clipToW(U, st.statusBanner, netErr ? ui::BOLD : ui::SEMI, 11.5f, sw - 28.f), sx + 14.f, y + 9.f, netErr ? ui::BOLD : ui::SEMI, 11.5f, ui::PUREW);
         y += 44.f;
     }
 
@@ -5894,9 +5854,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             ui::drawText(st.ui, ui::clipToW(st.ui, msg, ui::BOLD, 12.f, stageW - 32.f), stageX + 16.f, y + 13.f, ui::BOLD, 12.f, ui::rgb(0xCAE0FE));
             y += bh + 10.f;
         } else if (!st.statusBanner.empty()) {
+            const bool netErr = (st.statusBanner.find("No internet") != std::string::npos || st.statusBanner.find("no internet") != std::string::npos);
             float bh = 34.f;
-            ui::box(st.ui, stageX, y, stageW, bh, 10.f, 1.f, ui::CYAN, ui::rgb(0x2C406E, 210));
-            ui::drawText(st.ui, ui::clipToW(st.ui, st.statusBanner, ui::SEMI, 11.5f, stageW - 28.f), stageX + 14.f, y + 9.f, ui::SEMI, 11.5f, ui::PUREW);
+            ui::box(st.ui, stageX, y, stageW, bh, 10.f, netErr ? 1.2f : 1.f, netErr ? ui::RED : ui::CYAN, netErr ? ui::rgb(0x450A0F, 225) : ui::rgb(0x2C406E, 210));
+            ui::drawText(st.ui, ui::clipToW(st.ui, st.statusBanner, netErr ? ui::BOLD : ui::SEMI, 11.5f, stageW - 28.f), stageX + 14.f, y + 9.f, netErr ? ui::BOLD : ui::SEMI, 11.5f, ui::PUREW);
             y += bh + 10.f;
         }
 
