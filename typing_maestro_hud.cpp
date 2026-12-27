@@ -601,12 +601,46 @@ static std::string scanFonts(const char* want, const std::vector<std::string>& a
     return "";
 }
 
+static std::string gCliMonoFont, gCliDevaFont;
+static bool gSecondaryFontsReady = false;
+static void setupSecondaryFonts() {
+    if (gSecondaryFontsReady) return;
+    gSecondaryFontsReady = true;
+    auto heavy = [](std::string p) { for (auto& c : p) if (c >= 'A' && c <= 'Z') c += 32; return p.find("bold") != std::string::npos || p.find("medium") != std::string::npos || p.find("black") != std::string::npos; };
+    std::string mono = gCliMonoFont;
+    if (mono.empty()) mono = firstExisting({
+        "fonts/JetBrainsMono-Bold.ttf", "/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf", "C:/Windows/Fonts/consolab.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf", "/System/Library/Fonts/Menlo.ttc"});
+    if (mono.empty()) mono = FF[0].mainPath;
+    std::string deva = gCliDevaFont;
+    if (deva.empty()) deva = firstExisting({
+        "fonts/NotoSansDevanagari-Bold.ttf", "fonts/NotoSansDevanagari-Regular.ttf",
+        "C:/Windows/Fonts/Nirmalab.ttf", "C:/Windows/Fonts/Nirmala.ttf", "C:/Windows/Fonts/mangalb.ttf", "C:/Windows/Fonts/mangal.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf", "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        "/System/Library/Fonts/Kohinoor.ttc", "/System/Library/Fonts/Supplemental/DevanagariMT.ttc"});
+    if (deva.empty()) deva = scanFonts("Devanagari", {"Serif", "Mono"});      // Android: NotoSansDevanagari*.ttf/.otf/-VF
+    if (deva.empty()) deva = scanFonts("Hindi", {});
+    if (deva.empty()) deva = scanFonts("Mukta", {});
+    FF[1].bold = !heavy(mono);
+    FF[1].mainPath = mono;
+    for (int i = 0; i < 4; i++) FF[i].devaPath = deva;
+    SDL_Log("Fonts -> ui:'%s' regular:'%s' italic:'%s' mono:'%s' deva:'%s'",
+            FF[0].mainPath.c_str(), FF[2].mainPath.c_str(), FF[3].mainPath.c_str(), mono.c_str(), deva.c_str());
+    if (deva.empty()) SDL_Log("WARNING: no Devanagari font found - Hindi keys will show boxes. Use --deva or put NotoSansDevanagari-*.ttf in ./fonts");
+}
+
 static void setupFonts(int argc, char** argv) {
-    std::string ui, mono, deva;
+    std::string ui;
+    gCliMonoFont.clear();
+    gCliDevaFont.clear();
+    gSecondaryFontsReady = false;
     for (int i = 1; i + 1 < argc; i++) {
         if (!std::strcmp(argv[i], "--font")) ui = argv[i + 1];
-        if (!std::strcmp(argv[i], "--mono")) mono = argv[i + 1];
-        if (!std::strcmp(argv[i], "--deva")) deva = argv[i + 1];
+        if (!std::strcmp(argv[i], "--mono")) gCliMonoFont = argv[i + 1];
+        if (!std::strcmp(argv[i], "--deva")) gCliDevaFont = argv[i + 1];
     }
     if (ui.empty()) ui = firstExisting({
         "fonts/NotoSans-Bold.ttf",
@@ -619,8 +653,7 @@ static void setupFonts(int argc, char** argv) {
     if (ui.empty()) ui = scanFonts("Roboto", {"Mono", "Condensed", "Slab", "Serif"});
     if (ui.empty()) ui = scanFonts("NotoSans-", {"Serif", "Mono"});
     if (ui.empty()) ui = scanFonts("DroidSans", {"Mono", "Fallback"});
-    std::string regular, italic;
-    if (regular.empty()) regular = firstExisting({
+    std::string regular = firstExisting({
         "fonts/NotoSans-Regular.ttf", "fonts/Inter-Regular.ttf", "fonts/Inter.ttf",
         "/system/fonts/Roboto-Regular.ttf",
         "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
@@ -628,7 +661,7 @@ static void setupFonts(int argc, char** argv) {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf", "/Library/Fonts/Arial.ttf"});
     if (regular.empty()) regular = ui;
-    if (italic.empty()) italic = firstExisting({
+    std::string italic = firstExisting({
         "fonts/NotoSans-Italic.ttf", "fonts/Inter-Italic.ttf",
         "/system/fonts/Roboto-Italic.ttf",
         "C:/Windows/Fonts/segoeuiit.ttf", "C:/Windows/Fonts/ariali.ttf",
@@ -636,30 +669,12 @@ static void setupFonts(int argc, char** argv) {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
         "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "/Library/Fonts/Arial Italic.ttf"});
     if (italic.empty()) italic = regular;
-    if (mono.empty()) mono = firstExisting({
-        "fonts/JetBrainsMono-Bold.ttf", "/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf", "C:/Windows/Fonts/consolab.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf", "/System/Library/Fonts/Menlo.ttc"});
-    if (mono.empty()) mono = ui;
-    if (deva.empty()) deva = firstExisting({
-        "fonts/NotoSansDevanagari-Bold.ttf", "fonts/NotoSansDevanagari-Regular.ttf",
-        "C:/Windows/Fonts/Nirmalab.ttf", "C:/Windows/Fonts/Nirmala.ttf", "C:/Windows/Fonts/mangalb.ttf", "C:/Windows/Fonts/mangal.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf", "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/TTF/NotoSansDevanagari-Regular.ttf", "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
-        "/System/Library/Fonts/Kohinoor.ttc", "/System/Library/Fonts/Supplemental/DevanagariMT.ttc"});
-    if (deva.empty()) deva = scanFonts("Devanagari", {"Serif", "Mono"});      // Android: NotoSansDevanagari*.ttf/.otf/-VF
-    if (deva.empty()) deva = scanFonts("Hindi", {});
-    if (deva.empty()) deva = scanFonts("Mukta", {});
     auto heavy = [](std::string p) { for (auto& c : p) if (c >= 'A' && c <= 'Z') c += 32; return p.find("bold") != std::string::npos || p.find("medium") != std::string::npos || p.find("black") != std::string::npos; };
-    FF[0].bold = !heavy(ui); FF[1].bold = !heavy(mono);
-    FF[0].mainPath = ui;      FF[0].devaPath = deva;
-    FF[1].mainPath = mono;    FF[1].devaPath = deva;
-    FF[2].bold = false;       FF[2].mainPath = regular; FF[2].devaPath = deva;
-    FF[3].bold = false;       FF[3].mainPath = italic;  FF[3].devaPath = deva;
-    SDL_Log("Fonts -> ui:'%s' regular:'%s' italic:'%s' mono:'%s' deva:'%s'", ui.c_str(), regular.c_str(), italic.c_str(), mono.c_str(), deva.c_str());
+    FF[0].bold = !heavy(ui); FF[0].mainPath = ui;      FF[0].devaPath.clear();
+    FF[1].bold = FF[0].bold; FF[1].mainPath = ui;      FF[1].devaPath.clear();
+    FF[2].bold = false;      FF[2].mainPath = regular; FF[2].devaPath.clear();
+    FF[3].bold = false;      FF[3].mainPath = italic;  FF[3].devaPath.clear();
     if (ui.empty()) SDL_Log("WARNING: no UI font found - using built-in debug font. Use --font or ./fonts (assets/fonts on Android)");
-    if (deva.empty()) SDL_Log("WARNING: no Devanagari font found - Hindi keys will show boxes. Use --deva or put NotoSansDevanagari-*.ttf in ./fonts");
 }
 
 struct TextTex { SDL_Texture* t = nullptr; int w = 0, h = 0; bool dbg = false; uint64_t lastUsed = 0; size_t bytes = 0; };
@@ -3389,7 +3404,7 @@ static void drawSplashScreen(float st, float s, bool phoneUi, float exitFrac) {
     gA = alpha * barEnter;
     text(statusMsg, barX, barY - 14.f * s, FS(9.6f), hx(0x94A3B8, 0.90f), 2, 0);
     text(fmt("%d%%", (int)std::lround(prog * 100.f)), barX + barW, barY - 14.f * s, FS(9.6f),
-         prog >= 0.99f ? NEON : CYAN, 1, 2);
+         prog >= 0.99f ? NEON : CYAN, 0, 2);
 
     const Shape& trackSh = shapeRR(barX, barY, barW, barH, barH * 0.5f);
     sFillV(trackSh, hx(0x0E162B, 0.92f), hx(0x0A1020, 0.95f));
@@ -4378,15 +4393,16 @@ int main(int argc, char** argv) {
     bool vsync = vncMode ? false : SDL_SetRenderVSync(REN, 1);   // if VSync is unavailable we cap the frame rate ourselves below
     SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
     setupFonts(argc, argv); buildLayouts();
-    AppPrefs::load();
-    lang = AppPrefs::get().homeLang;
-    range = AppPrefs::get().homeRange;
-    langPos = (float)lang;
-    rangePos = (float)range;
     bool deferredInitDone = false;
     auto runDeferredStartupInit = [&]() {
         if (deferredInitDone) return;
         deferredInitDone = true;
+        setupSecondaryFonts();
+        AppPrefs::load();
+        lang = AppPrefs::get().homeLang;
+        range = AppPrefs::get().homeRange;
+        langPos = (float)lang;
+        rangePos = (float)range;
         FirebaseClient::initialize();
         if (resetTelemetryOnStart) TypingBackend::resetAllPersistent();
         buildCalendar();
