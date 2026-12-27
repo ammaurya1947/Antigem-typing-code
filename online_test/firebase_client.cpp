@@ -28,6 +28,9 @@ namespace {
 constexpr size_t kWorkerCount = 3;
 constexpr size_t kMaxHttpBodyBytes = 12u * 1024u * 1024u;  // 12 MB safety cap
 constexpr size_t kMaxHeaderEtagBytes = 512u;
+constexpr size_t kMaxJobs = 64u;
+constexpr size_t kMaxDone = 64u;
+constexpr size_t kMaxVoidDone = 128u;
 
 std::mutex gCfgMtx;
 Config gConfig{
@@ -43,7 +46,8 @@ Config gConfig{
 std::string gAuthBaseOverride;  // empty -> production googleapis URLs
 
 std::once_flag gCurlInitOnce;
-std::once_flag gCaBundleOnce;
+std::mutex gCaBundleMtx;
+bool gCaBundleReady = false;
 std::string gCaBundlePath;
 std::mutex gShareMtx;
 CURLSH* gCurlShare = nullptr;
@@ -51,14 +55,23 @@ std::mutex gShareLockMtx[CURL_LOCK_DATA_LAST + 1];
 
 std::atomic<bool> gShuttingDown{false};
 
+struct PoolJob {
+    std::function<void(CURL*)> fn;
+    std::function<void()> onDrop;
+    std::string coalesceKey;
+    bool critical = false;
+};
+
 std::mutex gPoolMtx;
 std::condition_variable gPoolCv;
-std::deque<std::function<void(CURL*)>> gJobs;
+std::deque<PoolJob> gJobs;
 std::vector<std::thread> gWorkers;
 bool gPoolStarted = false;
 
 using AuthCb = std::function<void(bool ok, const std::string& uid, const std::string& err)>;
 
+std::mutex gAuthRefreshMtx;  // serializes refresh/signUp network calls (lock order: Refresh -> Io -> Cfg -> Auth)
+std::mutex gAuthIoMtx;       // serializes anon_auth.dat disk read/write/rename outside gAuthMtx
 std::mutex gAuthMtx;
 std::string gUid;
 std::string gFallbackUid;
@@ -80,9 +93,12 @@ std::atomic<bool> gServerOffsetSynced{false};
 struct PendingResult {
     Callback cb;
     Response resp;
+    std::string key;
+    bool critical = false;
 };
 struct PendingVoidCb {
     std::function<void()> fn;
+    bool critical = false;
 };
 std::mutex gDoneMtx;
 std::vector<PendingResult> gDone;
@@ -100,20 +116,22 @@ void curlShareUnlockCb(CURL*, curl_lock_data data, void*) {
     }
 }
 
+void ensureCurlShare() {
+    std::lock_guard<std::mutex> slk(gShareMtx);
+    if (gCurlShare) return;
+    gCurlShare = curl_share_init();
+    if (gCurlShare) {
+        curl_share_setopt(gCurlShare, CURLSHOPT_LOCKFUNC, curlShareLockCb);
+        curl_share_setopt(gCurlShare, CURLSHOPT_UNLOCKFUNC, curlShareUnlockCb);
+        curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+        curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+        curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    }
+}
+
 void ensureCurlGlobals() {
     std::call_once(gCurlInitOnce, []() {
         curl_global_init(CURL_GLOBAL_DEFAULT);
-        {
-            std::lock_guard<std::mutex> slk(gShareMtx);
-            gCurlShare = curl_share_init();
-            if (gCurlShare) {
-                curl_share_setopt(gCurlShare, CURLSHOPT_LOCKFUNC, curlShareLockCb);
-                curl_share_setopt(gCurlShare, CURLSHOPT_UNLOCKFUNC, curlShareUnlockCb);
-                curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-                curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-                curl_share_setopt(gCurlShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-            }
-        }
         if (const char* envUrl = std::getenv("TM_FIREBASE_DB_URL")) {
             if (*envUrl) setDatabaseUrl(envUrl);
         }
@@ -121,78 +139,115 @@ void ensureCurlGlobals() {
             if (*envAuth) setAuthEndpointBase(envAuth);
         }
     });
+    ensureCurlShare();
 }
 
 // Android's /system/etc/security/cacerts does not reliably verify modern TLS
 // chains with the bundled OpenSSL. Materialize the Mozilla CA bundle that ships
 // with the app into internal storage and point libcurl at it. Falls back to the
 // OS trust store when no bundled bundle is present (e.g. desktop builds).
-const std::string& caBundlePath() {
-    std::call_once(gCaBundleOnce, []() {
-        char* pref = SDL_GetPrefPath("TypingMaestro", "Auth");
-        if (!pref) return;
-        std::string dest = std::string(pref) + "cacert.pem";
-        SDL_free(pref);
+// Retries on transient failures instead of permanently latching "".
+std::string caBundlePath() {
+    std::lock_guard<std::mutex> lk(gCaBundleMtx);
+    if (gCaBundleReady) return gCaBundlePath;
 
-        if (FILE* f = std::fopen(dest.c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            long sz = std::ftell(f);
-            std::fclose(f);
-            if (sz > 1024) {
-                gCaBundlePath = dest;
-                return;
-            }
+    char* pref = SDL_GetPrefPath("TypingMaestro", "Auth");
+    if (!pref) return {};
+    std::string dest = std::string(pref) + "cacert.pem";
+    SDL_free(pref);
+
+    if (FILE* f = std::fopen(dest.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fclose(f);
+        if (sz > 1024) {
+            gCaBundlePath = dest;
+            gCaBundleReady = true;
+            return gCaBundlePath;
         }
+    }
 
-        const char* candidates[] = {"cacert.pem", "assets/cacert.pem"};
-        for (const char* src : candidates) {
-            SDL_IOStream* io = SDL_IOFromFile(src, "rb");
-            if (!io) continue;
-            std::string data;
-            char buf[8192];
-            bool ok = true;
-            for (;;) {
-                size_t got = SDL_ReadIO(io, buf, sizeof(buf));
-                if (got == 0) {
-                    if (SDL_GetIOStatus(io) == SDL_IO_STATUS_ERROR) ok = false;
-                    break;
-                }
-                if (data.size() + got > 4u * 1024u * 1024u) {
-                    ok = false;
-                    break;
-                }
-                data.append(buf, got);
+    const char* candidates[] = {"cacert.pem", "assets/cacert.pem"};
+    for (const char* src : candidates) {
+        SDL_IOStream* io = SDL_IOFromFile(src, "rb");
+        if (!io) continue;
+        std::string data;
+        char buf[8192];
+        bool ok = true;
+        for (;;) {
+            size_t got = SDL_ReadIO(io, buf, sizeof(buf));
+            if (got == 0) {
+                if (SDL_GetIOStatus(io) == SDL_IO_STATUS_ERROR) ok = false;
+                break;
             }
-            SDL_CloseIO(io);
-            if (!ok || data.size() <= 1024) continue;
+            if (data.size() + got > 4u * 1024u * 1024u) {
+                ok = false;
+                break;
+            }
+            data.append(buf, got);
+        }
+        SDL_CloseIO(io);
+        if (!ok || data.size() <= 1024) continue;
 
-            std::string tmp = dest + ".tmp";
-            {
-                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-                if (!f.is_open()) continue;
-                f.write(data.data(), static_cast<std::streamsize>(data.size()));
-                f.flush();
-                if (!f.good()) {
-                    f.close();
-                    std::remove(tmp.c_str());
-                    continue;
-                }
-            }
-            if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
+        std::string tmp = dest + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f.is_open()) continue;
+            f.write(data.data(), static_cast<std::streamsize>(data.size()));
+            f.flush();
+            if (!f.good()) {
+                f.close();
                 std::remove(tmp.c_str());
                 continue;
             }
-            gCaBundlePath = dest;
-            return;
         }
-    });
-    return gCaBundlePath;
+        if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
+            std::remove(tmp.c_str());
+            continue;
+        }
+        gCaBundlePath = dest;
+        gCaBundleReady = true;
+        return gCaBundlePath;
+    }
+    return {};
 }
 
-void enqueueMain(std::function<void()> fn) {
+void enqueueMain(std::function<void()> fn, bool critical = false) {
     if (!fn || gShuttingDown.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(gDoneMtx);
-    gVoidDone.push_back(PendingVoidCb{std::move(fn)});
+    if (gVoidDone.size() >= kMaxVoidDone) {
+        auto it = std::find_if(gVoidDone.begin(), gVoidDone.end(),
+                               [](const PendingVoidCb& p) { return !p.critical; });
+        if (it != gVoidDone.end()) {
+            gVoidDone.erase(it);
+        } else if (!critical) {
+            return;
+        }
+    }
+    gVoidDone.push_back(PendingVoidCb{std::move(fn), critical});
+}
+
+void enqueueDone(PendingResult pr) {
+    if (!pr.cb || gShuttingDown.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(gDoneMtx);
+    if (!pr.key.empty() && !pr.critical) {
+        for (auto it = gDone.begin(); it != gDone.end(); ++it) {
+            if (!it->critical && it->key == pr.key) {
+                gDone.erase(it);
+                break;
+            }
+        }
+    }
+    if (gDone.size() >= kMaxDone) {
+        auto it = std::find_if(gDone.begin(), gDone.end(),
+                               [](const PendingResult& p) { return !p.critical; });
+        if (it != gDone.end()) {
+            gDone.erase(it);
+        } else if (!pr.critical) {
+            return;
+        }
+    }
+    gDone.push_back(std::move(pr));
 }
 
 int progressAbortCb(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
@@ -213,6 +268,11 @@ size_t writeBodyCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 size_t headerLineCb(char* buffer, size_t size, size_t nitems, void* userdata) {
     if (nitems != 0 && size > std::numeric_limits<size_t>::max() / nitems) return 0;
     const size_t total = size * nitems;
+    auto* etagOut = static_cast<std::string*>(userdata);
+    if (total >= 5 && std::memcmp(buffer, "HTTP/", 5) == 0) {
+        etagOut->clear();  // discard stale ETag from redirect/previous response header block
+        return total;
+    }
     if (total > 5 &&
         std::tolower(static_cast<unsigned char>(buffer[0])) == 'e' &&
         std::tolower(static_cast<unsigned char>(buffer[1])) == 't' &&
@@ -226,7 +286,6 @@ size_t headerLineCb(char* buffer, size_t size, size_t nitems, void* userdata) {
                          buffer[b - 1] == ' ' || buffer[b - 1] == '\t')) {
             --b;
         }
-        auto* etagOut = static_cast<std::string*>(userdata);
         if (b - a <= kMaxHeaderEtagBytes) {
             etagOut->assign(buffer + a, b - a);
         }
@@ -283,42 +342,67 @@ void refreshEffectiveUidLocked() {
     gUidVersion.store(prev + 1ULL, std::memory_order_release);
 }
 
-void loadCachedAuthLocked(const std::string& projectId) {
-    if (gAuthLoaded) return;
-    gAuthLoaded = true;
+void stripTrailingCr(std::string& s) {
+    while (!s.empty() && s.back() == '\r') s.pop_back();
+}
+
+void ensureAuthLoaded(const std::string& projectId) {
+    {
+        std::lock_guard<std::mutex> lk(gAuthMtx);
+        if (gAuthLoaded) return;
+    }
+    std::lock_guard<std::mutex> iolk(gAuthIoMtx);
+    {
+        std::lock_guard<std::mutex> lk(gAuthMtx);
+        if (gAuthLoaded) return;
+    }
     std::string p = authCachePath();
-    std::string cachedProject;
+    std::string fbUid, uid, refTok, cachedProject;
     if (!p.empty()) {
         std::ifstream f(p);
         if (f.is_open()) {
-            std::getline(f, gFallbackUid);
-            std::getline(f, gUid);
-            std::getline(f, gRefreshToken);
+            std::getline(f, fbUid);
+            std::getline(f, uid);
+            std::getline(f, refTok);
             std::getline(f, cachedProject);
+            stripTrailingCr(fbUid);
+            stripTrailingCr(uid);
+            stripTrailingCr(refTok);
+            stripTrailingCr(cachedProject);
         }
     }
     // Discard cached UID/refresh token when shifting to a different Firebase project.
-    bool projectChanged = (!cachedProject.empty() || !gUid.empty() || !gRefreshToken.empty()) &&
+    bool projectChanged = (!cachedProject.empty() || !uid.empty() || !refTok.empty()) &&
                           (cachedProject != projectId);
     if (projectChanged) {
-        gUid.clear();
-        gRefreshToken.clear();
+        uid.clear();
+        refTok.clear();
     }
-    if (gFallbackUid.empty()) {
-        gFallbackUid = "tm_" + randomHex(20);
+    if (fbUid.empty()) {
+        fbUid = "tm_" + randomHex(20);
     }
     if ((projectChanged || cachedProject.empty()) && !p.empty()) {
-        writeAuthCacheAtomic(p, gFallbackUid, gUid, gRefreshToken, projectId);
+        writeAuthCacheAtomic(p, fbUid, uid, refTok, projectId);
     }
-    refreshEffectiveUidLocked();
+    std::lock_guard<std::mutex> lk(gAuthMtx);
+    if (!gAuthLoaded) {
+        gAuthLoaded = true;
+        if (gFallbackUid.empty()) gFallbackUid = std::move(fbUid);
+        if (gUid.empty()) gUid = std::move(uid);
+        if (gRefreshToken.empty()) gRefreshToken = std::move(refTok);
+        refreshEffectiveUidLocked();
+    }
 }
 
-void saveCachedAuthLocked(const std::string& projectId) {
+void saveCachedAuthOutsideLock(const std::string& projectId,
+                               const std::string& fallbackUid,
+                               const std::string& uid,
+                               const std::string& refreshToken) {
+    std::lock_guard<std::mutex> iolk(gAuthIoMtx);
     std::string p = authCachePath();
     if (!p.empty()) {
-        writeAuthCacheAtomic(p, gFallbackUid, gUid, gRefreshToken, projectId);
+        writeAuthCacheAtomic(p, fallbackUid, uid, refreshToken, projectId);
     }
-    refreshEffectiveUidLocked();
 }
 
 bool parseHex4(const std::string& s, size_t i, unsigned& out) {
@@ -504,7 +588,7 @@ bool parseLocaleSafeInt(const std::string& raw, long long& out) {
     char* endp = nullptr;
     errno = 0;
     long long v = std::strtoll(raw.c_str(), &endp, 10);
-    if (errno != 0 || endp == raw.c_str()) return false;
+    if (errno != 0 || endp == raw.c_str() || *endp != '\0') return false;
     out = v;
     return true;
 }
@@ -532,13 +616,6 @@ bool scanJsonObject(const std::string& jsonObj, const std::string& key, Fn&& fn)
     return false;
 }
 
-const std::string* findEntryRaw(const std::vector<JsonEntry>& entries, const std::string& key) {
-    for (const auto& e : entries) {
-        if (e.key == key) return &e.rawJson;
-    }
-    return nullptr;
-}
-
 std::string entryAsString(const std::vector<JsonEntry>& entries, const std::string& key) {
     for (const auto& e : entries) {
         if (e.key != key) continue;
@@ -552,9 +629,16 @@ std::string entryAsString(const std::vector<JsonEntry>& entries, const std::stri
 long long entryAsInt(const std::vector<JsonEntry>& entries, const std::string& key, long long def) {
     for (const auto& e : entries) {
         if (e.key != key || e.rawJson.empty()) continue;
-        if (e.rawJson[0] == '-' || std::isdigit(static_cast<unsigned char>(e.rawJson[0]))) {
+        std::string numStr;
+        if (e.rawJson[0] == '"') {
+            size_t i = 0;
+            if (!readJsonString(e.rawJson, i, numStr) || numStr.empty()) continue;
+        } else {
+            numStr = e.rawJson;
+        }
+        if (numStr[0] == '-' || std::isdigit(static_cast<unsigned char>(numStr[0]))) {
             long long v = 0;
-            if (parseLocaleSafeInt(e.rawJson, v)) return v;
+            if (parseLocaleSafeInt(numStr, v)) return v;
         }
     }
     return def;
@@ -601,18 +685,26 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
     if (share) curl_easy_setopt(curl, CURLOPT_SHARE, share);
 
     struct curl_slist* headers = nullptr;
-    if (formUrlEncoded) {
-        headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
-    } else {
-        headers = curl_slist_append(headers, "Content-Type: application/json");
-    }
-    headers = curl_slist_append(headers, "Accept: application/json");
-    if (wantsEtag) {
-        headers = curl_slist_append(headers, "X-Firebase-ETag: true");
-    }
-    if (!reqEtag.empty()) {
+    auto appendHeader = [&headers](const char* h) -> bool {
+        struct curl_slist* next = curl_slist_append(headers, h);
+        if (!next) return false;
+        headers = next;
+        return true;
+    };
+    bool hdrOk = formUrlEncoded
+                     ? appendHeader("Content-Type: application/x-www-form-urlencoded")
+                     : appendHeader("Content-Type: application/json");
+    hdrOk = hdrOk && appendHeader("Accept: application/json");
+    if (hdrOk && wantsEtag) hdrOk = appendHeader("X-Firebase-ETag: true");
+    if (hdrOk && !reqEtag.empty()) {
         std::string h = "If-None-Match: " + reqEtag;
-        headers = curl_slist_append(headers, h.c_str());
+        hdrOk = appendHeader(h.c_str());
+    }
+    if (!hdrOk) {
+        curl_slist_free_all(headers);
+        if (ownsCurl) curl_easy_cleanup(curl);
+        r.error = "Out of memory allocating HTTP headers";
+        return r;
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -629,14 +721,20 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    const std::string& caPath = caBundlePath();
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#ifdef CURLOPT_REDIR_PROTOCOLS_STR
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https,http");
+#elif defined(CURLOPT_REDIR_PROTOCOLS)
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS | CURLPROTO_HTTP);
+#endif
+    const std::string caPath = caBundlePath();
     if (!caPath.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
 
     std::string mStr(method);
     if (mStr != "GET" && mStr != "DELETE" &&
         (!payload.empty() || mStr == "POST" || mStr == "PUT" || mStr == "PATCH")) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(payload.size()));
     }
 
     CURLcode rc = curl_easy_perform(curl);
@@ -655,13 +753,11 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
         r.ok = false;
         std::string apiErr;
         if (!r.body.empty()) {
-            auto entries = parseJsonObjectEntries(r.body);
-            apiErr = entryAsString(entries, "error");
+            apiErr = jsonGetString(r.body, "error");
             if (apiErr.empty()) {
-                if (const std::string* errObj = findEntryRaw(entries, "error")) {
-                    if (!errObj->empty() && (*errObj)[0] == '{') {
-                        apiErr = jsonGetString(*errObj, "message");
-                    }
+                std::string errObj = jsonGetRaw(r.body, "error");
+                if (!errObj.empty() && errObj[0] == '{') {
+                    apiErr = jsonGetString(errObj, "message");
                 }
             }
         }
@@ -674,7 +770,9 @@ Response performRawHttp(CURL* reusedCurl, const char* method, const std::string&
     return r;
 }
 
-bool refreshOrSignUpSync(CURL* reusedCurl) {
+bool refreshOrSignUpSync(CURL* reusedCurl, const std::string& rejectedToken = {}) {
+    if (gShuttingDown.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> rlk(gAuthRefreshMtx);
     if (gShuttingDown.load(std::memory_order_acquire)) return false;
     Config cfg;
     std::string baseOverride;
@@ -683,18 +781,19 @@ bool refreshOrSignUpSync(CURL* reusedCurl) {
         cfg = gConfig;
         baseOverride = gAuthBaseOverride;
     }
+    ensureAuthLoaded(cfg.projectId);
     std::string curTok, curRef, curUid;
     int64_t exp = 0;
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked(cfg.projectId);
         curTok = gIdToken;
         curRef = gRefreshToken;
         curUid = gUid;
         exp = gTokenExpiryEpochSec;
     }
     int64_t nowSec = localEpochMs() / 1000;
-    if (!curTok.empty() && !curUid.empty() && exp > nowSec + 120) {
+    if (!curTok.empty() && !curUid.empty() && exp > nowSec + 120 &&
+        (rejectedToken.empty() || curTok != rejectedToken)) {
         return true;
     }
 
@@ -715,16 +814,28 @@ bool refreshOrSignUpSync(CURL* reusedCurl) {
             if (uid.empty()) uid = entryAsString(entries, "localId");
             int64_t expiresIn = std::max(300LL, entryAsInt(entries, "expires_in", 3600));
             if (!tok.empty() && !uid.empty()) {
-                std::lock_guard<std::mutex> lk(gAuthMtx);
-                gIdToken = tok;
-                if (!ref.empty()) gRefreshToken = ref;
-                gUid = uid;
-                gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
-                gUsingRealAuth = true;
-                gAuthErr.clear();
-                saveCachedAuthLocked(cfg.projectId);
+                std::string fbCopy, uidCopy, refCopy;
+                {
+                    std::lock_guard<std::mutex> lk(gAuthMtx);
+                    gIdToken = tok;
+                    if (!ref.empty()) gRefreshToken = ref;
+                    gUid = uid;
+                    gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
+                    gUsingRealAuth = true;
+                    gAuthErr.clear();
+                    refreshEffectiveUidLocked();
+                    fbCopy = gFallbackUid;
+                    uidCopy = gUid;
+                    refCopy = gRefreshToken;
+                }
+                saveCachedAuthOutsideLock(cfg.projectId, fbCopy, uidCopy, refCopy);
                 return true;
             }
+        } else if (!curUid.empty() && (rr.httpCode == 0 || rr.httpCode == 429 || rr.httpCode >= 500)) {
+            // Do not silently switch Firebase UID mid-session on transient refresh failure.
+            std::lock_guard<std::mutex> lk(gAuthMtx);
+            gAuthErr = rr.error.empty() ? "Token refresh temporarily unavailable" : rr.error;
+            return false;
         }
     }
 
@@ -742,21 +853,27 @@ bool refreshOrSignUpSync(CURL* reusedCurl) {
         std::string uid = entryAsString(entries, "localId");
         int64_t expiresIn = std::max(300LL, entryAsInt(entries, "expiresIn", 3600));
         if (!tok.empty() && !uid.empty()) {
-            std::lock_guard<std::mutex> lk(gAuthMtx);
-            gIdToken = tok;
-            gRefreshToken = ref;
-            gUid = uid;
-            gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
-            gUsingRealAuth = true;
-            gAuthErr.clear();
-            saveCachedAuthLocked(cfg.projectId);
+            std::string fbCopy, uidCopy, refCopy;
+            {
+                std::lock_guard<std::mutex> lk(gAuthMtx);
+                gIdToken = tok;
+                gRefreshToken = ref;
+                gUid = uid;
+                gTokenExpiryEpochSec = localEpochMs() / 1000 + expiresIn;
+                gUsingRealAuth = true;
+                gAuthErr.clear();
+                refreshEffectiveUidLocked();
+                fbCopy = gFallbackUid;
+                uidCopy = gUid;
+                refCopy = gRefreshToken;
+            }
+            saveCachedAuthOutsideLock(cfg.projectId, fbCopy, uidCopy, refCopy);
             return true;
         }
     }
 
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked(cfg.projectId);
         gUsingRealAuth = false;
         gAuthErr = rs.error.empty() ? "Anonymous auth unavailable" : rs.error;
     }
@@ -820,19 +937,28 @@ Response performHttp(CURL* reusedCurl, const char* method, const std::string& pa
     }
     // Refresh anonymous token if nearing expiration
     {
-        bool needRefresh = false;
         const std::string proj = config().projectId;
+        ensureAuthLoaded(proj);
+        bool needRefresh = false;
+        std::string usedTok;
         {
             std::lock_guard<std::mutex> lk(gAuthMtx);
-            loadCachedAuthLocked(proj);
             int64_t nowSec = localEpochMs() / 1000;
-            if (!gIdToken.empty() && gTokenExpiryEpochSec <= nowSec + 60) needRefresh = true;
+            if (!gIdToken.empty() && gTokenExpiryEpochSec <= nowSec + 60) {
+                needRefresh = true;
+                usedTok = gIdToken;
+            }
         }
-        if (needRefresh) refreshOrSignUpSync(reusedCurl);
+        if (needRefresh) refreshOrSignUpSync(reusedCurl, usedTok);
+    }
+    std::string sentTok;
+    {
+        std::lock_guard<std::mutex> lk(gAuthMtx);
+        sentTok = gIdToken;
     }
     Response r = performRawHttp(reusedCurl, method, buildRtdbUrl(path), payload, reqEtag, wantsEtag, false);
     if (!r.ok && r.httpCode == 401 && !gShuttingDown.load(std::memory_order_acquire)) {
-        if (refreshOrSignUpSync(reusedCurl)) {
+        if (refreshOrSignUpSync(reusedCurl, sentTok)) {
             r = performRawHttp(reusedCurl, method, buildRtdbUrl(path), payload, reqEtag, wantsEtag, false);
         }
     }
@@ -843,7 +969,7 @@ void workerLoop() {
     ensureCurlGlobals();
     CURL* curl = curl_easy_init();
     for (;;) {
-        std::function<void(CURL*)> job;
+        PoolJob job;
         {
             std::unique_lock<std::mutex> lk(gPoolMtx);
             gPoolCv.wait(lk, [] { return gShuttingDown.load(std::memory_order_acquire) || !gJobs.empty(); });
@@ -852,8 +978,8 @@ void workerLoop() {
             job = std::move(gJobs.front());
             gJobs.pop_front();
         }
-        if (job && !gShuttingDown.load(std::memory_order_acquire)) {
-            job(curl);
+        if (job.fn && !gShuttingDown.load(std::memory_order_acquire)) {
+            job.fn(curl);
         }
     }
     if (curl) curl_easy_cleanup(curl);
@@ -868,16 +994,48 @@ void ensureWorkersLocked() {
     }
 }
 
-bool enqueueJob(std::function<void(CURL*)> job) {
-    if (!job || gShuttingDown.load(std::memory_order_acquire)) return false;
+bool enqueueJob(PoolJob job) {
+    if (!job.fn || gShuttingDown.load(std::memory_order_acquire)) return false;
+    std::vector<std::function<void()>> dropped;
+    bool accepted = true;
     {
         std::lock_guard<std::mutex> lk(gPoolMtx);
         if (gShuttingDown.load(std::memory_order_acquire)) return false;
         ensureWorkersLocked();
-        gJobs.push_back(std::move(job));
+        if (!job.coalesceKey.empty() && !job.critical) {
+            for (auto it = gJobs.begin(); it != gJobs.end();) {
+                if (!it->critical && it->coalesceKey == job.coalesceKey) {
+                    if (it->onDrop) dropped.push_back(std::move(it->onDrop));
+                    it = gJobs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (gJobs.size() >= kMaxJobs) {
+            auto it = std::find_if(gJobs.begin(), gJobs.end(),
+                                   [](const PoolJob& j) { return !j.critical; });
+            if (it != gJobs.end()) {
+                if (it->onDrop) dropped.push_back(std::move(it->onDrop));
+                gJobs.erase(it);
+            } else if (!job.critical) {
+                if (job.onDrop) dropped.push_back(std::move(job.onDrop));
+                accepted = false;
+            }
+        }
+        if (accepted) gJobs.push_back(std::move(job));
     }
-    gPoolCv.notify_one();
-    return true;
+    if (accepted) gPoolCv.notify_one();
+    for (auto& fn : dropped) enqueueMain(std::move(fn), false);
+    return accepted;
+}
+
+bool enqueueJob(std::function<void(CURL*)> fn, bool critical = false, std::string coalesceKey = {}) {
+    PoolJob j;
+    j.fn = std::move(fn);
+    j.critical = critical;
+    j.coalesceKey = std::move(coalesceKey);
+    return enqueueJob(std::move(j));
 }
 
 void finishAuthWaiters(bool ok, const std::string& uid, const std::string& err) {
@@ -892,20 +1050,49 @@ void finishAuthWaiters(bool ok, const std::string& uid, const std::string& err) 
         for (const auto& w : waiters) {
             if (w) w(ok, uid, err);
         }
-    });
+    }, true);
 }
 
 void spawnAsync(const char* method, const std::string& path, const std::string& payload,
                 const std::string& reqEtag, bool wantsEtag, Callback cb) {
     if (gShuttingDown.load(std::memory_order_acquire)) return;
     std::string m = method;
-    enqueueJob([m = std::move(m), path, payload, reqEtag, wantsEtag, cb = std::move(cb)](CURL* curl) mutable {
+    bool isResultPut = (m == "PUT" && path.find("/results/") != std::string::npos);
+    bool isRoomCreatePut = (m == "PUT" && path.find("AnywhereTests/rooms/") != std::string::npos &&
+                            path.find("/participants/") == std::string::npos &&
+                            path.find("/results/") == std::string::npos);
+    bool isFinalStatusPatch = (m == "PATCH" &&
+                               (payload.find("\"status\":\"Completed\"") != std::string::npos ||
+                                payload.find("\"status\":\"Break\"") != std::string::npos ||
+                                payload.find("\"status\":\"cancelled\"") != std::string::npos ||
+                                payload.find("\"status\":\"running\"") != std::string::npos ||
+                                payload.find("\"status\":\"Ready\"") != std::string::npos ||
+                                payload.find("\"status\":\"Waiting\"") != std::string::npos));
+    bool critical = isResultPut || isRoomCreatePut || isFinalStatusPatch || (m == "DELETE") ||
+                    (m == "POST") || (m == "PUT" && path.find("/participants/") != std::string::npos);
+    std::string key;
+    if (!critical && (m == "GET" || m == "PATCH")) {
+        key = m + ":" + path;
+    }
+
+    PoolJob job;
+    job.critical = critical;
+    job.coalesceKey = key;
+    if (cb) {
+        job.onDrop = [cb, key, critical]() {
+            Response resp;
+            resp.ok = false;
+            resp.error = "Request superseded";
+            enqueueDone(PendingResult{cb, std::move(resp), key, critical});
+        };
+    }
+    job.fn = [m = std::move(m), path, payload, reqEtag, wantsEtag, cb = std::move(cb), key, critical](CURL* curl) mutable {
         Response resp = performHttp(curl, m.c_str(), path, payload, reqEtag, wantsEtag);
         if (!gShuttingDown.load(std::memory_order_acquire) && cb) {
-            std::lock_guard<std::mutex> lk(gDoneMtx);
-            gDone.push_back(PendingResult{std::move(cb), std::move(resp)});
+            enqueueDone(PendingResult{std::move(cb), std::move(resp), key, critical});
         }
-    });
+    };
+    enqueueJob(std::move(job));
 }
 
 }  // namespace
@@ -913,10 +1100,7 @@ void spawnAsync(const char* method, const std::string& path, const std::string& 
 void initialize() {
     ensureCurlGlobals();
     const std::string proj = config().projectId;
-    {
-        std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked(proj);
-    }
+    ensureAuthLoaded(proj);
     std::lock_guard<std::mutex> plk(gPoolMtx);
     if (!gPoolStarted) {
         gShuttingDown.store(false, std::memory_order_release);
@@ -936,6 +1120,13 @@ void shutdown() {
     gPoolCv.notify_all();
     for (auto& t : toJoin) {
         if (t.joinable()) t.join();
+    }
+    {
+        std::lock_guard<std::mutex> slk(gShareMtx);
+        if (gCurlShare) {
+            curl_share_cleanup(gCurlShare);
+            gCurlShare = nullptr;
+        }
     }
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
@@ -981,8 +1172,8 @@ int64_t serverNowMs() { return localEpochMs() + gServerOffsetMs.load(std::memory
 bool authReady() {
     if (gAuthReadyAtomic.load(std::memory_order_acquire)) return true;
     const std::string proj = config().projectId;
+    ensureAuthLoaded(proj);
     std::lock_guard<std::mutex> lk(gAuthMtx);
-    loadCachedAuthLocked(proj);
     return !gUid.empty() || !gFallbackUid.empty();
 }
 
@@ -998,8 +1189,8 @@ std::string authUid() {
     if (v != 0 && tCachedVer == v) return tCachedUid;
 
     const std::string proj = config().projectId;
+    ensureAuthLoaded(proj);
     std::lock_guard<std::mutex> lk(gAuthMtx);
-    loadCachedAuthLocked(proj);
     v = gUidVersion.load(std::memory_order_acquire);
     tCachedUid = gEffectiveUid;
     tCachedVer = v;
@@ -1027,11 +1218,11 @@ void ensureAnonymousAuthAsync(AuthCb cb) {
     if (gShuttingDown.load(std::memory_order_acquire)) return;
 
     const std::string proj = config().projectId;
+    ensureAuthLoaded(proj);
     bool tokenFresh = false;
     std::string cachedUid;
     {
         std::lock_guard<std::mutex> lk(gAuthMtx);
-        loadCachedAuthLocked(proj);
         int64_t nowSec = localEpochMs() / 1000;
         if (!gIdToken.empty() && !gUid.empty() && gTokenExpiryEpochSec > nowSec + 120) {
             tokenFresh = true;
@@ -1043,7 +1234,7 @@ void ensureAnonymousAuthAsync(AuthCb cb) {
         }
     }
     if (tokenFresh) {
-        if (cb) enqueueMain([cb = std::move(cb), cachedUid = std::move(cachedUid)]() { cb(true, cachedUid, ""); });
+        if (cb) enqueueMain([cb = std::move(cb), cachedUid = std::move(cachedUid)]() { cb(true, cachedUid, ""); }, true);
         return;
     }
 
@@ -1059,7 +1250,7 @@ void ensureAnonymousAuthAsync(AuthCb cb) {
         std::string err = authError();
         guard.done = true;
         finishAuthWaiters(ok, uid, err);
-    });
+    }, true);
     if (!queued) {
         std::lock_guard<std::mutex> lk(gAuthMtx);
         gAuthInFlight = false;
@@ -1087,8 +1278,8 @@ void syncServerTimeOffsetAsync(std::function<void(bool ok, int64_t offsetMs)> cb
                 ok = true;
             }
         }
-        if (cb) enqueueMain([cb = std::move(cb), ok, off]() { cb(ok, off); });
-    });
+        if (cb) enqueueMain([cb = std::move(cb), ok, off]() { cb(ok, off); }, false);
+    }, false, "clockPing");
 }
 
 Response rtdbGet(const std::string& path) { return performHttp(nullptr, "GET", path, ""); }

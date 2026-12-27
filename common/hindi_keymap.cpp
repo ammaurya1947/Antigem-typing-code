@@ -108,18 +108,30 @@ std::vector<uint32_t> utf8Decode(const std::string& s) {
     size_t n = s.size(), i = 0;
     while (i < n) {
         unsigned char c = p[i];
-        uint32_t cp = 0;
-        if (c < 0x80) { cp = c; i++; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < n) { cp = ((c & 0x1F) << 6) | (p[i + 1] & 0x3F); i += 2; }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < n) { cp = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F); i += 3; }
-        else if ((c & 0xF8) == 0xF0 && i + 3 < n) { cp = ((c & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F); i += 4; }
-        else { i++; continue; }
+        uint32_t cp = 0xFFFDu;
+        size_t adv = 1;
+        if (c < 0x80) {
+            cp = c;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[i + 1] & 0x3F);
+            if (cand >= 0x80) { cp = cand; adv = 2; }
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (uint32_t)(p[i + 2] & 0x3F);
+            if (cand >= 0x800 && !(cand >= 0xD800 && cand <= 0xDFFF)) { cp = cand; adv = 3; }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && (p[i + 1] & 0xC0) == 0x80 &&
+                   (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+                            ((uint32_t)(p[i + 2] & 0x3F) << 6) | (uint32_t)(p[i + 3] & 0x3F);
+            if (cand >= 0x10000 && cand <= 0x10FFFF) { cp = cand; adv = 4; }
+        }
+        i += adv;
         o.push_back(cp);
     }
     return o;
 }
 
 std::string utf8Encode(uint32_t cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFDu;
     std::string s;
     if (cp < 0x80) s += (char)cp;
     else if (cp < 0x800) { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 0x3F)); }
@@ -163,10 +175,10 @@ const std::vector<std::vector<uint32_t>>& multiKeyTokens() {
 }
 
 int tokenLenAt(const std::vector<uint32_t>& cps, int pos, bool tokMode) {
-    if (!tokMode) return 1;
+    if (!tokMode || pos < 0 || pos >= (int)cps.size()) return 1;
     for (const auto& t : multiKeyTokens()) {
         int n = (int)t.size();
-        if (pos + n <= (int)cps.size() && std::equal(t.begin(), t.end(), cps.begin() + pos)) return n;
+        if (n <= (int)cps.size() - pos && std::equal(t.begin(), t.end(), cps.begin() + pos)) return n;
     }
     return 1;
 }

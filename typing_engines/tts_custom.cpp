@@ -33,6 +33,7 @@
 #include <hb-ot.h>
 #endif
 
+#include "app_prefs.hpp"
 #include "hindi_keymap.hpp"
 #include "typing_backend.hpp"
 #include "review_page.hpp"
@@ -536,6 +537,7 @@ struct ShapedSeg {
 
 struct ShapedRunWord {
     int totalW = 0;
+    uint64_t lastUse = 0;
     std::vector<ShapedSeg> segs;
 };
 
@@ -544,6 +546,28 @@ static fthb::Font* g_wordDeva  = nullptr;
 static fthb::Font* g_smallLatin = nullptr;
 static fthb::Font* g_smallDeva  = nullptr;
 static std::unordered_map<std::string, ShapedRunWord> g_wordShapeCache;
+static uint64_t g_wordShapeTick = 0;
+static SDL_Renderer* g_boundRd = nullptr;
+
+static void appendIntKey(std::string& out, int v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "%d", v);
+    if (n > 0) out.append(buf, static_cast<size_t>(n));
+}
+
+static void evictOldWordShapesIfFull() {
+    if (g_wordShapeCache.size() < 6000) return;
+    std::vector<std::pair<uint64_t, const std::string*>> ages;
+    ages.reserve(g_wordShapeCache.size());
+    for (const auto& kv : g_wordShapeCache) ages.emplace_back(kv.second.lastUse, &kv.first);
+    size_t kill = ages.size() / 2;
+    std::nth_element(ages.begin(), ages.begin() + static_cast<ptrdiff_t>(kill), ages.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::string> doomed;
+    doomed.reserve(kill);
+    for (size_t i = 0; i < kill; ++i) doomed.push_back(*ages[i].second);
+    for (const auto& k : doomed) g_wordShapeCache.erase(k);
+}
 
 static float clamp01(float v) { return clampf(v, 0.0f, 1.0f); }
 
@@ -943,13 +967,23 @@ static void rebuildUnicodeSmallFonts(float scale) {
 static const ShapedRunWord& getShapedRunWord(fthb::Font* latinF, fthb::Font* devaF, const std::string& utf8) {
     static const ShapedRunWord kEmpty;
     if (utf8.empty() || (!latinF && !devaF)) return kEmpty;
-    std::string key = std::to_string(latinF ? latinF->id : 0) + ":" +
-                      std::to_string(devaF ? devaF->id : 0) + ":" + utf8;
+    thread_local std::string key;
+    key.clear();
+    key.reserve(utf8.size() + 28);
+    appendIntKey(key, latinF ? latinF->id : 0);
+    key.push_back(':');
+    appendIntKey(key, devaF ? devaF->id : 0);
+    key.push_back(':');
+    key.append(utf8);
     auto it = g_wordShapeCache.find(key);
-    if (it != g_wordShapeCache.end()) return it->second;
-    if (g_wordShapeCache.size() > 6000) g_wordShapeCache.clear();
+    if (it != g_wordShapeCache.end()) {
+        it->second.lastUse = ++g_wordShapeTick;
+        return it->second;
+    }
+    evictOldWordShapesIfFull();
 
     ShapedRunWord out;
+    out.lastUse = ++g_wordShapeTick;
     std::u32string u32 = TTS::Utils::utf8ToU32(utf8);
     std::vector<TTS::Utils::ScriptSeg> segs;
     TTS::Utils::splitScriptSegs(u32, segs);
@@ -967,7 +1001,8 @@ static const ShapedRunWord& getShapedRunWord(fthb::Font* latinF, fthb::Font* dev
         out.segs.push_back(std::move(ss));
     }
     out.totalW = x;
-    return g_wordShapeCache.emplace(std::move(key), std::move(out)).first->second;
+    std::string storedKey = key;
+    return g_wordShapeCache.emplace(std::move(storedKey), std::move(out)).first->second;
 }
 
 static int wordBaselineOffsetPx(fthb::Font* latinF, fthb::Font* devaF, int lineHPx) {
@@ -1529,6 +1564,7 @@ static void scaleFont(int delta) {
     if (nfs == g_fs) return;
 
     g_fs = nfs;
+    AppPrefs::update([](AppPrefs::State& p) { p.ttsCustomFontSize = g_fs; });
     g_text.buildWord(g_fs);
     layoutWords();
 
@@ -1717,7 +1753,7 @@ static void updateAnimations(float dt) {
     g_dispWpm = approach(g_dispWpm, static_cast<float>(E.wpm), 9.0f, dt);
     g_dispAcc = approach(g_dispAcc, static_cast<float>(E.acc), 9.0f, dt);
 
-    float total = static_cast<float>(CFG_DURATION_MIN * 60);
+    float total = std::max(1.0f, static_cast<float>(CFG_DURATION_MIN * 60));
     g_barTime = approach(g_barTime, clamp01(E.remainSec / total), 6.0f, dt);
     g_barWpm = approach(g_barWpm, clamp01(E.wpm / 100.0f), 6.0f, dt);
     g_barAcc = approach(g_barAcc, clamp01(E.acc / 100.0f), 6.0f, dt);
@@ -1824,23 +1860,50 @@ static void drawDashboard() {
     float actH = 28.0f;
     float quitW = g_text.widthDp(F_BTN, "QUIT", 0.5f) + 22.0f;
     float submitW = g_text.widthDp(F_BTN, "SUBMIT", 0.5f) + 22.0f;
-    float actionsW = quitW + 8.0f + submitW;
+    float actGap = 8.0f;
+    float actionsW = quitW + actGap + submitW;
+    float grpGap = 10.0f;
+    float statGap = 6.0f;
 
-    float padX = clampf((V.wdp - (statsW + centerW + actionsW + 16.0f)) * 0.5f, 6.0f, V.wdp * 0.04f);
-    float contentW = V.wdp - padX * 2.0f;
-    float slack = contentW - statsW - centerW - actionsW;
-    if (slack < 12.0f) {
-        float trim = std::min(12.0f, 12.0f - slack);
-        quitW = std::max(46.0f, quitW - trim * 0.4f);
-        submitW = std::max(54.0f, submitW - trim * 0.6f);
-        actionsW = quitW + 6.0f + submitW;
-        slack = contentW - statsW - centerW - actionsW;
+    float minMargin = 6.0f;
+    float maxContentW = std::max(120.0f, V.wdp - minMargin * 2.0f);
+    float totalNeed = statsW + centerW + actionsW + 12.0f;
+    if (totalNeed > maxContentW) {
+        float over = totalNeed - maxContentW;
+        float cutAct = std::min(over, 26.0f);
+        quitW = std::max(40.0f, quitW - cutAct * 0.40f);
+        submitW = std::max(48.0f, submitW - cutAct * 0.45f);
+        actGap = std::max(4.0f, actGap - cutAct * 0.15f);
+        actionsW = quitW + actGap + submitW;
+        over = (statsW + centerW + actionsW + 8.0f) - maxContentW;
+        if (over > 0.0f) {
+            float cutStat = std::min(over, 24.0f);
+            statGap = std::max(3.0f, statGap - cutStat * 0.25f);
+            wTime = std::max(58.0f, wTime - cutStat * 0.30f);
+            wWpm = std::max(50.0f, wWpm - cutStat * 0.22f);
+            wAcc = std::max(54.0f, wAcc - cutStat * 0.23f);
+            statsW = wTime + wWpm + wAcc + statGap * 2.0f;
+            grpGap = std::max(4.0f, grpGap - 4.0f);
+            switchW = std::max(30.0f, switchW - 6.0f);
+            centerW = switchW + grpGap + fontRowW;
+        }
     }
+
+    float padX = clampf((V.wdp - (statsW + centerW + actionsW + 16.0f)) * 0.5f, minMargin, V.wdp * 0.04f);
+    float contentW = std::max(10.0f, V.wdp - padX * 2.0f);
+    float slack = contentW - statsW - centerW - actionsW;
     float gap = std::max(4.0f, slack / 2.0f);
 
     float x0 = padX;
+    float x2 = padX + contentW - actionsW;
     float x1 = x0 + statsW + gap;
-    float x2 = std::max(x1 + centerW + 4.0f, padX + contentW - actionsW);
+    if (x1 + centerW + 4.0f > x2) {
+        float avail = std::max(0.0f, contentW - statsW - centerW - actionsW);
+        float halfA = avail * 0.5f;
+        x1 = x0 + statsW + halfA;
+        x2 = x1 + centerW + halfA;
+        if (x2 + actionsW > V.wdp - 4.0f) x2 = std::max(x1 + centerW + 2.0f, V.wdp - 4.0f - actionsW);
+    }
 
     float cell = g_text.advDp(F_PILL_VAL, '0');
     float valH = g_text.heightDp(F_PILL_VAL);
@@ -1886,7 +1949,7 @@ static void drawDashboard() {
 
     // ---------------- WPM pill ----------------
     {
-        float x = x0 + wTime + 6.0f, y = cy - pillH / 2.0f;
+        float x = x0 + wTime + statGap, y = cy - pillH / 2.0f;
         Color accent = BLUE;
 
         drawPillBase(x, y, wWpm, pillH, accent, 0.0f);
@@ -1900,7 +1963,7 @@ static void drawDashboard() {
 
     // ---------------- ACC pill ----------------
     {
-        float x = x0 + wTime + wWpm + 12.0f, y = cy - pillH / 2.0f;
+        float x = x0 + wTime + wWpm + statGap * 2.0f, y = cy - pillH / 2.0f;
         int accInt = static_cast<int>(std::lround(g_dispAcc));
         Color accent = accInt >= 95 ? GREEN : (accInt >= 80 ? BLUE : (accInt >= 60 ? AMBER : RED));
 
@@ -1936,7 +1999,7 @@ static void drawDashboard() {
 
     // ---------------- font row ----------------
     {
-        float fx = x1 + switchW + 10.0f;
+        float fx = x1 + switchW + grpGap;
         SDL_Rect row = RectDp(fx, cy - fontRowH / 2.0f, fontRowW, fontRowH);
         fillRound(row, PX(14), rgb(255, 255, 255, 24));
         fillRound(RectDp(fx + 1, cy - fontRowH / 2.0f + 1, fontRowW - 2, fontRowH * 0.5f), PX(13), rgb(255, 255, 255, 10));
@@ -1980,7 +2043,7 @@ static void drawDashboard() {
     };
 
     actionButton(B_QUIT, x2, quitW, "QUIT", rgb(192, 57, 43));
-    actionButton(B_SUBMIT, x2 + (actionsW - submitW), submitW, "SUBMIT", BLUE);
+    actionButton(B_SUBMIT, x2 + quitW + actGap, submitW, "SUBMIT", BLUE);
 }
 
 static void drawTypingScreen() {
@@ -2127,6 +2190,7 @@ static void drawTypingScreen() {
         int idx;
         bool isCur;
         Color col;
+        float wDp;
     };
     static std::vector<WordChunk> chunks;
     chunks.clear();
@@ -2137,11 +2201,11 @@ static void drawTypingScreen() {
         while (first > 0 && std::fabs(g_pos[first - 1].y - curY) <= 0.01f) --first;
         for (int i = first; i <= cur; ++i) {
             if (i == cur) {
-                chunks.push_back({i, true, INK});
+                chunks.push_back({i, true, INK, 0.0f});
             } else {
                 bool ok = isWordCorrect(E.hist[i], g_words[i]);
                 Color c = ok ? mix(GREEN, INK, 0.35f) : mix(RED, INK, 0.2f);
-                chunks.push_back({i, false, c});
+                chunks.push_back({i, false, c, 0.0f});
             }
         }
     }
@@ -2161,9 +2225,14 @@ static void drawTypingScreen() {
     };
 
     float textW = 0.0f;
-    for (const WordChunk& wc : chunks) {
-        if (wc.isCur) textW += measureChunkDp(E.cur);
-        else          textW += measureChunkDp(E.hist[wc.idx]) + spaceAdvDp;
+    for (WordChunk& wc : chunks) {
+        if (wc.isCur) {
+            wc.wDp = measureChunkDp(E.cur);
+            textW += wc.wDp;
+        } else {
+            wc.wDp = measureChunkDp(E.hist[wc.idx]);
+            textW += wc.wDp + spaceAdvDp;
+        }
     }
 
     float contentW = textW + 2.0f + 3.0f;
@@ -2198,7 +2267,7 @@ static void drawTypingScreen() {
                         xPx += g_text.drawChar(F_WORD, E.cur[j], xPx, yAscii, scaleAlpha(ok ? INK : RED, intro));
                     }
                 }
-                xDp += measureChunkDp(E.cur);
+                xDp += wc.wDp;
             } else {
                 const std::string& hw = E.hist[wc.idx];
                 if (!hw.empty()) {
@@ -2208,7 +2277,7 @@ static void drawTypingScreen() {
                         int xPx = PX(xDp);
                         for (char ch : hw) xPx += g_text.drawChar(F_WORD, ch, xPx, yAscii, scaleAlpha(wc.col, intro));
                     }
-                    xDp += measureChunkDp(hw);
+                    xDp += wc.wDp;
                 }
                 xDp += spaceAdvDp;
             }
@@ -2254,7 +2323,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
                  bool hlWrong, bool clCorrect, bool clWrong,
                  const std::string& language, const std::string& topic,
                  const std::string& playerName, const std::string& text) {
-    CFG_DURATION_MIN  = durationMin;
+    CFG_DURATION_MIN  = std::max(1, durationMin);
     CFG_USE_BACKSPACE = useBackspace;
     CFG_HL_RUNNING    = hlRunning;
     CFG_HL_WRONG      = hlWrong;
@@ -2267,13 +2336,15 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
 
     gEmbedWin = win;
     g_rd = rd;
+    g_boundRd = rd;
     gEmbedW = std::max(64, fw);
     gEmbedH = std::max(64, fh);
     V.W = gEmbedW; V.H = gEmbedH;
     V.S = std::max(0.80f, std::min(static_cast<float>(V.H) / 380.0f, static_cast<float>(V.W) / 620.0f));
     V.wdp = V.W / V.S;
     V.hdp = V.H / V.S;
-    g_fs = DEFAULT_FS;
+    g_fs = std::clamp(AppPrefs::get().ttsCustomFontSize, 16, 40);
+    while (g_fs > 16 && estimateStageNeed(g_fs) > stageAvail()) g_fs -= 2;
     g_btns.clear();
     g_pressed = B_NONE;
     for (float& p : g_press) p = 0.0f;
@@ -2302,7 +2373,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
     bcfg.difficulty = "standard";
     bcfg.topic = topic;
     bcfg.paragraphText = text;
-    bcfg.durationMin = durationMin;
+    bcfg.durationMin = CFG_DURATION_MIN;
     bcfg.useBackspace = useBackspace;
     bcfg.backspaceWordLock = false;
     bcfg.loopWords = false;
@@ -2332,8 +2403,20 @@ void close() {
     if (gEmbedWin && (USE_TEXT_INPUT_EVENTS || g_softKbd)) SDL_StopTextInput(gEmbedWin);
     g_softKbd = false;
     g_text.clear();
+    fthb::invalidateGlyphCache();
     for (SDL_Texture*& t : g_sprite) { if (t) { SDL_DestroyTexture(t); t = nullptr; } }
     fthb::quit();
+    CFG_INJECT_TEXT.clear();
+    g_sourceText.clear();
+    g_words.clear();
+    g_pos.clear();
+    g_wa.clear();
+    E.hist.clear();
+    E.cur.clear();
+    E.raw.clear();
+    g_btns.clear();
+    g_boundRd = nullptr;
+    g_rd = nullptr;
     sOpen = false;
 }
 
@@ -2357,7 +2440,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         SDL_Keycode k = e.key.key;
         if (k == SDLK_ESCAPE || k == SDLK_AC_BACK) sQuit = true;
         else if (k == SDLK_BACKSPACE) doBackspace();
-        else if (!USE_TEXT_INPUT_EVENTS) { char c; if (keyToChar(e.key.key, e.key.mod, c)) typeChar(c); }
+        else if (!USE_TEXT_INPUT_EVENTS && !e.key.repeat) { char c; if (keyToChar(e.key.key, e.key.mod, c)) typeChar(c); }
         break;
     }
     case SDL_EVENT_TEXT_INPUT:
@@ -2366,11 +2449,11 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID))
+        if (e.button.button == SDL_BUTTON_LEFT && !g_fingerActive && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID))
             g_pressed = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+        if (e.button.button == SDL_BUTTON_LEFT && !g_fingerActive && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
             int id = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
             if (id != B_NONE && id == g_pressed) activate(id);
             g_pressed = B_NONE;
@@ -2417,7 +2500,16 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     V.wdp = W / V.S;
     V.hdp = H / V.S;
 
-    if (std::fabs(V.S - gLastScale) > 0.015f) {
+    if (rd != g_boundRd) {
+        g_boundRd = rd;
+        fthb::invalidateGlyphCache();
+        gLastScale = V.S;
+        if (gFirstLayout) {
+            while (g_fs > 16 && estimateStageNeed(g_fs) > stageAvail()) g_fs--;
+            gFirstLayout = false;
+        }
+        g_text.buildAll(V.S, g_fs); bakeSprites(); layoutWords(); g_snapFollowers = true;
+    } else if (std::fabs(V.S - gLastScale) > 0.015f) {
         gLastScale = V.S;
         if (gFirstLayout) {
             while (g_fs > 16 && estimateStageNeed(g_fs) > stageAvail()) g_fs--;
@@ -2452,8 +2544,16 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
 }
 
 void resetAssets() {
-    if (!sOpen) return;
-    fthb::invalidateGlyphCache(); g_text.buildAll(V.S, g_fs); bakeSprites();
+    fthb::invalidateGlyphCache();
+    if (!sOpen || !g_rd) {
+        g_text.clear();
+        for (SDL_Texture*& t : g_sprite) { if (t) { SDL_DestroyTexture(t); t = nullptr; } }
+        g_boundRd = nullptr;
+        return;
+    }
+    g_boundRd = g_rd;
+    g_text.buildAll(V.S, g_fs);
+    bakeSprites();
 }
 
 }  // namespace Custom

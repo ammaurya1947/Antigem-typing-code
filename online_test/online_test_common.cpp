@@ -1,4 +1,5 @@
 #include "online_test_common.hpp"
+#include "app_prefs.hpp"
 #include "review_page.hpp"
 #include "exam_typing.hpp"
 #include "firebase_client.hpp"
@@ -218,14 +219,19 @@ inline std::vector<unsigned char> rasterize(int id, int N, float sw) {
 
 
 namespace {
+struct IconEntry { SDL_Texture* tex = nullptr; uint64_t last = 0; };
 SDL_Renderer* gIconRen = nullptr;
-std::unordered_map<uint64_t, SDL_Texture*> gIconTex;
+std::unordered_map<uint64_t, IconEntry> gIconTex;
+uint64_t gIconTick = 0;
+constexpr size_t kMaxIconCache = 256;
 }
 
 static void releaseRampCache();
 void releaseIcons() {
-    for (auto& kv : gIconTex) if (kv.second) SDL_DestroyTexture(kv.second);
+    for (auto& kv : gIconTex) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
     gIconTex.clear();
+    gIconTick = 0;
+    gIconRen = nullptr;  // guard against raw pointer reuse across recreated renderers
     releaseRampCache();
 }
 
@@ -239,8 +245,17 @@ void drawIcon(SDL_Renderer* ren, int icon, float cxPx, float cyPx, float sizePx,
     SDL_Texture* tex = nullptr;
     auto it = gIconTex.find(key);
     if (it != gIconTex.end()) {
-        tex = it->second;
+        it->second.last = ++gIconTick;
+        tex = it->second.tex;
     } else {
+        if (gIconTex.size() >= kMaxIconCache) {
+            auto old = gIconTex.begin();
+            for (auto i = gIconTex.begin(); i != gIconTex.end(); ++i) {
+                if (i->second.last < old->second.last) old = i;
+            }
+            if (old->second.tex) SDL_DestroyTexture(old->second.tex);
+            gIconTex.erase(old);
+        }
         std::vector<unsigned char> cov = rasterize(icon, N, strokeUnits);
         if (SDL_Surface* sf = SDL_CreateSurface(N, N, SDL_PIXELFORMAT_RGBA32)) {
             for (int y = 0; y < N; ++y) {
@@ -257,7 +272,7 @@ void drawIcon(SDL_Renderer* ren, int icon, float cxPx, float cyPx, float sizePx,
                 SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
             }
         }
-        gIconTex[key] = tex;
+        if (tex) gIconTex[key] = IconEntry{tex, ++gIconTick};
     }
     if (!tex) return;
     SDL_SetTextureColorMod(tex, r, g, b);
@@ -704,11 +719,15 @@ CandidateEntry parseCandidateJson(const std::string& pid, const std::string& raw
 
 std::string resultRecordToJson(const CandidateEntry& c, const TypingBackend::SessionResult& sr, int sessionIdx) {
     std::string blob = TypingBackend::serializeSessionResultBlob(sr);
-    float sc = computeCompositeScore(sr.netWpm, sr.accuracy);
+    auto cleanF = [](float v) { return std::isfinite(v) ? v : 0.f; };
+    const float netWpm = cleanF(sr.netWpm);
+    const float rawWpm = cleanF(sr.rawWpm);
+    const float acc = cleanF(sr.accuracy);
+    const float sc = cleanF(computeCompositeScore(netWpm, acc));
     char numBuf[128];
     std::snprintf(numBuf, sizeof(numBuf),
                   "\"netWpm\":%.2f,\"rawWpm\":%.2f,\"accuracy\":%.2f,\"score\":%.2f,",
-                  sr.netWpm, sr.rawWpm, sr.accuracy, sc);
+                  netWpm, rawWpm, acc, sc);
     std::ostringstream o;
     o << "{"
       << "\"participantId\":" << qStr(c.participantId) << ","
@@ -763,18 +782,19 @@ void mergeResultRecordIntoCandidate(const std::string& attemptId, const std::str
     float sNet = 0.f, sRaw = 0.f, sAcc = 0.f;
     c.keysTotal = c.keysCorrect = c.keysError = c.wordsCorrect = c.wordsWrong = c.elapsedSec = 0;
     c.reviewBlob.clear();
+    bool anyBlob = false;
     for (const auto& x : c.sess) {
         if (!x.done) continue;
         ++n;
         sNet += x.netWpm; sRaw += x.rawWpm; sAcc += x.accuracy;
         c.keysTotal += x.keysTotal; c.keysCorrect += x.keysCorrect; c.keysError += x.keysError;
         c.wordsCorrect += x.wordsCorrect; c.wordsWrong += x.wordsWrong; c.elapsedSec += x.elapsedSec;
-        if (c.reviewBlob.empty()) c.reviewBlob = x.reviewBlob;
+        if (!x.reviewBlob.empty()) anyBlob = true;  // avoid duplicating multi-KB blob into c.reviewBlob
         c.finishReason = x.finishReason;
     }
     if (n > 0) { c.netWpm = sNet / n; c.rawWpm = sRaw / n; c.accuracy = sAcc / n; }
     c.score     = computeCompositeScore(c.netWpm, c.accuracy);
-    c.hasReview = !c.reviewBlob.empty();
+    c.hasReview = anyBlob;
     if (n >= std::max(1, c.sessionTotal)) c.status = CandidateStatus::Completed;
 }
 
@@ -813,20 +833,46 @@ struct Ctx {
     float tAnim = 0.f;
     float mx = -1e5f, my = -1e5f, downX = -1e5f, downY = -1e5f;
     bool down = false, dragging = false, seenFinger = false;
+    bool hasActiveFinger = false;
+    SDL_FingerID activeFinger = 0;
     bool hasClip = false;
     SDL_FRect hitClip{0, 0, 0, 0};
     std::vector<Hit> hits;
-    std::vector<unsigned char> fontBytes[11];
-    bool bytesDecoded[11] = {};
     std::unordered_map<int, TTF_Font*> fonts;
     std::unordered_map<int, TTF_Font*> devaFonts;
     std::unordered_map<uint64_t, TextTex> textCache;   // keyed by 64-bit hash (no per-call string building)
     std::unordered_map<const bool*, float> toggleAnim;
     float dt = 0.016f;                        // last frame delta (for UI animations)
     float amul = 1.f;                         // global alpha multiplier (entrance fades)
-    std::unordered_map<std::string, float> anim;  // named smooth-animation values
+    std::unordered_map<std::string, std::pair<float, uint64_t>> anim;  // named smooth-animation values
     std::unordered_map<uint64_t, float> wCache;   // measured text widths (avoids re-shaping every frame)
 };
+
+static size_t utf8SeqLen(const std::string& s, size_t i) {
+    if (i >= s.size()) return 0;
+    unsigned char u = (unsigned char)s[i];
+    size_t n = 1;
+    if (u < 0x80) n = 1;
+    else if (u >= 0xC2 && u <= 0xDF) n = 2;
+    else if (u >= 0xE0 && u <= 0xEF) n = 3;
+    else if (u >= 0xF0 && u <= 0xF7) n = 4;
+    else return 1;
+    if (i + n > s.size()) return 1;
+    for (size_t k = 1; k < n; ++k) {
+        unsigned char c = (unsigned char)s[i + k];
+        if (c < 0x80 || c > 0xBF) return 1;
+    }
+    return n;
+}
+
+static std::string firstUtf8Initial(const std::string& s) {
+    if (s.empty()) return "?";
+    size_t n = utf8SeqLen(s, 0);
+    if (n == 1 && (unsigned char)s[0] < 0x80) {
+        return std::string(1, (char)std::toupper((unsigned char)s[0]));
+    }
+    return s.substr(0, n);
+}
 
 static uint64_t hashStr(const std::string& s, uint64_t seed) {
     uint64_t h = 1469598103934665603ULL ^ (seed * 0x9E3779B97F4A7C15ULL);
@@ -834,28 +880,8 @@ static uint64_t hashStr(const std::string& s, uint64_t seed) {
     return h;
 }
 
-static const std::vector<unsigned char>& decodeFB64(Ctx& c, int idx) {
-    idx = std::clamp(idx, 0, 10);
-    if (c.bytesDecoded[idx]) return c.fontBytes[idx];
-    c.bytesDecoded[idx] = true;
-    static int T[256]; static bool init = false;
-    if (!init) {
-        for (int& x : T) x = -1;
-        for (int i = 0; i < 64; ++i)
-            T[(unsigned char)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]] = i;
-        init = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    auto& out = c.fontBytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
-    }
-    return out;
+static const std::vector<unsigned char>& decodeFB64(Ctx&, int idx) {
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 
 static TTF_Font* openMem(Ctx& c, int idx, float px) {
@@ -880,8 +906,7 @@ static TTF_Font* font(Ctx& c, Wt wt, float sz) {
         f = TTF_OpenFont(wt >= SEMI ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf", (float)px);
         if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
-    c.fonts[key] = f;
+    if (f) { TTF_SetFontHinting(f, TTF_HINTING_NORMAL); c.fonts[key] = f; }
     return f;
 }
 
@@ -892,7 +917,7 @@ static TTF_Font* devaFont(Ctx& c, Wt wt, float sz) {
     auto it = c.devaFonts.find(key);
     if (it != c.devaFonts.end()) return it->second;
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
-    c.devaFonts[key] = df;
+    if (df) c.devaFonts[key] = df;
     return df;
 }
 
@@ -926,7 +951,7 @@ static float textW(Ctx& c, const std::string& s, Wt wt, float sz) {
 }
 
 static void evictTextCache(Ctx& c) {
-    // Drop textures that were not used for ~2 s first; wipe everything only if still oversized.
+    // Drop textures unused for ~2 s first; then LRU-evict down to 1200 entries instead of wiping everything.
     if (c.textCache.size() <= 1200) return;
     const uint64_t cutoff = c.frame > 120 ? c.frame - 120 : 0;
     for (auto it = c.textCache.begin(); it != c.textCache.end();) {
@@ -935,9 +960,19 @@ static void evictTextCache(Ctx& c) {
             it = c.textCache.erase(it);
         } else ++it;
     }
-    if (c.textCache.size() > 2400) {
-        for (auto& kv : c.textCache) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
-        c.textCache.clear();
+    if (c.textCache.size() > 1600) {
+        std::vector<std::pair<uint64_t, uint64_t>> order;
+        order.reserve(c.textCache.size());
+        for (const auto& kv : c.textCache) order.emplace_back(kv.second.used, kv.first);
+        const size_t dropN = c.textCache.size() - 1200;
+        std::nth_element(order.begin(), order.begin() + (ptrdiff_t)dropN, order.end());
+        for (size_t i = 0; i < dropN; ++i) {
+            auto it = c.textCache.find(order[i].second);
+            if (it != c.textCache.end()) {
+                if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+                c.textCache.erase(it);
+            }
+        }
     }
 }
 
@@ -968,8 +1003,9 @@ static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz) {
             SDL_DestroySurface(sf);
         }
     }
+    if (!tt.tex) return nullptr;
     auto ins = c.textCache.emplace(k, tt);
-    return ins.first->second.tex ? &ins.first->second : nullptr;
+    return &ins.first->second;
 }
 
 static float drawText(Ctx& c, const std::string& s, float x, float y, Wt wt, float sz, Color col, float am = 1.f) {
@@ -992,9 +1028,7 @@ static std::string clipToW(Ctx& c, const std::string& s, Wt wt, float sz, float 
     if (textW(c, s, wt, sz) <= maxW) return s;
     std::string out;
     for (size_t i = 0; i < s.size();) {
-        unsigned char u = (unsigned char)s[i];
-        size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + n > s.size()) n = s.size() - i;
+        size_t n = utf8SeqLen(s, i);
         std::string cand = out + s.substr(i, n);
         if (textW(c, cand + "...", wt, sz) > maxW) break;
         out = std::move(cand);
@@ -1039,10 +1073,21 @@ static Color withAlpha(Color c, int a) { c.a = (Uint8)std::clamp(a, 0, 255); ret
 // Smoothly chases `target` (exponential). Newly created keys start at `init`.
 static float animTo(Ctx& c, const std::string& key, float target, float speed = 12.f, float init = 0.f) {
     auto it = c.anim.find(key);
-    if (it == c.anim.end()) it = c.anim.emplace(key, init).first;
-    it->second += (target - it->second) * std::min(1.f, c.dt * speed);
-    if (std::fabs(target - it->second) < 0.001f) it->second = target;
-    return it->second;
+    if (it == c.anim.end()) {
+        if (c.anim.size() >= 512) {
+            const uint64_t cutoff = c.frame > 180 ? c.frame - 180 : 0;
+            for (auto aIt = c.anim.begin(); aIt != c.anim.end();) {
+                if (aIt->second.second < cutoff) aIt = c.anim.erase(aIt);
+                else ++aIt;
+            }
+            if (c.anim.size() >= 512) c.anim.clear();
+        }
+        it = c.anim.emplace(key, std::make_pair(init, c.frame)).first;
+    }
+    it->second.second = c.frame;
+    it->second.first += (target - it->second.first) * std::min(1.f, c.dt * speed);
+    if (std::fabs(target - it->second.first) < 0.001f) it->second.first = target;
+    return it->second.first;
 }
 
 static void icon(Ctx& c, int id, float cx, float cy, float size, Color col, float am = 1.f,
@@ -1218,7 +1263,7 @@ static void drawToggle(Ctx& c, float dt, float x, float y, bool& val) {
     addHit(c, SDL_FRect{x - 8.f, y - 11.f, 58.f, 44.f}, [vp] { *vp = !*vp; });
 }
 
-static void drawToggleSm(Ctx& c, float dt, float x, float y, bool& val) {
+static void drawToggleSm(Ctx& c, float dt, float x, float y, bool& val, std::function<void()> onChange = nullptr) {
     auto it = c.toggleAnim.find(&val);
     if (it == c.toggleAnim.end()) it = c.toggleAnim.emplace(&val, val ? 1.f : 0.f).first;
     float tgt = val ? 1.f : 0.f;
@@ -1236,7 +1281,10 @@ static void drawToggleSm(Ctx& c, float dt, float x, float y, bool& val) {
     gradRR(c, tx + 7.f - tr, y + 9.f - tr, tr * 2.f, tr * 2.f, tr, rgb(0xFFFFFF), rgb(0xD5E3F7));
     if (a > 0.5f) icon(c, Gfx::IC_CHECK, tx + 7.f, y + 9.f, 7.5f, rgb(0x2E76E8), (a - 0.5f) * 2.f, 3.f);
     bool* vp = &val;
-    addHit(c, SDL_FRect{x - 9.f, y - 13.f, 52.f, 44.f}, [vp] { *vp = !*vp; });
+    addHit(c, SDL_FRect{x - 9.f, y - 13.f, 52.f, 44.f}, [vp, onChange] {
+        *vp = !*vp;
+        if (onChange) onChange();
+    });
 }
 
 static bool keyToChar(SDL_Keycode k, SDL_Keymod m, char& out) {
@@ -1293,9 +1341,7 @@ static std::vector<std::string> wrapLines(Ctx& c, const std::string& text, Wt wt
                 if (textW(c, w, wt, sz) <= maxW) { line = w; continue; }
                 std::string chk;
                 for (size_t k = 0; k < w.size();) {
-                    unsigned char u = (unsigned char)w[k];
-                    size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-                    if (k + n > w.size()) n = w.size() - k;
+                    size_t n = utf8SeqLen(w, k);
                     std::string pc = w.substr(k, n);
                     if (!chk.empty() && textW(c, chk + pc, wt, sz) > maxW) { out.push_back(chk); chk.clear(); }
                     chk += pc; k += n;
@@ -1418,8 +1464,17 @@ enum FocusTarget { FOC_NONE = 0, FOC_PASSAGE, FOC_NAME, FOC_TARGET };
 
 constexpr int kTargetWpmMax = 300;
 constexpr size_t kNameMaxCp = 40;
+constexpr size_t kMaxPassageBytes = 65536;  // 64 KB custom passage safety cap
 
-struct WrapCache { uint64_t h = 0; float w = 0.f; float sc = 0.f; std::vector<std::string> lines; };
+struct WrapCache {
+    uint64_t h = 0;
+    float w = 0.f;
+    float sc = 0.f;
+    std::string cachedText;
+    std::string cachedLang;
+    int cachedWords = 0;
+    std::vector<std::string> lines;
+};
 
 struct HCState {
     bool open = false;
@@ -1486,97 +1541,8 @@ static void releaseParaBlur(HCState& st) {
     st.paraBlurGeomW = st.paraBlurGeomH = 0;
 }
 
-// Captures the render viewport currently on screen (already rendered this frame), downsamples it
-// heavily to a small texture and applies a few box-blur passes. Reused for every frame while the
-// passage popup stays open so the modal gets a soft blurred backdrop at negligible per-frame cost.
-static void captureParaBlur(HCState& st, int keyW, int keyH) {
-    ui::Ctx& U = st.ui;
-    if (!U.ren) return;
-    if (st.paraBlurTex && st.paraBlurGeomW == keyW && st.paraBlurGeomH == keyH) return;
-    releaseParaBlur(st);
-
-    SDL_Surface* raw = SDL_RenderReadPixels(U.ren, nullptr);
-    if (!raw) return;
-    SDL_Surface* src = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
-    SDL_DestroySurface(raw);
-    if (!src || src->w <= 0 || src->h <= 0) { if (src) SDL_DestroySurface(src); return; }
-
-    const int maxDim = 140;
-    const float k = std::min(1.f, (float)maxDim / (float)std::max(src->w, src->h));
-    const int bw = std::max(8, (int)std::lround(src->w * k));
-    const int bh = std::max(8, (int)std::lround(src->h * k));
-    const size_t n = (size_t)bw * (size_t)bh;
-    std::vector<float> r(n), g(n), b(n);
-    const Uint8* sp = (const Uint8*)src->pixels;
-    for (int y = 0; y < bh; ++y) {
-        const int sy0 = y * src->h / bh;
-        const int sy1 = std::max(sy0 + 1, (y + 1) * src->h / bh);
-        for (int x = 0; x < bw; ++x) {
-            const int sx0 = x * src->w / bw;
-            const int sx1 = std::max(sx0 + 1, (x + 1) * src->w / bw);
-            float sr = 0.f, sg = 0.f, sb = 0.f;
-            int cnt = 0;
-            for (int yy = sy0; yy < sy1; ++yy) {
-                const Uint8* row = sp + (size_t)yy * (size_t)src->pitch;
-                for (int xx = sx0; xx < sx1; ++xx) {
-                    const Uint8* q = row + (size_t)xx * 4;
-                    sr += q[0]; sg += q[1]; sb += q[2]; ++cnt;
-                }
-            }
-            const float inv = cnt > 0 ? 1.f / (float)cnt : 0.f;
-            const size_t o = (size_t)y * (size_t)bw + (size_t)x;
-            r[o] = sr * inv; g[o] = sg * inv; b[o] = sb * inv;
-        }
-    }
-    SDL_DestroySurface(src);
-
-    auto boxPass = [&](std::vector<float>& ch, std::vector<float>& tmp, int rad, bool horiz) {
-        if (rad <= 0) return;
-        const int lines = horiz ? bh : bw;
-        const int len = horiz ? bw : bh;
-        const float inv = 1.f / (float)(2 * rad + 1);
-        for (int l = 0; l < lines; ++l) {
-            auto at = [&](int i) -> float& {
-                return horiz ? ch[(size_t)l * (size_t)bw + (size_t)i] : ch[(size_t)i * (size_t)bw + (size_t)l];
-            };
-            auto to = [&](int i) -> float& {
-                return horiz ? tmp[(size_t)l * (size_t)bw + (size_t)i] : tmp[(size_t)i * (size_t)bw + (size_t)l];
-            };
-            float s = 0.f;
-            for (int i = -rad; i <= rad; ++i) s += at(std::clamp(i, 0, len - 1));
-            for (int i = 0; i < len; ++i) {
-                to(i) = s * inv;
-                s += at(std::clamp(i + rad + 1, 0, len - 1)) - at(std::clamp(i - rad, 0, len - 1));
-            }
-        }
-        ch.swap(tmp);
-    };
-    std::vector<float> tmp(n);
-    const int rad = std::max(2, std::min(4, bw / 32));
-    for (int pass = 0; pass < 2; ++pass) {
-        for (std::vector<float>* ch : {&r, &g, &b}) {
-            boxPass(*ch, tmp, rad, true);
-            boxPass(*ch, tmp, rad, false);
-        }
-    }
-
-    std::vector<Uint8> px(n * 4);
-    for (size_t i = 0; i < n; ++i) {
-        px[i * 4 + 0] = (Uint8)std::clamp((int)std::lround(r[i]), 0, 255);
-        px[i * 4 + 1] = (Uint8)std::clamp((int)std::lround(g[i]), 0, 255);
-        px[i * 4 + 2] = (Uint8)std::clamp((int)std::lround(b[i]), 0, 255);
-        px[i * 4 + 3] = 255;
-    }
-    SDL_Texture* tex = SDL_CreateTexture(U.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, bw, bh);
-    if (tex) {
-        SDL_UpdateTexture(tex, nullptr, px.data(), bw * 4);
-        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
-    }
-    st.paraBlurTex = tex;
-    st.paraBlurW = bw; st.paraBlurH = bh;
-    st.paraBlurGeomW = keyW; st.paraBlurGeomH = keyH;
-}
+// Fast translucent scrim overlay instead of blocking GPU->CPU SDL_RenderReadPixels readback.
+static void captureParaBlur(HCState&, int, int) {}
 
 static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr) {
     float disp = 0.f;
@@ -1634,13 +1600,34 @@ static void appendCapped(std::string& dst, const std::string& src, size_t maxCp)
     size_t cp = utf8Count(dst);
     for (size_t i = 0; i < src.size();) {
         unsigned char u = (unsigned char)src[i];
-        size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + n > src.size()) n = src.size() - i;
+        size_t n = ui::utf8SeqLen(src, i);
         if (u < 32 || u == 127) { i += n; continue; }
         if (cp >= maxCp) break;
         dst.append(src, i, n);
         ++cp; i += n;
     }
+}
+
+static bool appendPassageCapped(std::string& dst, const std::string& src, size_t maxBytes = kMaxPassageBytes) {
+    if (dst.size() >= maxBytes) return false;
+    const size_t avail = maxBytes - dst.size();
+    if (src.size() <= avail) {
+        dst.append(src);
+        return true;
+    }
+    size_t keep = avail;
+    while (keep > 0 && ((unsigned char)src[keep] & 0xC0) == 0x80) --keep;
+    dst.append(src.data(), keep);
+    return false;
+}
+
+static int cachedWordCount(WrapCache& wc, const std::string& text) {
+    if (wc.cachedText != text) {
+        wc.cachedText = text;
+        wc.cachedWords = ui::countWords(text);
+        wc.h = 0;  // force wrap refresh too
+    }
+    return wc.cachedWords;
 }
 
 struct SessRef {
@@ -1757,12 +1744,12 @@ static void insertFocusedText(const std::string& s) {
     if (!p) return;
     const std::string lang = st.paraPopup ? st.draftLang : sref(st.cur).lang;
     if (lang == "hi" && s.size() == 1 && (unsigned char)s[0] >= 32 && (unsigned char)s[0] < 127) {
-        if (s[0] == ' ') { *p += ' '; return; }
+        if (s[0] == ' ') { appendPassageCapped(*p, " "); return; }
         if (s[0] == 'z' || s[0] == 'Z') return;
-        *p += HindiKeymap::mapChar(s, true);
+        appendPassageCapped(*p, HindiKeymap::mapChar(s, true));
         return;
     }
-    *p += s;
+    if (!appendPassageCapped(*p, s)) pushToast("Passage limit reached (64 KB max)");
 }
 
 static void handleBackspace() {
@@ -1776,6 +1763,63 @@ static void handleBackspace() {
     if (std::string* p = focusedPassage()) TTS::Utils::popLastUtf8(*p);
 }
 
+static void saveHostPrefs(const HCState& st) {
+    if (!st.open) return;
+    const TestSettings& s = st.draft.settings;
+    const bool live = (s.roomMode == "live");
+    AppPrefs::update([&](AppPrefs::State& p) {
+        AppPrefs::OnlineHostPrefs& hp = live ? p.onlineLive : p.onlineRoom;
+        hp.saved = true;
+        hp.language = (s.language == "hi") ? "hi" : "en";
+        hp.durationMin = std::clamp(s.durationMin, 1, 20);
+        hp.useBackspace = s.useBackspace;
+        hp.highlightRunning = s.highlightRunning;
+        hp.highlightWrong = s.highlightWrong;
+        hp.colorCorrect = s.colorCorrect;
+        hp.qualifyEnabled = st.qualifyEnabled;
+        hp.targetWpm = std::clamp(s.targetWpm, 0, 200);
+        if (live) {
+            hp.secondSessionEnabled = s.secondSessionEnabled;
+            hp.breakSec = std::clamp(s.breakSec, 5, 600);
+            hp.language2 = (s.language2 == "hi") ? "hi" : "en";
+            hp.durationMin2 = std::clamp(s.durationMin2, 1, 20);
+            hp.useBackspace2 = s.useBackspace2;
+            hp.highlightRunning2 = s.highlightRunning2;
+            hp.highlightWrong2 = s.highlightWrong2;
+            hp.colorCorrect2 = s.colorCorrect2;
+        }
+    });
+}
+
+static void loadHostPrefsInto(HCState& st) {
+    const auto& pr = AppPrefs::get();
+    const bool live = (st.createMode == "live");
+    const AppPrefs::OnlineHostPrefs& hp = live ? pr.onlineLive : pr.onlineRoom;
+    if (!hp.saved) return;
+    TestSettings& s = st.draft.settings;
+    s.language = (hp.language == "hi") ? "hi" : "en";
+    s.durationMin = std::clamp(hp.durationMin, 1, 20);
+    s.useBackspace = hp.useBackspace;
+    s.highlightRunning = hp.highlightRunning;
+    s.highlightWrong = hp.highlightWrong;
+    s.colorCorrect = hp.colorCorrect;
+    s.colorWrong = hp.colorCorrect;
+    st.qualifyEnabled = hp.qualifyEnabled;
+    s.targetWpm = std::clamp(hp.targetWpm, 0, 200);
+    st.targetStr = std::to_string(s.targetWpm > 0 ? s.targetWpm : 30);
+    if (live) {
+        s.secondSessionEnabled = hp.secondSessionEnabled;
+        s.breakSec = std::clamp(hp.breakSec, 5, 600);
+        s.language2 = (hp.language2 == "hi") ? "hi" : "en";
+        s.durationMin2 = std::clamp(hp.durationMin2, 1, 20);
+        s.useBackspace2 = hp.useBackspace2;
+        s.highlightRunning2 = hp.highlightRunning2;
+        s.highlightWrong2 = hp.highlightWrong2;
+        s.colorCorrect2 = hp.colorCorrect2;
+        s.colorWrong2 = hp.colorCorrect2;
+    }
+}
+
 static void setLanguage(const std::string& lang) {
     HCState& st = HC();
     SessRef r = sref(st.cur);
@@ -1784,6 +1828,7 @@ static void setLanguage(const std::string& lang) {
     if (st.cur == 0) st.draft.settings.language = lang;
     if (!r.custom && !r.text.empty()) { r.text.clear(); r.topic.clear(); pushToast("Language changed - choose the passage again"); }
     if (st.paraPopup) { st.draftLang = lang; st.draftText.clear(); st.draftTopic.clear(); st.paraScrollY = 0.f; }
+    saveHostPrefs(st);
 }
 
 static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float ly, bool inside) {
@@ -1826,12 +1871,16 @@ static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float l
         break;
     case SDL_EVENT_FINGER_DOWN:
         st.ui.seenFinger = true;
+        if (st.ui.hasActiveFinger) break;
         if (!inside) { setFocus(st, FOC_NONE); break; }
+        st.ui.hasActiveFinger = true;
+        st.ui.activeFinger = e.tfinger.fingerID;
         st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
         st.ui.down = true; st.ui.dragging = false;
         break;
     case SDL_EVENT_FINGER_MOTION:
         st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
         if (!inside && !st.ui.down) break;
         if (st.ui.down) {
             if (!st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
@@ -1842,6 +1891,8 @@ static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float l
     case SDL_EVENT_FINGER_UP:
     case SDL_EVENT_FINGER_CANCELED:
         st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
+        st.ui.hasActiveFinger = false;
         st.ui.mx = vx; st.ui.my = vy;
         {
             bool tap = (e.type == SDL_EVENT_FINGER_UP) && st.ui.down && !st.ui.dragging;
@@ -1869,13 +1920,13 @@ static void handleConfigEvent(HCState& st, const SDL_Event& e, float lx, float l
                 } else if (st.focus == FOC_TARGET) {
                     insertFocusedText(clip);
                 } else if (std::string* p = focusedPassage()) {
-                    *p += clip;
+                    if (!appendPassageCapped(*p, clip)) pushToast("Passage truncated to 64 KB limit");
                 }
                 SDL_free(clip);
             }
         } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
             if (st.focus == FOC_NAME || st.focus == FOC_TARGET) setFocus(st, FOC_NONE);
-            else if (std::string* p = focusedPassage()) *p += '\n';
+            else if (std::string* p = focusedPassage()) appendPassageCapped(*p, "\n");
         } else if (!e.key.repeat && (!st.ui.win || !SDL_TextInputActive(st.ui.win))) {
             char ch = 0;
             if (!ctrl && ui::keyToChar(k, m, ch)) insertFocusedText(std::string(1, ch));
@@ -1906,7 +1957,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
     st.draftLang.clear(); st.draftTopic.clear(); st.draftText.clear();
     st.targetStr = "30";
     g_arMode = false;
-    for (auto& w : st.wrap) { w.h = 0; w.lines.clear(); }
+    for (auto& w : st.wrap) { w.h = 0; w.cachedText.clear(); w.cachedLang.clear(); w.cachedWords = 0; w.lines.clear(); }
 
     st.draft = HostCreateDraft{};
     TestSettings& s = st.draft.settings;
@@ -1927,6 +1978,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
     s.passageIsCustom2 = true;
     s.language2 = "en";
     st.qualifyEnabled = false;
+    loadHostPrefsInto(st);
     st.focus = FOC_NONE;
     st.open = true;
 
@@ -1937,6 +1989,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
 void close() {
     HCState& st = HC();
     if (!st.open) return;
+    saveHostPrefs(st);
     st.open = false;
     st.drop = 0;
     st.paraPopup = 0;
@@ -1946,7 +1999,10 @@ void close() {
 }
 
 bool isOpen() { return HC().open; }
-void setCreateMode(const std::string& mode) { HC().createMode = (mode == "live") ? "live" : "room"; }
+void setCreateMode(const std::string& mode) {
+    if (HC().open) saveHostPrefs(HC());
+    HC().createMode = (mode == "live") ? "live" : "room";
+}
 std::string createMode() { return HC().createMode; }
 void resetAssets() { releaseParaBlur(HC()); ui::releaseAssets(HC().ui); Gfx::releaseIcons(); }
 bool wantsRightParagraphPanel() { return false; }   // all passage modes now use the in-page popup
@@ -2044,6 +2100,7 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
                         [v, isDur] {
                             if (isDur) sref(HC().cur).dur = v; else HC().draft.settings.breakSec = v;
                             HC().drop = 0;
+                            saveHostPrefs(HC());
                         }, cellW);
     }
 }
@@ -2079,16 +2136,8 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
 
     ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] {});   // tap outside swallows background
 
-    // Blurred snapshot of the config page behind the popup, with a gentle scrim on top.
-    if (st.paraBlurTex) {
-        SDL_SetTextureColorMod(st.paraBlurTex, 255, 255, 255);
-        SDL_SetTextureAlphaMod(st.paraBlurTex, 255);
-        SDL_FRect dst{0.f, 0.f, W * U.sc, H * U.sc};
-        SDL_RenderTexture(U.ren, st.paraBlurTex, nullptr, &dst);
-    } else {
-        ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BG0);
-    }
-    ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BLACK, 0.40f);
+    // Fast translucent dark scrim behind the popup (no blocking GPU->CPU readback).
+    ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::rgb(0x060A14, 192));
 
     // Phone/fullscreen: reach the very top and fill the window height. Larger screens: hug content.
     const bool phoneLike = fullscreen || (W < 560.f);
@@ -2233,10 +2282,14 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
         } else {
             WrapCache& wc = st.wrap[2];
             const float wrapW = cw - 30.f;
-            const uint64_t hsh = ui::hashStr(st.draftText, ui::hashStr(st.draftLang, 202ULL));
-            if (wc.h != hsh || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
+            if (wc.cachedText != st.draftText) {
+                wc.cachedText = st.draftText;
+                wc.cachedWords = ui::countWords(st.draftText);
+                wc.h = 0;
+            }
+            if (wc.h == 0 || wc.cachedLang != st.draftLang || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
                 wc.lines = ui::wrapLines(U, st.draftText, ui::REG, 12.5f, wrapW);
-                wc.h = hsh; wc.w = wrapW; wc.sc = U.sc;
+                wc.h = 1; wc.cachedLang = st.draftLang; wc.w = wrapW; wc.sc = U.sc;
             }
             const auto& lines = wc.lines;
             const float lineH = 18.f;
@@ -2255,7 +2308,7 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
         }
         ui::clipRect(U, vp);
         y += boxH + 10.f;
-        int words = ui::countWords(st.draftText);
+        int words = cachedWordCount(st.wrap[2], st.draftText);
         std::string wStr = "Words: " + std::to_string(words);
         float wbw = std::max(92.f, ui::textW(U, wStr, ui::SEMI, 11.5f) + 32.f);
         ui::fillRRect(U, vp.x, y, wbw, 30.f, 15.f, ui::rgb(0x151D30));
@@ -2273,7 +2326,11 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
                 if (char* cl = SDL_GetClipboardText()) {
                     std::string txt(cl);
                     SDL_free(cl);
-                    if (!txt.empty()) { HC().draftText = txt; setFocus(HC(), FOC_PASSAGE); }
+                    if (!txt.empty()) {
+                        HC().draftText.clear();
+                        if (!appendPassageCapped(HC().draftText, txt)) pushToast("Passage truncated to 64 KB limit");
+                        setFocus(HC(), FOC_PASSAGE);
+                    }
                 }
             });
         } else {
@@ -2419,6 +2476,7 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
 bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embeddedInHub) {
     HCState& st = HC();
     if (!st.open || !ren) return false;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, areaW); st.ui.pxH = std::max(64, areaH);
     st.cfgPxW = st.ui.pxW; st.cfgPxH = st.ui.pxH;
@@ -2531,6 +2589,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                     s2.draft.settings.secondSessionEnabled = true;
                     s2.cur = 1;
                     setFocus(s2, FOC_NONE);
+                    saveHostPrefs(s2);
                 });
             } else {
                 // break-time dropdown between session 1 and session 2
@@ -2550,7 +2609,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                     float xcx = t2.x + t2.w - 2.f, xcy = t2.y + 2.f;
                     ui::fillRRect(U, xcx - 9.f, xcy - 9.f, 18.f, 18.f, 9.f, ui::rgb(0xB12A35));
                     ui::icon(U, Gfx::IC_X, xcx, xcy, 10.f, ui::PUREW, 1.f, 3.f);
-                    ui::addHit(U, SDL_FRect{xcx - 20.f, xcy - 20.f, 40.f, 40.f}, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; });
+                    ui::addHit(U, SDL_FRect{xcx - 20.f, xcy - 20.f, 40.f, 40.f}, [] { HC().draft.settings.secondSessionEnabled = false; HC().cur = 0; saveHostPrefs(HC()); });
                 }
             }
         }
@@ -2647,7 +2706,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         const float txx = x + 44.f, tmax = w - 44.f - 48.f;
         ui::drawText(U, ui::clipToW(U, title, ui::SEMI, 12.f, tmax), txx, yy + h * 0.5f - 14.5f, ui::SEMI, 12.f, ui::WHITE);
         ui::drawText(U, ui::clipToW(U, sub, ui::REG, 10.4f, tmax), txx, yy + h * 0.5f + 1.5f, ui::REG, 10.4f, ui::rgb(0x98AAC3));
-        ui::drawToggleSm(U, dt, x + w - 42.f, yy + (h - 18.f) * 0.5f, val);
+        ui::drawToggleSm(U, dt, x + w - 42.f, yy + (h - 18.f) * 0.5f, val, [] {
+            HC().draft.settings.colorWrong = HC().draft.settings.colorCorrect;
+            HC().draft.settings.colorWrong2 = HC().draft.settings.colorCorrect2;
+            saveHostPrefs(HC());
+        });
     };
     auto stagger = [&](int idx, float y) {
         float e = ui::easeOut((st.openT - 0.05f * (float)idx) / 0.4f);
@@ -2733,10 +2796,14 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             } else {
                 WrapCache& wc = st.wrap[cur];
                 const float wrapW = bw - 30.f;
-                const uint64_t hsh = ui::hashStr(R.text, ui::hashStr(R.lang, (uint64_t)cur + 17ULL));
-                if (wc.h != hsh || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
+                if (wc.cachedText != R.text) {
+                    wc.cachedText = R.text;
+                    wc.cachedWords = ui::countWords(R.text);
+                    wc.h = 0;
+                }
+                if (wc.h == 0 || wc.cachedLang != R.lang || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
                     wc.lines = ui::wrapLines(U, R.text, ui::REG, 12.5f, wrapW);
-                    wc.h = hsh; wc.w = wrapW; wc.sc = U.sc;
+                    wc.h = 1; wc.cachedLang = R.lang; wc.w = wrapW; wc.sc = U.sc;
                 }
                 const auto& lines = wc.lines;
                 const float lineH = 18.f;
@@ -2755,7 +2822,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             }
             ui::clipRect(U, vp);
             cy += boxH + 10.f;
-            int wc = ui::countWords(R.text);
+            int wc = cachedWordCount(st.wrap[cur], R.text);
             std::string wStr = "Words: " + std::to_string(wc);
             float wbw = std::max(92.f, ui::textW(U, wStr, ui::SEMI, 11.5f) + 32.f);
             ui::fillRRect(U, bx, cy, wbw, 30.f, 15.f, ui::rgb(0x151D30));
@@ -2770,7 +2837,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 ui::labelIcon(U, sb, "Paste", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CLIPBOARD, 14.f, false);
                 ui::addHit(U, sb, [] {
                     if (char* cl = SDL_GetClipboardText()) {
-                        if (*cl) { sref(HC().cur).text = cl; HC().focus = FOC_PASSAGE; pushToast("Paragraph pasted"); }
+                        if (*cl) {
+                            auto& dst = sref(HC().cur).text;
+                            dst.clear();
+                            if (appendPassageCapped(dst, cl)) pushToast("Paragraph pasted");
+                            else pushToast("Paragraph pasted (truncated to 64 KB)");
+                            HC().focus = FOC_PASSAGE;
+                        }
                         SDL_free(cl);
                     }
                 });
@@ -2791,7 +2864,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 ui::drawText(U, ui::clipToW(U, "Tap Library or AR Typing above, pick one, then Select.",
                                             ui::REG, 11.5f, bw - 32.f), bx + 16.f, cy + 38.f, ui::REG, 11.5f, ui::rgb(0x98AAC3));
             } else {
-                std::string top = R.topic + "  (" + std::to_string(ui::countWords(R.text)) + " words)";
+                std::string top = R.topic + "  (" + std::to_string(cachedWordCount(st.wrap[cur], R.text)) + " words)";
                 ui::icon(U, Gfx::IC_CHECK, bx + 22.f, cy + 20.f, 16.f, ui::GREEN, 1.f, 2.6f);
                 ui::drawText(U, ui::clipToW(U, top, ui::BOLD, 12.5f, bw - 56.f), bx + 40.f, cy + 11.f, ui::BOLD, 12.5f, ui::GOLD);
                 ui::drawText(U, ui::clipToW(U, R.text, ui::REG, 11.5f, bw - 32.f), bx + 16.f, cy + 39.f, ui::REG, 11.5f, ui::rgb(0xB8C8DF));
@@ -2845,6 +2918,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 if (s2.draft.settings.targetWpm <= 0) { s2.targetStr = "30"; s2.draft.settings.targetWpm = 30; }
                 setFocus(s2, FOC_TARGET);
             } else if (s2.focus == FOC_TARGET) setFocus(s2, FOC_NONE);
+            saveHostPrefs(s2);
         });
         if (on) {
             SDL_FRect in{x + w - 16.f - inW, yy + (h - 40.f) * 0.5f, inW, 40.f};
@@ -2950,6 +3024,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             }
             out.settings.targetAccuracy = 0;
             if (!s.qualifyEnabled) out.settings.targetWpm = 0;
+            saveHostPrefs(s);
             s.publishBusy = true;
             if (s.onPublish) s.onPublish(out);
         });
@@ -3000,6 +3075,7 @@ void onEventFullscreenPopup(const SDL_Event& e, float lx, float ly, int fw, int 
 void stepAndDrawParaPopupFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
     HCState& st = HC();
     if (!st.open || !st.paraPopup || !ren) return;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     st.ui.ren = ren;
     applyFullscreenPopupGeometry(st, fw, fh);
     st.ui.hits.clear();
@@ -3059,8 +3135,10 @@ static void liveChip(ui::Ctx& U, float x, float y, const char* label, ui::Color 
 static void ringArc(ui::Ctx& U, float cx, float cy, float r, float thick, float a0, float a1, ui::Color col) {
     if (a1 <= a0 + 0.001f) return;
     const int segs = std::max(2, (int)std::ceil((a1 - a0) / 0.09f));
-    std::vector<SDL_Vertex> v((size_t)(segs + 1) * 2);
-    std::vector<int> idx((size_t)segs * 6);
+    static thread_local std::vector<SDL_Vertex> v;
+    static thread_local std::vector<int> idx;
+    v.resize((size_t)(segs + 1) * 2);
+    idx.resize((size_t)segs * 6);
     SDL_FColor fc{col.r / 255.f, col.g / 255.f, col.b / 255.f, col.a / 255.f * U.amul};
     const float ro = (r + thick * 0.5f) * U.sc, ri = (r - thick * 0.5f) * U.sc;
     for (int i = 0; i <= segs; ++i) {
@@ -3150,6 +3228,8 @@ struct EIState {
     SDL_FRect instrRect{0.f, 0.f, 0.f, 0.f};
     std::vector<std::string> topic[2];   // wrapped passage titles (cached per width)
     float topicW = 0.f, topicSc = 0.f;
+    std::vector<std::string> declLines;  // cached declaration wrap
+    float declW = 0.f, declSc = 0.f;
     ui::Ctx ui;
 };
 static EIState& EI() { static EIState s; return s; }
@@ -3183,8 +3263,7 @@ static void appendName(std::string& dst, const std::string& txt) {
     for (unsigned char c : dst) if ((c & 0xC0) != 0x80) ++cp;
     for (size_t i = 0; i < txt.size();) {
         unsigned char u = (unsigned char)txt[i];
-        size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + n > txt.size()) n = txt.size() - i;
+        size_t n = ui::utf8SeqLen(txt, i);
         if (u >= 32 && u != 127) {
             if (cp >= 32) break;
             dst.append(txt, i, n);
@@ -3240,8 +3319,11 @@ static std::vector<std::string> buildInstructions(const TestSettings& ts) {
 template <class FL, class FR>
 static void edgeShape(ui::Ctx& U, float y0, float y1, FL left, FR right, ui::Color top, ui::Color bot, ui::Color line) {
     const int n = std::max(8, (int)((y1 - y0) / 2.f));
-    std::vector<SDL_Vertex> v; std::vector<int> idx;
-    v.reserve((size_t)(n + 1) * 2); idx.reserve((size_t)n * 6);
+    static thread_local std::vector<SDL_Vertex> v;
+    static thread_local std::vector<int> idx;
+    v.clear(); idx.clear();
+    v.reserve((size_t)(n + 1) * 2 + (size_t)(n + 2) * 8);
+    idx.reserve((size_t)n * 6 + (size_t)(n + 2) * 12);
     for (int i = 0; i <= n; ++i) {
         const float t = (float)i / (float)n, y = y0 + (y1 - y0) * t;
         const ui::Color c = ui::lerpC(top, bot, t);
@@ -3299,6 +3381,8 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const RoomInfo& ro
     for (int i = 0; i < 2; ++i) st.words[i] = ui::countWords(sessionPassageText(st.room.settings, i));
     st.instrScroll = 0.f;
     st.topicW = 0.f;
+    st.declLines.clear();
+    st.declW = 0.f;
     st.instrRect = SDL_FRect{0.f, 0.f, 0.f, 0.f};
     st.open = true;
     st.ui.tAnim = 0.f;
@@ -3373,14 +3457,18 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     case SDL_EVENT_FINGER_DOWN:
         st.ui.seenFinger = true;
+        if (st.ui.hasActiveFinger) break;
+        st.ui.hasActiveFinger = true;
+        st.ui.activeFinger = e.tfinger.fingerID;
         st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
         st.ui.down = true; st.ui.dragging = false;
         break;
     case SDL_EVENT_FINGER_MOTION:
         st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
         if (st.ui.down) {
             if (!st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
-            if (st.ui.dragging) st.scrollY -= (vy - st.ui.my);
+            if (st.ui.dragging) (ui::ptIn(st.instrRect, st.ui.downX, st.ui.downY) ? st.instrScroll : st.scrollY) -= (vy - st.ui.my);
         }
         st.ui.mx = vx; st.ui.my = vy;
         break;
@@ -3389,7 +3477,11 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     case SDL_EVENT_FINGER_CANCELED: {
         bool isMouse = (e.type == SDL_EVENT_MOUSE_BUTTON_UP);
         if (isMouse && (e.button.button != SDL_BUTTON_LEFT || (st.ui.seenFinger && e.button.which == SDL_TOUCH_MOUSEID))) break;
-        if (!isMouse) st.ui.seenFinger = true;
+        if (!isMouse) {
+            st.ui.seenFinger = true;
+            if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
+            st.ui.hasActiveFinger = false;
+        }
         st.ui.mx = vx; st.ui.my = vy;
         bool tap = (e.type != SDL_EVENT_FINGER_CANCELED) && st.ui.down && !st.ui.dragging;
         st.ui.down = false; st.ui.dragging = false;
@@ -3409,6 +3501,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     EIState& st = EI();
     if (!st.open || !ren) return false;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     ui::Ctx& U = st.ui;
     U.ren = ren;
     float oldSc = U.sc;
@@ -3461,11 +3554,19 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     auto langName = [](const std::string& l) { return l == "hi" ? std::string("Hindi") : std::string("English"); };
 
     // ---------- candidate panel (declaration + start) ----------
+    auto getDeclLines = [&](float maxW) -> const std::vector<std::string>& {
+        if (st.declLines.empty() || std::fabs(st.declW - maxW) > 0.5f || std::fabs(st.declSc - U.sc) > 0.001f) {
+            static const std::string kDecl = "I have read and understood all the instructions and test details above. I am ready to begin the exam.";
+            st.declLines = ui::wrapLines(U, kDecl, ui::MED, 11.5f, maxW);
+            st.declW = maxW;
+            st.declSc = U.sc;
+        }
+        return st.declLines;
+    };
     auto drawPanel = [&](float x, float y, float w) -> float {
         const float inner = 18.f;
         const float lineH = 15.f;
-        const std::string decl = "I have read and understood all the instructions and test details above. I am ready to begin the exam.";
-        auto lines = ui::wrapLines(U, decl, ui::MED, 11.5f, w - inner * 2.f - 36.f);
+        const auto& lines = getDeclLines(w - inner * 2.f - 36.f);
         const float h = 196.f + std::max(46.f, (float)lines.size() * lineH + 8.f);
         screens::card(U, x, y, w, h, accent);
         float cy = y + 14.f;
@@ -3725,8 +3826,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     if (wide) {   // right column: instructions on top, candidate details underneath
         U.amul = ui::easeOut((st.openT - 0.2f) / 0.4f);
-        const std::string decl = "I have read and understood all the instructions and test details above. I am ready to begin the exam.";
-        const float ph = 196.f + std::max(46.f, (float)ui::wrapLines(U, decl, ui::MED, 11.5f, panelW - 72.f).size() * 15.f + 8.f);
+        const float ph = 196.f + std::max(46.f, (float)getDeclLines(panelW - 72.f).size() * 15.f + 8.f);
         const float ih = std::max(120.f, areaH - ph - 12.f);
         drawInstr(panelX, areaY, panelW, ih);
         drawPanel(panelX, areaY + ih + 12.f, panelW);
@@ -3766,7 +3866,11 @@ static BSState& BS() { static BSState s; return s; }
 
 static float remainingSec() {
     BSState& st = BS();
+    if (st.info.nextStartEpochMs <= 0) {
+        return std::max(0.f, st.totalSec - st.openT);
+    }
     int64_t now = st.nowFn ? st.nowFn() : 0;
+    if (now <= 0) return std::max(0.f, st.totalSec - st.openT);
     return (float)(st.info.nextStartEpochMs - now) / 1000.f;
 }
 
@@ -3785,11 +3889,19 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Info& info,
     st.open = true;
     st.openT = 0.f;
     st.ui.tAnim = 0.f;
-    st.totalSec = std::max(1.f, remainingSec());
+    st.ui.down = false;
+    st.ui.dragging = false;
+    st.ui.hasActiveFinger = false;
+    if (info.nextStartEpochMs <= 0) {
+        st.totalSec = 30.f;
+    } else {
+        int64_t now = st.nowFn ? st.nowFn() : 0;
+        st.totalSec = (now > 0) ? std::max(1.f, (float)(info.nextStartEpochMs - now) / 1000.f) : 30.f;
+    }
     screens::stdScale(st.ui, fw, fh);
     if (win) SDL_StopTextInput(win);
 }
-void close() { BS().open = false; }
+void close() { BS().open = false; BS().ui.down = false; BS().ui.dragging = false; BS().ui.hasActiveFinger = false; }
 bool isOpen() { return BS().open; }
 void resetAssets() { ui::releaseAssets(BS().ui); Gfx::releaseIcons(); }
 
@@ -3804,12 +3916,57 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
     };
     switch (e.type) {
-    case SDL_EVENT_MOUSE_MOTION: st.ui.mx = vx; st.ui.my = vy; break;
-    case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT && (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) { st.ui.mx = vx; st.ui.my = vy; tapAt(); }
+    case SDL_EVENT_KEY_DOWN:
+        if (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK) {
+            auto cb = st.onLeave;
+            if (cb) cb();
+        }
         break;
-    case SDL_EVENT_FINGER_DOWN: st.ui.seenFinger = true; st.ui.mx = vx; st.ui.my = vy; break;
-    case SDL_EVENT_FINGER_UP: st.ui.seenFinger = true; st.ui.mx = vx; st.ui.my = vy; tapAt(); break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (st.ui.seenFinger && e.motion.which == SDL_TOUCH_MOUSEID) break;
+        if (st.ui.down && !st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
+        st.ui.mx = vx; st.ui.my = vy;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (e.button.button == SDL_BUTTON_LEFT && (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+            st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
+            st.ui.down = true; st.ui.dragging = false;
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e.button.button == SDL_BUTTON_LEFT && (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+            bool tap = st.ui.down && !st.ui.dragging;
+            st.ui.down = false; st.ui.dragging = false;
+            st.ui.mx = vx; st.ui.my = vy;
+            if (tap) tapAt();
+        }
+        break;
+    case SDL_EVENT_FINGER_DOWN:
+        st.ui.seenFinger = true;
+        if (st.ui.hasActiveFinger) break;
+        st.ui.hasActiveFinger = true;
+        st.ui.activeFinger = e.tfinger.fingerID;
+        st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
+        st.ui.down = true; st.ui.dragging = false;
+        break;
+    case SDL_EVENT_FINGER_MOTION:
+        st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
+        if (st.ui.down && !st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
+        st.ui.mx = vx; st.ui.my = vy;
+        break;
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+        st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
+        st.ui.hasActiveFinger = false;
+        {
+            bool tap = (e.type == SDL_EVENT_FINGER_UP) && st.ui.down && !st.ui.dragging;
+            st.ui.down = false; st.ui.dragging = false;
+            st.ui.mx = vx; st.ui.my = vy;
+            if (tap) tapAt();
+        }
+        break;
     default: break;
     }
 }
@@ -3817,6 +3974,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     BSState& st = BS();
     if (!st.open || !ren) return false;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     ui::Ctx& U = st.ui;
     U.ren = ren;
     float oldSc = U.sc;
@@ -4012,10 +4170,37 @@ struct RSState {
     float endConfirmT = 0.f;
     uint64_t lastRev = 0;
     int reviewSess = 0;          // which session's review is shown (multi-session tests)
+    int sessionWords[2] = {0, 0};
     ui::Ctx ui;
 };
 
 static RSState& RS() { static RSState s; return s; }
+
+static void reviewLayout(const RSState& st, float& leftX, float& leftY, float& leftW, float& leftH,
+                         float& stageX, float& stageY, float& stageW, float& stageH, bool& portrait) {
+    const float W = st.ui.W, H = st.ui.H;
+    portrait = (W < 700.f);
+    if (portrait) {
+        const float pad = 12.f;
+        leftX = pad;
+        leftW = std::max(200.f, W - 2.f * pad);
+        leftY = (sessionCount(st.room.settings) > 1) ? 94.f : 56.f;
+        leftH = std::clamp(H * 0.27f, 128.f, 210.f);
+        stageX = pad;
+        stageW = leftW;
+        stageY = leftY + leftH + 10.f;
+        stageH = std::max(160.f, H - stageY - 12.f);
+    } else {
+        leftX = (W < 1080.f) ? 16.f : 24.f;
+        leftW = (W < 1080.f) ? 248.f : 296.f;
+        leftY = (sessionCount(st.room.settings) > 1) ? 94.f : 84.f;
+        leftH = H - leftY - 18.f;
+        stageX = leftX + leftW + 16.f;
+        stageW = std::max(300.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
+        stageY = 0.f;
+        stageH = H;
+    }
+}
 
 static bool inRulesSlider(float vx, float vy) {
     RSState& st = RS();
@@ -4088,6 +4273,7 @@ static void openReviewFor(const std::string& pid) {
         st.scrollY = 0.f;
     }
     st.reviewPid = pid;
+    st.reviewSess = 0;
     st.rvLoadedPid.clear();
     st.rvLoadedBlob.clear();
     st.rvPx = st.rvPy = st.rvPw = st.rvPh = 0;
@@ -4255,6 +4441,10 @@ static void drawReviewList(RSState& st, float x, float y, float w, float h) {
     float ry = vp.y - st.scrollY;
     bool insideList = ui::ptIn(vp, U.mx, U.my);
     for (size_t i = 0; i < rows.size(); ++i) {
+        if (ry + rh < vp.y - 2.f || ry > vp.y + vp.h + 2.f) {
+            ry += rh + gap;
+            continue;
+        }
         const CandidateEntry& c = rows[i];
         bool sel = (c.participantId == st.reviewPid);
         bool hov = insideList && ui::ptIn(SDL_FRect{ix, ry, iw, rh}, U.mx, U.my);
@@ -4446,7 +4636,8 @@ static void drawReviewStage(RSState& st, SDL_Renderer* ren, float dt, float sx, 
     bool done = (sel->status == CandidateStatus::Completed);
     const bool multi = sessionCount(st.room.settings) > 1;
     const int sIdx = std::clamp(st.reviewSess, 0, 1);
-    const std::string& blobRef = multi ? sel->sess[sIdx].reviewBlob : sel->reviewBlob;
+    const std::string& blobRef = multi ? sel->sess[sIdx].reviewBlob
+                                       : (!sel->sess[0].reviewBlob.empty() ? sel->sess[0].reviewBlob : sel->reviewBlob);
     bool hasBlob = (multi ? sel->sess[sIdx].done : done) && !blobRef.empty();
     int px, py, pw, ph;
     panelPxRect(st, sx, sy, sw, sh, px, py, pw, ph);
@@ -4541,6 +4732,182 @@ static void drawWaitingRoom(RSState& st, float dt) {
     }
     const bool myReady = me && (me->ready || me->status == CandidateStatus::Ready);
 
+    // ---------------- portrait stacked waiting room ----------------
+    const bool portrait = (W < 700.f);
+    if (portrait) {
+        const float pad = 12.f, cw = std::max(200.f, W - 2.f * pad);
+        float y = 74.f;
+        {   // compact banner
+            const float bh = 50.f;
+            std::string hostStr = rm.hostName.empty() ? "Host" : rm.hostName;
+            ui::glassPanel(U, pad, y, cw, bh, 12.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+            ui::gradRR(U, pad + 8.f, y + 9.f, 32.f, 32.f, 16.f, ui::rgb(0x5895F7), ui::rgb(0x2B6CD6));
+            ui::drawCentered(U, ui::firstUtf8Initial(hostStr), SDL_FRect{pad + 8.f, y + 9.f, 32.f, 32.f}, ui::BOLD, 14.f, ui::PUREW);
+            ui::Color dotC = !rm.hostConnected ? ui::RED : ui::GREEN;
+            const char* lbl = !rm.hostConnected ? "Offline" : "Online";
+            float lw2 = ui::textW(U, lbl, ui::BOLD, 10.f) + 28.f;
+            float px = pad + cw - lw2 - 8.f;
+            ui::box(U, px, y + 13.f, lw2, 24.f, 12.f, 1.f, ui::withAlpha(dotC, 170), ui::withAlpha(dotC, 28));
+            ui::fillRRect(U, px + 8.f, y + 21.f, 8.f, 8.f, 4.f, dotC);
+            ui::drawText(U, lbl, px + 20.f, y + 13.f + (24.f - ui::fh(U, ui::BOLD, 10.f)) * 0.5f, ui::BOLD, 10.f, dotC);
+            float maxTitleW = std::max(60.f, px - (pad + 48.f) - 8.f);
+            ui::drawText(U, ui::clipToW(U, displayTestName(ts, rm.hostName), ui::BOLD, 13.5f, maxTitleW),
+                         pad + 48.f, y + 9.f, ui::BOLD, 13.5f, ui::PUREW);
+            ui::drawText(U, ui::clipToW(U, "Host: " + hostStr, ui::MED, 10.f, maxTitleW),
+                         pad + 48.f, y + 28.f, ui::MED, 10.f, ui::GREY);
+            y += bh + 8.f;
+        }
+        if (!rm.hostConnected) {
+            int offSec = rm.hostOfflineSinceMs > 0 ? (int)std::max(0LL, (st.serverNowMs - rm.hostOfflineSinceMs) / 1000LL) : 0;
+            std::string msg = "HOST OFFLINE | " + fmtMMSS(std::max(0, 300 - offSec));
+            ui::box(U, pad, y, cw, 30.f, 9.f, 1.2f, ui::RED, ui::rgb(0x450A0F, 225));
+            ui::drawText(U, ui::clipToW(U, msg, ui::BOLD, 10.5f, cw - 20.f), pad + 10.f, y + 8.f, ui::BOLD, 10.5f, ui::rgb(0xCAE0FE));
+            y += 38.f;
+        } else if (!st.statusBanner.empty()) {
+            ui::box(U, pad, y, cw, 30.f, 9.f, 1.f, ui::CYAN, ui::rgb(0x2C406E, 210));
+            ui::drawText(U, ui::clipToW(U, st.statusBanner, ui::SEMI, 10.5f, cw - 20.f), pad + 10.f, y + 8.f, ui::SEMI, 10.5f, ui::PUREW);
+            y += 38.f;
+        }
+        {   // compact details card
+            const float dh = 54.f + (float)ns * 32.f + 22.f;
+            screens::card(U, pad, y, cw, dh, accent);
+            float ix = pad + 12.f, iw = cw - 24.f, cy = y + 10.f;
+            ui::drawText(U, "TEST DETAILS", ix, cy, ui::BOLD, 11.f, ui::GOLD);
+            if (st.isHost) {
+                SDL_FRect eb{ix + iw - 68.f, cy - 4.f, 68.f, 24.f};
+                bool eh = ui::ptIn(eb, U.mx, U.my);
+                ui::box(U, eb.x, eb.y, eb.w, eb.h, 7.f, 1.1f, eh ? ui::CYAN : ui::rgb(0x3D85F7), eh ? ui::rgb(0x1D4A92) : ui::rgb(0x26375F));
+                ui::icon(U, Gfx::IC_PENCIL, eb.x + 15.f, eb.y + 12.f, 12.f, ui::CYAN, 1.f, 2.2f);
+                ui::drawText(U, "Edit", eb.x + 26.f, eb.y + 4.f, ui::BOLD, 10.5f, ui::PUREW);
+                ui::addHit(U, eb, [] {
+                    RS().draftRules = RS().room.settings;
+                    RS().draftRules.durationMin = std::clamp(RS().draftRules.durationMin, 1, 20);
+                    RS().editRulesOpen = true;
+                });
+            }
+            cy += 24.f;
+            for (int i = 0; i < ns; ++i) {
+                ui::Color bc = (i == 1) ? ui::rgb(0xB59CFF) : ui::GOLD;
+                ui::fillRRect(U, ix, cy, iw, 28.f, 8.f, ui::rgb(0x141C30));
+                ui::strokeRRect(U, ix, cy, iw, 28.f, 8.f, 1.f, ui::withAlpha(bc, 90));
+                std::string tp = sessionPassageTopic(ts, i);
+                std::string dStr = std::to_string(sessionDurationMin(ts, i)) + " min · " + std::to_string(st.sessionWords[i]) + "w";
+                float dw = ui::textW(U, dStr, ui::BOLD, 9.5f);
+                ui::drawText(U, ui::clipToW(U, "S" + std::to_string(i + 1) + (tp.empty() ? "" : ": " + tp), ui::SEMI, 10.5f, std::max(40.f, iw - dw - 24.f)),
+                             ix + 8.f, cy + 7.f, ui::SEMI, 10.5f, ui::WHITE);
+                ui::drawText(U, dStr, ix + iw - 8.f - dw, cy + 7.5f, ui::BOLD, 9.5f, bc);
+                cy += 32.f;
+            }
+            std::string meta = std::string(ts.language == "hi" ? "Hindi" : "English") + "  ·  " +
+                               (ts.useBackspace ? "Backspace On" : "No Backspace") + "  ·  " +
+                               (ts.highlightRunning ? "Highlight On" : "Highlight Off");
+            if (ts.targetWpm > 0) meta += "  ·  " + std::to_string(ts.targetWpm) + " WPM";
+            if (ts.targetAccuracy > 0) meta += "  ·  " + std::to_string(ts.targetAccuracy) + "%";
+            ui::drawText(U, ui::clipToW(U, meta, ui::MED, 10.f, iw), ix, cy + 4.f, ui::MED, 10.f, ui::GREY);
+            y += dh + 8.f;
+        }
+        {   // compact readiness bar
+            const float rh = 58.f;
+            screens::card(U, pad, y, cw, rh, ui::GREEN);
+            char big[32];
+            std::snprintf(big, sizeof(big), "%d / %d", nReady, std::max(nTotal, 0));
+            ui::drawText(U, big, pad + 14.f, y + 8.f, ui::BOLD, 20.f, ui::GREEN);
+            ui::drawText(U, "READY", pad + 20.f + ui::textW(U, big, ui::BOLD, 20.f), y + 16.f, ui::BOLD, 10.f, ui::rgb(0x98AAC3));
+            float frac = nTotal > 0 ? (float)nReady / (float)nTotal : 0.f;
+            float fa = ui::animTo(U, "wr.ready", frac, 8.f, frac);
+            const float bx = pad + 14.f, bw = cw - 28.f;
+            ui::fillRRect(U, bx, y + 40.f, bw, 8.f, 4.f, ui::rgb(0x2B3652));
+            if (fa > 0.005f) ui::fillRRect(U, bx, y + 40.f, std::max(8.f, bw * fa), 8.f, 4.f, ui::rgb(0x2FD99B));
+            y += rh + 8.f;
+        }
+        const float abH = 48.f, abY = H - 14.f - abH;
+        {   // participants list
+            const float ph = std::max(100.f, abY - 10.f - y);
+            screens::card(U, pad, y, cw, ph, ui::CYAN);
+            ui::icon(U, Gfx::IC_USERS, pad + 20.f, y + 20.f, 14.f, ui::CYAN, 1.f, 2.1f);
+            ui::drawText(U, "PARTICIPANTS", pad + 34.f, y + 13.f, ui::BOLD, 11.f, ui::CYAN);
+            std::string cnt = std::to_string((int)st.candidates.size());
+            float cwid = std::max(26.f, ui::textW(U, cnt, ui::BOLD, 10.f) + 16.f);
+            ui::box(U, pad + cw - 12.f - cwid, y + 10.f, cwid, 20.f, 10.f, 1.1f, ui::rgb(0x8CDBFF, 140), ui::rgb(0x23304F, 230));
+            ui::drawCentered(U, cnt, SDL_FRect{pad + cw - 12.f - cwid, y + 10.f, cwid, 20.f}, ui::BOLD, 10.f, ui::CYAN);
+            SDL_FRect vp{pad + 6.f, y + 38.f, cw - 12.f, std::max(40.f, ph - 44.f)};
+            const float gap = 8.f, cardW = vp.w - 4.f, cardH = 54.f;
+            const int n = (int)st.candidates.size();
+            st.contentH = n > 0 ? (float)n * (cardH + gap) - gap + 4.f : 0.f;
+            st.scrollY = std::clamp(st.scrollY, 0.f, std::max(0.f, st.contentH - vp.h));
+            if (n == 0) {
+                ui::drawCentered(U, "Waiting for participants...", vp, ui::MED, 12.f, ui::GREY);
+            } else {
+                ui::clipRect(U, vp);
+                U.hasClip = true;
+                U.hitClip = vp;
+                for (int i = 0; i < n; ++i) {
+                    float rx = vp.x + 2.f, ry = vp.y + (float)i * (cardH + gap) - st.scrollY;
+                    if (ry + cardH < vp.y - 2.f || ry > vp.y + vp.h + 2.f) continue;
+                    const CandidateEntry& c = st.candidates[(size_t)i];
+                    U.amul = ui::easeOut((U.tAnim - 0.15f - std::min((float)i * 0.04f, 0.4f)) / 0.3f);
+                    bool isMe = (c.participantId == st.myParticipantId);
+                    bool isHostRow = (!rm.ownerId.empty() && c.authUid == rm.ownerId);
+                    bool rd = c.ready || c.status == CandidateStatus::Ready;
+                    bool off = (c.status == CandidateStatus::Disconnected);
+                    ui::Color sc = off ? ui::RED : (isHostRow ? ui::GOLD : (rd ? ui::GREEN : ui::GREY));
+                    ui::box(U, rx, ry, cardW, cardH, 10.f, isMe ? 1.4f : 1.f, isMe ? ui::CYAN : ui::rgb(0x4E7CC7, 100),
+                            isMe ? ui::rgb(0x314778, 220) : ui::rgb(0x172036, 215));
+                    ui::gradRR(U, rx + 8.f, ry + 10.f, 34.f, 34.f, 17.f, rd ? ui::rgb(0x2FD99B) : ui::rgb(0x5895F7), rd ? ui::rgb(0x168A62) : ui::rgb(0x2B6CD6));
+                    std::string nm = c.name.empty() ? "Candidate" : c.name;
+                    ui::drawCentered(U, ui::firstUtf8Initial(nm), SDL_FRect{rx + 8.f, ry + 10.f, 34.f, 34.f}, ui::BOLD, 14.f, ui::PUREW);
+                    float removeW = (st.isHost && !isMe && !isHostRow) ? 34.f : 0.f;
+                    ui::drawText(U, ui::clipToW(U, nm + (isMe ? " (You)" : ""), ui::SEMI, 12.f, std::max(40.f, cardW - 60.f - removeW)),
+                                 rx + 50.f, ry + 8.f, ui::SEMI, 12.f, ui::WHITE);
+                    std::string lab = off ? "Offline" : (isHostRow ? "Host" : (rd ? "Ready" : "Not ready"));
+                    float lwid = ui::textW(U, lab, ui::BOLD, 9.5f) + 16.f;
+                    ui::box(U, rx + 50.f, ry + 28.f, lwid, 19.f, 9.5f, 1.f, sc, ui::withAlpha(sc, 28));
+                    ui::drawCentered(U, lab, SDL_FRect{rx + 50.f, ry + 28.f, lwid, 19.f}, ui::BOLD, 9.5f, sc);
+                    if (removeW > 0.f) {
+                        SDL_FRect xb{rx + cardW - 36.f, ry + 12.f, 30.f, 30.f};
+                        ui::fillRRect(U, xb.x, xb.y, xb.w, xb.h, 9.f, ui::rgb(0x5E181E));
+                        ui::icon(U, Gfx::IC_X, xb.x + 15.f, xb.y + 15.f, 12.f, ui::PUREW, 1.f, 2.5f);
+                        std::string pid = c.participantId;
+                        ui::addHit(U, xb, [pid] { if (RS().ops.onRemoveCandidate) RS().ops.onRemoveCandidate(pid); });
+                    }
+                    U.amul = 1.f;
+                }
+                U.hasClip = false;
+                SDL_SetRenderClipRect(U.ren, nullptr);
+            }
+        }
+        {   // portrait bottom action bar
+            const float gap = 8.f, leftBtnW = std::min(126.f, cw * 0.36f);
+            if (st.isHost) {
+                SDL_FRect cb{pad, abY, leftBtnW, abH};
+                ui::fillRRect(U, cb.x, cb.y, cb.w, cb.h, 12.f, ui::rgb(0xA32630));
+                ui::labelIcon(U, cb, "Close", ui::BOLD, 12.f, ui::PUREW, Gfx::IC_X, 13.f, false);
+                ui::addHit(U, cb, [] {
+                    if (RS().ops.onCancelRoom) RS().ops.onCancelRoom();
+                    if (RS().ops.onLeaveOrExit) RS().ops.onLeaveOrExit();
+                });
+                SDL_FRect sb{pad + leftBtnW + gap, abY, cw - leftBtnW - gap, abH};
+                ui::fillRRect(U, sb.x, sb.y, sb.w, sb.h, 12.f, ui::rgb(0x24B47F));
+                std::string lbl = nTotal > 0 ? "Start (" + std::to_string(nReady) + "/" + std::to_string(nTotal) + ")" : "Start Test";
+                ui::labelIcon(U, sb, lbl, ui::BOLD, 13.5f, ui::PUREW, Gfx::IC_ARROW_RIGHT, 16.f, true);
+                ui::addHit(U, sb, [] { if (RS().ops.onStartExam) RS().ops.onStartExam(); });
+            } else {
+                SDL_FRect lb{pad, abY, leftBtnW, abH};
+                ui::fillRRect(U, lb.x, lb.y, lb.w, lb.h, 12.f, ui::rgb(0xA32630));
+                ui::labelIcon(U, lb, "Leave", ui::BOLD, 12.f, ui::PUREW, Gfx::IC_POWER, 14.f, false);
+                ui::addHit(U, lb, [] { if (RS().ops.onLeaveOrExit) RS().ops.onLeaveOrExit(); });
+                SDL_FRect rb{pad + leftBtnW + gap, abY, cw - leftBtnW - gap, abH};
+                ui::fillRRect(U, rb.x, rb.y, rb.w, rb.h, 12.f, myReady ? ui::rgb(0x1E9E73) : ui::rgb(0x3E3012));
+                ui::strokeRRect(U, rb.x, rb.y, rb.w, rb.h, 12.f, 1.4f, myReady ? ui::GREEN : ui::GOLD);
+                ui::labelIcon(U, rb, myReady ? "Ready!" : "I'm Ready", ui::BOLD, 13.5f, myReady ? ui::PUREW : ui::GOLD,
+                              myReady ? Gfx::IC_CHECK : Gfx::IC_ARROW_RIGHT, 15.f, false);
+                ui::addHit(U, rb, [] { if (RS().ops.onToggleReady) RS().ops.onToggleReady(); });
+            }
+        }
+        (void)dt;
+        return;
+    }
+
     // ---------------- left: test details ----------------
     const bool compactW = (W < 1080.f);
     const float leftX = compactW ? 16.f : 24.f, leftW = compactW ? 268.f : 320.f, leftY = 84.f, leftH = H - leftY - 18.f;
@@ -4577,7 +4944,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
         std::string tp = sessionPassageTopic(ts, i);
         ui::drawText(U, ui::clipToW(U, "Session " + std::to_string(i + 1) + (tp.empty() ? "" : "  -  " + tp), ui::SEMI, 11.5f, iw - 100.f),
                      ix + 44.f, cy + 7.f, ui::SEMI, 11.5f, ui::WHITE);
-        ui::drawText(U, std::to_string(ui::countWords(sessionPassageText(ts, i))) + " words", ix + 44.f, cy + 25.f, ui::REG, 11.f, ui::GREY);
+        ui::drawText(U, std::to_string(st.sessionWords[i]) + " words", ix + 44.f, cy + 25.f, ui::REG, 11.f, ui::GREY);
         std::string d = std::to_string(sessionDurationMin(ts, i)) + " min";
         float dw = ui::textW(U, d, ui::BOLD, 11.f);
         ui::drawText(U, d, ix + iw - 12.f - dw, cy + 15.f, ui::BOLD, 11.f, ui::GOLD);
@@ -4609,7 +4976,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
         std::string hostStr = rm.hostName.empty() ? "Host" : rm.hostName;
         ui::glassPanel(U, sx, y, sw, bh, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
         ui::gradRR(U, sx + 10.f, y + 10.f, 36.f, 36.f, 18.f, ui::rgb(0x5895F7), ui::rgb(0x2B6CD6));
-        ui::drawCentered(U, std::string(1, (char)std::toupper((unsigned char)hostStr[0])), SDL_FRect{sx + 10.f, y + 10.f, 36.f, 36.f}, ui::BOLD, 16.f, ui::PUREW);
+        ui::drawCentered(U, ui::firstUtf8Initial(hostStr), SDL_FRect{sx + 10.f, y + 10.f, 36.f, 36.f}, ui::BOLD, 16.f, ui::PUREW);
         ui::drawText(U, ui::clipToW(U, "Waiting Room  -  " + displayTestName(ts, rm.hostName), ui::BOLD, 16.f, sw - 280.f), sx + 58.f, y + 9.f, ui::BOLD, 16.f, ui::PUREW);
         ui::drawText(U, ui::clipToW(U, "Hosted by " + hostStr, ui::MED, 11.f, sw - 280.f), sx + 58.f, y + 31.f, ui::MED, 11.f, ui::GREY);
         ui::Color dotC = !rm.hostConnected ? ui::RED : ui::GREEN;
@@ -4646,7 +5013,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
         float fa = ui::animTo(U, "wr.ready", frac, 8.f, frac);
         const float bx = sx + 20.f, bw = sw - 40.f;
         ui::fillRRect(U, bx, y + 52.f, bw, 9.f, 4.5f, ui::rgb(0x2B3652));
-        if (fa > 0.005f) ui::gradRR(U, bx, y + 52.f, std::max(9.f, bw * fa), 9.f, 4.5f, ui::rgb(0x6CF0C0), ui::rgb(0x24B47F));
+        if (fa > 0.005f) ui::fillRRect(U, bx, y + 52.f, std::max(9.f, bw * fa), 9.f, 4.5f, ui::rgb(0x2FD99B));
         std::string hint = st.isHost ? (nReady == nTotal && nTotal > 0 ? "Everyone is ready - start whenever you like" : "You can start at any time; ready status is informational")
                                      : (myReady ? "You are ready. Waiting for the host to start the test" : "Press I'm Ready so the host knows you are set");
         float hw = ui::textW(U, hint, ui::MED, 11.f);
@@ -4685,7 +5052,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
                 float rx = vp.x + 4.f + (float)(i % cols) * (cardW + gap);
                 float ry = vp.y + (float)(i / cols) * (cardH + gap) - st.scrollY;
                 if (ry + cardH < vp.y - 2.f || ry > vp.y + vp.h + 2.f) continue;
-                U.amul = ui::easeOut((U.tAnim - 0.15f - (float)std::min(i, 12) * 0.04f) / 0.3f);
+                U.amul = ui::easeOut((U.tAnim - 0.15f - std::min((float)i * 0.04f, 0.4f)) / 0.3f);
                 bool isMe = (c.participantId == st.myParticipantId);
                 bool isHostRow = (!rm.ownerId.empty() && c.authUid == rm.ownerId);
                 bool rd = c.ready || c.status == CandidateStatus::Ready;
@@ -4695,7 +5062,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
                         isMe ? ui::rgb(0x314778, 220) : ui::rgb(0x172036, 215));
                 ui::gradRR(U, rx + 10.f, ry + 11.f, 38.f, 38.f, 19.f, rd ? ui::rgb(0x2FD99B) : ui::rgb(0x5895F7), rd ? ui::rgb(0x168A62) : ui::rgb(0x2B6CD6));
                 std::string nm = c.name.empty() ? "Candidate" : c.name;
-                ui::drawCentered(U, std::string(1, (char)std::toupper((unsigned char)nm[0])), SDL_FRect{rx + 10.f, ry + 11.f, 38.f, 38.f}, ui::BOLD, 15.f, ui::PUREW);
+                ui::drawCentered(U, ui::firstUtf8Initial(nm), SDL_FRect{rx + 10.f, ry + 11.f, 38.f, 38.f}, ui::BOLD, 15.f, ui::PUREW);
                 if (rd) {
                     ui::fillRRect(U, rx + 33.f, ry + 34.f, 16.f, 16.f, 8.f, ui::rgb(0x0E2E22));
                     ui::icon(U, Gfx::IC_CHECK, rx + 41.f, ry + 42.f, 10.f, ui::GREEN, 1.f, 3.f);
@@ -4786,7 +5153,12 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const RoomBackendO
     st.endConfirmT = 0.f;
     st.lastRev = 0;
     st.reviewSess = 0;
+    st.sessionWords[0] = 0;
+    st.sessionWords[1] = 0;
     st.ui.tAnim = 0.f;
+    st.ui.down = false;
+    st.ui.dragging = false;
+    st.ui.hasActiveFinger = false;
     st.open = true;
     st.ui.pxW = std::max(64, fw);
     st.ui.pxH = std::max(64, fh);
@@ -4802,12 +5174,29 @@ void close() {
     ExamTyping::Embed::closeSpectator();
     st.specLaunched = false;
     st.reviewMode = false;
+    st.editRulesOpen = false;
+    st.rulesSliderDrag = false;
     st.reviewPid.clear();
     st.rvLoadedPid.clear();
     st.rvLoadedBlob.clear();
     st.rvPtrCaptured = false;
-    st.specLaunched = false;
     st.specPtrCaptured = false;
+    st.candidates.clear();
+    st.room = RoomInfo{};
+    st.draftRules = TestSettings{};
+    st.ops = RoomBackendOps{};
+    st.statusBanner.clear();
+    st.toast.clear();
+    st.myParticipantId.clear();
+    st.myAuthUid.clear();
+    st.sessionWords[0] = 0;
+    st.sessionWords[1] = 0;
+    st.lastRev = 0;
+    st.ui.hits.clear();
+    st.ui.anim.clear();
+    st.ui.down = false;
+    st.ui.dragging = false;
+    st.ui.hasActiveFinger = false;
     st.open = false;
 }
 bool isOpen() { return RS().open; }
@@ -4844,6 +5233,8 @@ void updateState(const RoomInfo& room,
     st.lastRev = revision;
     st.room = room;
     st.candidates = candidates;
+    st.sessionWords[0] = ui::countWords(sessionPassageText(room.settings, 0));
+    st.sessionWords[1] = ui::countWords(sessionPassageText(room.settings, 1));
     sortLeaderboard(st.candidates);
 }
 
@@ -4856,18 +5247,18 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     float vx = lx / st.ui.sc, vy = ly / st.ui.sc;
 
     if (st.reviewMode) {
-        const float leftX = (st.ui.W < 1080.f) ? 16.f : 24.f;
-        const float leftW = (st.ui.W < 1080.f) ? 248.f : 296.f;
-        const float rSx = leftX + leftW + 16.f;
-        const float rSw = std::max(360.f, st.ui.W - rSx - (st.ui.W < 1080.f ? 16.f : 24.f));
-        bool inStage = (vx >= rSx && vx < rSx + rSw && vy >= 0.f && vy < st.ui.H);
+        float leftX, leftY, leftW, leftH, rSx, rSy, rSw, rSh;
+        bool rvPortrait = false;
+        reviewLayout(st, leftX, leftY, leftW, leftH, rSx, rSy, rSw, rSh, rvPortrait);
+        (void)leftX; (void)leftY; (void)leftW; (void)leftH; (void)rvPortrait;
+        bool inStage = (vx >= rSx && vx < rSx + rSw && vy >= rSy && vy < rSy + rSh);
         int ppx, ppy, ppw, pph;
-        panelPxRect(st, rSx, 0.f, rSw, st.ui.H, ppx, ppy, ppw, pph);
+        panelPxRect(st, rSx, rSy, rSw, rSh, ppx, ppy, ppw, pph);
         float rlx = lx - (float)ppx, rly = ly - (float)ppy;
         bool rvOpen = ReviewPage::Embed::isOpen();
         // Review page always sits above the live spectator; never route through a stale one.
         bool specOpen = !rvOpen && ExamTyping::Embed::isOpen() && ExamTyping::Embed::isEmbedded();
-        SDL_Rect specVp = embeddedVpRect(st, rSx, 0.f, rSw, st.ui.H);
+        SDL_Rect specVp = embeddedVpRect(st, rSx, rSy, rSw, rSh);
         bool inSpec = specOpen && lx >= (float)specVp.x && lx < (float)(specVp.x + specVp.w) &&
                       ly >= (float)specVp.y && ly < (float)(specVp.y + specVp.h);
         auto syncRvClose = [&]() -> bool {
@@ -4934,6 +5325,15 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
             if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
                 e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
                 st.ui.seenFinger = true;
+                if (e.type == SDL_EVENT_FINGER_DOWN) {
+                    if (st.ui.hasActiveFinger) return;
+                    st.ui.hasActiveFinger = true;
+                    st.ui.activeFinger = e.tfinger.fingerID;
+                } else if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) {
+                    return;
+                } else if (e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+                    st.ui.hasActiveFinger = false;
+                }
             }
             if (specOpen) {
                 bool forward = false;
@@ -4951,7 +5351,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                         st.specPtrCaptured = true;
                     }
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                    if (e.button.button == SDL_BUTTON_LEFT && captured) {
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID) && captured) {
                         forward = true;
                         st.specPtrCaptured = false;
                     }
@@ -4973,8 +5374,10 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                 bool forward = false;
                 bool captured = st.rvPtrCaptured;
                 if (e.type == SDL_EVENT_MOUSE_MOTION) {
-                    forward = true;
-                    st.ui.mx = vx; st.ui.my = vy;
+                    if (!(st.ui.seenFinger && e.motion.which == SDL_TOUCH_MOUSEID)) {
+                        st.ui.mx = vx; st.ui.my = vy;
+                        forward = captured || inStage;
+                    }
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                     if (e.button.button == SDL_BUTTON_LEFT &&
                         (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID) && inStage) {
@@ -4982,7 +5385,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                         st.rvPtrCaptured = true;
                     }
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                    if (e.button.button == SDL_BUTTON_LEFT && st.rvPtrCaptured) {
+                    if (e.button.button == SDL_BUTTON_LEFT &&
+                        (!st.ui.seenFinger || e.button.which != SDL_TOUCH_MOUSEID) && st.rvPtrCaptured) {
                         forward = true;
                         st.rvPtrCaptured = false;
                     }
@@ -5014,6 +5418,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
         break;
     case SDL_EVENT_MOUSE_WHEEL:
+        if (st.editRulesOpen) break;
         st.scrollY -= e.wheel.y * (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f) * 42.f;
         break;
     case SDL_EVENT_MOUSE_MOTION:
@@ -5023,7 +5428,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
             setRulesDurationFromX(vx);
             break;
         }
-        if (st.ui.down) {
+        if (st.ui.down && !st.editRulesOpen) {
             if (!st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
             if (st.ui.dragging) st.scrollY -= (vy - st.ui.my);
         }
@@ -5059,6 +5464,9 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     case SDL_EVENT_FINGER_DOWN:
         st.ui.seenFinger = true;
+        if (st.ui.hasActiveFinger) break;
+        st.ui.hasActiveFinger = true;
+        st.ui.activeFinger = e.tfinger.fingerID;
         st.ui.mx = st.ui.downX = vx; st.ui.my = st.ui.downY = vy;
         st.ui.down = true; st.ui.dragging = false;
         if (st.editRulesOpen && inRulesSlider(vx, vy)) {
@@ -5068,12 +5476,13 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         break;
     case SDL_EVENT_FINGER_MOTION:
         st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
         if (st.rulesSliderDrag) {
             st.ui.mx = vx; st.ui.my = vy;
             setRulesDurationFromX(vx);
             break;
         }
-        if (st.ui.down) {
+        if (st.ui.down && !st.editRulesOpen) {
             if (!st.ui.dragging && std::hypot(vx - st.ui.downX, vy - st.ui.downY) > 8.f) st.ui.dragging = true;
             if (st.ui.dragging) st.scrollY -= (vy - st.ui.my);
         }
@@ -5082,6 +5491,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     case SDL_EVENT_FINGER_UP:
     case SDL_EVENT_FINGER_CANCELED:
         st.ui.seenFinger = true;
+        if (!st.ui.hasActiveFinger || e.tfinger.fingerID != st.ui.activeFinger) break;
+        st.ui.hasActiveFinger = false;
         st.ui.mx = vx; st.ui.my = vy;
         {
             if (st.rulesSliderDrag) {
@@ -5106,6 +5517,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     RSState& st = RS();
     if (!st.open || !ren) return false;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, fw); st.ui.pxH = std::max(64, fh);
     float targetSc = screens::screenScale(st.ui.win, st.ui.pxW, st.ui.pxH);
@@ -5135,8 +5547,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
 
     const RoomInfo& rm = st.room;
-    const float leftX = (W < 1080.f) ? 16.f : 24.f, leftW = (W < 1080.f) ? 248.f : 296.f;
-    const float stageX = leftX + leftW + 16.f, stageW = std::max(360.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
+    const bool portrait = (W < 700.f);
+    const float leftX = portrait ? 12.f : ((W < 1080.f) ? 16.f : 24.f);
+    const float leftW = portrait ? std::max(200.f, W - 24.f) : ((W < 1080.f) ? 248.f : 296.f);
+    const float stageX = portrait ? 12.f : (leftX + leftW + 16.f);
+    const float stageW = portrait ? leftW : std::max(280.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
 
     // 2. Top-Left Typing Maestro LIVE Lockup (hidden while reviewing a candidate)
     if (!st.reviewMode) {
@@ -5154,11 +5569,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     // 2b. Participant Review / Live Typing Mode (embedded full-height stage)
     if (st.reviewMode) {
-        drawReviewHeader(st, leftX, 8.f, leftW);
-        const float listTop = reviewListTop(st);
-        float listH = H - listTop - 18.f;   // candidate list card fills to the bottom
-        drawReviewList(st, leftX, listTop, leftW, listH);
-        if (st.reviewMode) drawReviewStage(st, ren, dt, stageX, 0.f, stageW, H);
+        float rlX, rlY, rlW, rlH, rsX, rsY, rsW, rsH;
+        bool rvPortrait = false;
+        reviewLayout(st, rlX, rlY, rlW, rlH, rsX, rsY, rsW, rsH, rvPortrait);
+        (void)rvPortrait;
+        drawReviewHeader(st, rlX, 8.f, rlW);
+        drawReviewList(st, rlX, rlY, rlW, rlH);
+        if (st.reviewMode) drawReviewStage(st, ren, dt, rsX, rsY, rsW, rsH);
         if (st.toastT > 0.f && !st.toast.empty()) {
             float ta = std::min(1.f, st.toastT * 2.5f);
             float tw = ui::textW(st.ui, st.toast, ui::SEMI, 12.f) + 28.f;
@@ -5172,52 +5589,142 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     const bool waitingUi = (rm.status == RoomStatus::Waiting);
     if (waitingUi) drawWaitingRoom(st, dt);
     if (!waitingUi) {
+    const bool isLive = (rm.settings.roomMode == "live");
+    const bool roomDone = (rm.status == RoomStatus::Completed || rm.effectiveCompleted);
+    const bool hostOnline = rm.hostConnected || st.isHost;
+    ui::Color dotC = ui::CYAN;
+    const char* connLbl = "Waiting Room";
+    if (isLive) {
+        if (rm.status == RoomStatus::Cancelled) {
+            dotC = ui::RED; connLbl = "Test Ended";
+        } else {
+            dotC = st.isHost ? ui::GOLD : ui::GREEN;
+            connLbl = st.isHost ? "Live Analysis" : "Live Test Active";
+        }
+    } else if (roomDone) {
+        dotC = ui::CYAN; connLbl = "Test Completed";
+    } else if (!hostOnline) {
+        dotC = ui::RED; connLbl = "Host Offline";
+    } else if (rm.status == RoomStatus::Running) {
+        dotC = ui::GREEN; connLbl = "Test Running";
+    }
+
+    int nTotal = (int)st.candidates.size(), nReady = 0, nTyping = 0, nDone = 0, nWait = 0, nDisc = 0;
+    for (const auto& c : st.candidates) {
+        switch (c.status) {
+            case CandidateStatus::Ready:        ++nReady; break;
+            case CandidateStatus::Typing:       ++nTyping; break;
+            case CandidateStatus::Completed:    ++nDone; break;
+            case CandidateStatus::Disconnected: ++nDisc; break;
+            default:                            ++nWait; break;
+        }
+    }
+
+    float stageListTop = 70.f;
+    float stageListBottom = H - 18.f;
+    if (portrait) {
+        float y = 74.f;
+        const float h = 40.f, gap = 8.f;
+        const float cw1 = (stageW - gap) * 0.54f, cw2 = stageW - gap - cw1;
+        std::string hostStr = rm.hostName.empty() ? "Host" : rm.hostName;
+        ui::glassPanel(st.ui, stageX, y, cw1, h, 12.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+        ui::gradRR(st.ui, stageX + 6.f, y + 6.f, 28.f, 28.f, 14.f, ui::rgb(0x5895F7), ui::rgb(0x2B6CD6));
+        ui::drawCentered(st.ui, ui::firstUtf8Initial(hostStr), SDL_FRect{stageX + 6.f, y + 6.f, 28.f, 28.f}, ui::BOLD, 12.5f, ui::PUREW);
+        ui::drawText(st.ui, ui::clipToW(st.ui, hostStr, ui::SEMI, 11.5f, std::max(24.f, cw1 - 46.f)),
+                     stageX + 40.f, y + 12.f, ui::SEMI, 11.5f, ui::WHITE);
+
+        float sx = stageX + cw1 + gap;
+        ui::glassPanel(st.ui, sx, y, cw2, h, 12.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+        ui::fillRRect(st.ui, sx + 10.f, y + 15.f, 10.f, 10.f, 5.f, dotC);
+        ui::drawText(st.ui, ui::clipToW(st.ui, connLbl, ui::BOLD, 10.5f, std::max(24.f, cw2 - 30.f)),
+                     sx + 25.f, y + 12.5f, ui::BOLD, 10.5f, dotC);
+        y += h + 8.f;
+
+        // Compact horizontal details + KPI strip
+        const float stripH = 92.f;
+        ui::glassPanel(st.ui, stageX, y, stageW, stripH, 13.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+        std::string meta = displayTestName(rm.settings, rm.hostName) + "  ·  " +
+                           (rm.settings.language == "hi" ? "Hindi" : "English") + "  ·  " +
+                           (sessionCount(rm.settings) > 1
+                                ? std::to_string(sessionDurationMin(rm.settings, 0)) + "+" + std::to_string(sessionDurationMin(rm.settings, 1)) + "m"
+                                : std::to_string(std::clamp(rm.settings.durationMin, 1, 20)) + "m");
+        ui::drawText(st.ui, ui::clipToW(st.ui, meta, ui::BOLD, 11.f, stageW - 24.f),
+                     stageX + 12.f, y + 10.f, ui::BOLD, 11.f, ui::GOLD);
+        struct SP { const char* lbl; int val; ui::Color c; } stats[4] = {
+            {"TOTAL", nTotal, ui::CYAN},
+            {"READY", nReady + nWait, ui::GOLD},
+            {"TYPING", nTyping, ui::rgb(0x5F99F7)},
+            {"DONE", nDone, ui::GREEN},
+        };
+        const float kw = (stageW - 24.f - 3.f * 6.f) / 4.f;
+        for (int i = 0; i < 4; ++i) {
+            float kx = stageX + 12.f + (float)i * (kw + 6.f), ky = y + 34.f;
+            ui::box(st.ui, kx, ky, kw, 48.f, 9.f, 1.f, ui::rgb(0x4E7CC7, 110), ui::rgb(0x131B2E, 235));
+            ui::drawCentered(st.ui, std::to_string(stats[i].val), SDL_FRect{kx, ky + 4.f, kw, 24.f}, ui::BOLD, 16.f, stats[i].c);
+            ui::drawCentered(st.ui, stats[i].lbl, SDL_FRect{kx, ky + 28.f, kw, 14.f}, ui::SEMI, 8.5f, ui::GREY);
+        }
+        stageListTop = y + stripH + 8.f;
+
+        const float abH = 44.f, abY = H - 12.f - abH;
+        stageListBottom = abY - 8.f;
+        const bool canEnd = (st.isHost && isLive && rm.status == RoomStatus::Running);
+        if (canEnd) {
+            bool confirming = (st.endConfirmT > 0.f);
+            float ew = std::min(136.f, stageW * 0.42f);
+            SDL_FRect eb{stageX + stageW - ew, abY, ew, abH};
+            ui::fillRRect(st.ui, eb.x, eb.y, eb.w, eb.h, 11.f, confirming ? ui::rgb(0xA32630) : ui::rgb(0x5E181E));
+            ui::strokeRRect(st.ui, eb.x, eb.y, eb.w, eb.h, 11.f, 1.1f, confirming ? ui::GOLD : ui::RED);
+            ui::labelIcon(st.ui, eb, confirming ? "Confirm?" : "End Test", ui::BOLD, 11.5f, ui::PUREW, confirming ? Gfx::IC_X : Gfx::IC_POWER, 13.f, false);
+            ui::addHit(st.ui, eb, [] {
+                RSState& rs = RS();
+                if (rs.endConfirmT <= 0.f) { rs.endConfirmT = 3.0f; return; }
+                rs.endConfirmT = 0.f;
+                if (rs.ops.onCancelRoom) rs.ops.onCancelRoom();
+                if (rs.ops.onLeaveOrExit) rs.ops.onLeaveOrExit();
+            });
+            SDL_FRect bb{stageX, abY, stageW - ew - 8.f, abH};
+            ui::fillRRect(st.ui, bb.x, bb.y, bb.w, bb.h, 11.f, ui::rgb(0x2E76E8));
+            ui::labelIcon(st.ui, bb, "Back to Lobby", ui::BOLD, 12.5f, ui::PUREW, Gfx::IC_ARROW_RIGHT, 15.f, false, 0.f);
+            ui::addHit(st.ui, bb, [] { if (RS().ops.onLeaveOrExit) RS().ops.onLeaveOrExit(); });
+        } else {
+            SDL_FRect bb{stageX, abY, stageW, abH};
+            ui::fillRRect(st.ui, bb.x, bb.y, bb.w, bb.h, 11.f, ui::rgb(0x2E76E8));
+            ui::labelIcon(st.ui, bb, "Back to Lobby", ui::BOLD, 12.5f, ui::PUREW, Gfx::IC_ARROW_RIGHT, 15.f, false, 0.f);
+            ui::addHit(st.ui, bb, [] { if (RS().ops.onLeaveOrExit) RS().ops.onLeaveOrExit(); });
+        }
+    } else {
     // 3. Top Bar (Creator Pill + Host Online / Countdown + Status Badge)
     {
         float y = 14.f, h = 42.f;
+        const bool canEnd = (st.isHost && isLive && rm.status == RoomStatus::Running);
+        bool confirming = (st.endConfirmT > 0.f);
+        float endW = canEnd ? (confirming ? 132.f : 108.f) : 0.f;
+        float barAvail = std::max(220.f, stageW - (canEnd ? (endW + 10.f) : 0.f));
+        float creatorW = std::min(250.f, (barAvail - 14.f) * 0.52f);
+        float statusW = std::min(240.f, barAvail - 14.f - creatorW);
         std::string hostStr = rm.hostName.empty() ? "Host" : rm.hostName;
-        ui::glassPanel(st.ui, stageX, y, 250.f, h, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
-        std::string ini(1, (char)std::toupper((unsigned char)hostStr[0]));
+        ui::glassPanel(st.ui, stageX, y, creatorW, h, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
+        std::string ini = ui::firstUtf8Initial(hostStr);
         ui::gradRR(st.ui, stageX + 8.f, y + 7.f, 28.f, 28.f, 14.f, ui::rgb(0x5895F7), ui::rgb(0x2B6CD6));
         ui::drawCentered(st.ui, ini, SDL_FRect{stageX + 8.f, y + 7.f, 28.f, 28.f}, ui::BOLD, 13.f, ui::PUREW);
-        ui::drawText(st.ui, ui::clipToW(st.ui, "Creator: " + hostStr, ui::SEMI, 13.f, 198.f),
+        ui::drawText(st.ui, ui::clipToW(st.ui, "Creator: " + hostStr, ui::SEMI, 13.f, std::max(40.f, creatorW - 52.f)),
                      stageX + 44.f, y + 12.f, ui::SEMI, 13.f, ui::WHITE);
 
-        float sx = stageX + 264.f, sw = 240.f;
-        ui::glassPanel(st.ui, sx, y, sw, h, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
-        const bool isLive = (rm.settings.roomMode == "live");
-        const bool roomDone = (rm.status == RoomStatus::Completed || rm.effectiveCompleted);
-        const bool hostOnline = rm.hostConnected || st.isHost;
-        ui::Color dotC = ui::CYAN;
-        const char* connLbl = "Waiting Room";
-        if (isLive) {
-            if (rm.status == RoomStatus::Cancelled) {
-                dotC = ui::RED; connLbl = "Test Ended";
-            } else {
-                dotC = st.isHost ? ui::GOLD : ui::GREEN;
-                connLbl = st.isHost ? "Live Analysis" : "Live Test Active";
-            }
-        } else if (roomDone) {
-            dotC = ui::CYAN; connLbl = "Test Completed";
-        } else if (!hostOnline) {
-            dotC = ui::RED; connLbl = "Host Offline";
-        } else if (rm.status == RoomStatus::Running) {
-            dotC = ui::GREEN; connLbl = "Test Running";
-        }
+        float sx = stageX + creatorW + 14.f;
+        ui::glassPanel(st.ui, sx, y, statusW, h, 14.f, ui::rgb(0x2C528E, 165), ui::rgb(0x8CDBFF, 95));
         {
             float pl = 0.5f + 0.5f * std::sin(st.ui.tAnim * 4.5f);
             ui::radialGlow(st.ui, sx + 19.5f, y + 20.5f, 13.f, ui::withAlpha(dotC, (int)(45 + 75 * pl)));
             ui::fillRRect(st.ui, sx + 14.f, y + 15.f, 11.f, 11.f, 5.5f, dotC);
         }
-        ui::drawText(st.ui, connLbl, sx + 34.f, y + 12.f, ui::BOLD, 12.5f, dotC);
+        ui::drawText(st.ui, ui::clipToW(st.ui, connLbl, ui::BOLD, 12.5f, std::max(40.f, statusW - 44.f)), sx + 34.f, y + 12.f, ui::BOLD, 12.5f, dotC);
 
         // Creator-only small button in the top-right to end an active Live Test early (away from Back to Lobby).
-        if (st.isHost && isLive && rm.status == RoomStatus::Running) {
-            bool confirming = (st.endConfirmT > 0.f);
-            float bw = confirming ? 132.f : 108.f, bh = 34.f;
-            float bx = stageX + stageW - bw, by = y + (h - bh) * 0.5f;
-            if (bx > sx + sw + 10.f) {
-                SDL_FRect eb{bx, by, bw, bh};
+        if (canEnd) {
+            float bh = 34.f;
+            float bx = stageX + stageW - endW, by = y + (h - bh) * 0.5f;
+            if (bx > sx + statusW + 6.f) {
+                SDL_FRect eb{bx, by, endW, bh};
                 bool eh = ui::ptIn(eb, st.ui.mx, st.ui.my);
                 float ea = ui::animTo(st.ui, "live.end", eh ? 1.f : 0.f, 14.f);
                 ui::Color bg = confirming
@@ -5243,16 +5750,6 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
 
     // 4. LEFT SIDEBAR COLUMN: Room Test Details + Live Counts + Bottom Control Buttons!
-    int nTotal = (int)st.candidates.size(), nReady = 0, nTyping = 0, nDone = 0, nWait = 0, nDisc = 0;
-    for (const auto& c : st.candidates) {
-        switch (c.status) {
-            case CandidateStatus::Ready:        ++nReady; break;
-            case CandidateStatus::Typing:       ++nTyping; break;
-            case CandidateStatus::Completed:    ++nDone; break;
-            case CandidateStatus::Disconnected: ++nDisc; break;
-            default:                            ++nWait; break;
-        }
-    }
     {
         float y = 84.f;
         float leftH = H - y - 18.f;
@@ -5381,10 +5878,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             });
         }
     }
+    }  // !portrait
 
     // 5. CENTER + RIGHT STAGE: Host Offline Alert + Merged Live Participants & Leaderboard!
     {
-        float y = 70.f;
+        float y = stageListTop;
         if (!rm.hostConnected && rm.status == RoomStatus::Waiting) {
             int offSec = rm.hostOfflineSinceMs > 0
                 ? (int)std::max(0LL, (st.serverNowMs - rm.hostOfflineSinceMs) / 1000LL)
@@ -5393,16 +5891,16 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             float bh = 42.f;
             ui::box(st.ui, stageX, y, stageW, bh, 12.f, 1.2f, ui::RED, ui::rgb(0x450A0F, 225));
             std::string msg = "HOST OFFLINE  |  Reconnection window before expiry: " + fmtMMSS(remSec);
-            ui::drawText(st.ui, msg, stageX + 16.f, y + 13.f, ui::BOLD, 12.f, ui::rgb(0xCAE0FE));
+            ui::drawText(st.ui, ui::clipToW(st.ui, msg, ui::BOLD, 12.f, stageW - 32.f), stageX + 16.f, y + 13.f, ui::BOLD, 12.f, ui::rgb(0xCAE0FE));
             y += bh + 10.f;
         } else if (!st.statusBanner.empty()) {
             float bh = 34.f;
             ui::box(st.ui, stageX, y, stageW, bh, 10.f, 1.f, ui::CYAN, ui::rgb(0x2C406E, 210));
-            ui::drawText(st.ui, st.statusBanner, stageX + 14.f, y + 9.f, ui::SEMI, 11.5f, ui::PUREW);
+            ui::drawText(st.ui, ui::clipToW(st.ui, st.statusBanner, ui::SEMI, 11.5f, stageW - 28.f), stageX + 14.f, y + 9.f, ui::SEMI, 11.5f, ui::PUREW);
             y += bh + 10.f;
         }
 
-        float listH = std::max(160.f, H - y - 18.f);
+        float listH = std::max(140.f, stageListBottom - y);
         ui::glassPanel(st.ui, stageX, y, stageW, listH, 16.f, ui::rgb(0x2C528E, 155), ui::rgb(0x8CDBFF, 95));
 
         int doneAll = 0, activeAll = 0;
@@ -5411,34 +5909,56 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             else if (c.status != CandidateStatus::Disconnected) ++activeAll;
         }
         bool allDone = (doneAll > 0 && activeAll == 0) || rm.status == RoomStatus::Completed || rm.effectiveCompleted;
-        float thH = 38.f;
+        const bool compactRow = (stageW < 540.f);
+        float thH = compactRow ? 34.f : 38.f;
         ui::fillRRect(st.ui, stageX + 2.f, y + 2.f, stageW - 4.f, thH, 13.f, ui::rgb(0x283758, 235));
-        float cx0 = stageX + 18.f;
-        ui::drawText(st.ui, "RANK", cx0, y + 12.f, ui::BOLD, 10.5f, allDone ? ui::GOLD : ui::CYAN);
-        ui::drawText(st.ui, "PARTICIPANT", cx0 + 58.f, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
-        ui::drawText(st.ui, "STATUS", cx0 + 245.f, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
-        ui::drawText(st.ui, allDone ? "WPM  ·  ACCURACY (RANKED)" : "LIVE PROGRESS / WPM",
-                     cx0 + 385.f, y + 12.f, ui::BOLD, 10.5f, allDone ? ui::GOLD : ui::CYAN);
-        ui::drawText(st.ui, "ACTIONS", stageX + stageW - 96.f, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
 
-        SDL_FRect listVp{stageX + 6.f, y + thH + 4.f, stageW - 12.f, listH - thH - 10.f};
+        // Proportional table columns so narrow landscape never overlaps.
+        const float cx0 = stageX + 16.f;
+        const float rankW = 42.f;
+        const float actW = 92.f;
+        const float actX = stageX + stageW - 16.f - actW;
+        const float remW = std::max(140.f, actX - (cx0 + rankW) - 10.f);
+        const float nameX = cx0 + rankW + 6.f;
+        const float nameW = std::clamp(remW * 0.34f, 80.f, 200.f);
+        const float statX = nameX + nameW + 10.f;
+        const float statW = std::clamp(remW * 0.24f, 82.f, 112.f);
+        const float progX = statX + statW + 10.f;
+        const float progW = std::max(60.f, actX - progX - 10.f);
+
+        if (compactRow) {
+            ui::drawText(st.ui, allDone ? "LEADERBOARD (RANKED)" : "LIVE PARTICIPANTS",
+                         cx0, y + 10.f, ui::BOLD, 10.5f, allDone ? ui::GOLD : ui::CYAN);
+        } else {
+            ui::drawText(st.ui, "RANK", cx0, y + 12.f, ui::BOLD, 10.5f, allDone ? ui::GOLD : ui::CYAN);
+            ui::drawText(st.ui, "PARTICIPANT", nameX, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
+            ui::drawText(st.ui, "STATUS", statX, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
+            ui::drawText(st.ui, ui::clipToW(st.ui, allDone ? "WPM · ACCURACY" : "PROGRESS / WPM", ui::BOLD, 10.5f, progW),
+                         progX, y + 12.f, ui::BOLD, 10.5f, allDone ? ui::GOLD : ui::CYAN);
+            ui::drawText(st.ui, "ACTIONS", actX, y + 12.f, ui::BOLD, 10.5f, ui::CYAN);
+        }
+
+        SDL_FRect listVp{stageX + 6.f, y + thH + 4.f, stageW - 12.f, std::max(40.f, listH - thH - 10.f)};
         st.scrollY = std::clamp(st.scrollY, 0.f, std::max(0.f, st.contentH - listVp.h));
         ui::clipRect(st.ui, listVp);
         st.ui.hasClip = true;
         st.ui.hitClip = listVp;
 
         const std::vector<CandidateEntry>& rows = st.candidates;
-
+        const float rh = compactRow ? 68.f : 54.f;
         float rowOrigin = listVp.y - st.scrollY;
         float ry = rowOrigin + 4.f;
         if (rows.empty()) {
             ui::drawCentered(st.ui, "Waiting for participants to join from Active Tests...",
-                             listVp, ui::MED, 14.f, ui::GREY);
+                             listVp, ui::MED, compactRow ? 12.f : 14.f, ui::GREY);
         } else {
             for (size_t i = 0; i < rows.size(); ++i) {
+                if (ry + rh < listVp.y - 2.f || ry > listVp.y + listVp.h + 2.f) {
+                    ry += rh + 8.f;
+                    continue;
+                }
                 const auto& c = rows[i];
-                st.ui.amul = ui::easeOut((st.ui.tAnim - 0.2f - (float)i * 0.06f) / 0.35f);
-                float rh = 54.f;
+                st.ui.amul = ui::easeOut((st.ui.tAnim - 0.2f - std::min((float)i * 0.05f, 0.4f)) / 0.35f);
                 bool isMe = (c.participantId == st.myParticipantId);
                 bool done = (c.status == CandidateStatus::Completed);
                 ui::box(st.ui, listVp.x + 6.f, ry, listVp.w - 12.f, rh, 11.f, isMe ? 1.4f : 1.f,
@@ -5452,91 +5972,136 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
                     else if (i == 2) rkCol = ui::rgb(0xF7BC3B);
                     else rkCol = ui::CYAN;
                 }
-                if (done && i < 3) {
-                    ui::fillRRect(st.ui, cx0 - 2.f, ry + 11.f, 32.f, 32.f, 16.f, ui::withAlpha(rkCol, 36));
-                    ui::strokeRRect(st.ui, cx0 - 2.f, ry + 11.f, 32.f, 32.f, 16.f, 1.6f, rkCol);
-                    ui::drawCentered(st.ui, std::to_string(i + 1), SDL_FRect{cx0 - 2.f, ry + 11.f, 32.f, 32.f}, ui::BOLD, 14.f, rkCol);
-                } else {
-                    ui::drawText(st.ui, "#" + std::to_string(i + 1), cx0, ry + 17.f, ui::BOLD, 14.f, rkCol);
-                }
-
+                std::string stLabel; ui::Color stFg, stBg;
+                candidateStatusStyle(st, c, stLabel, stFg, stBg);
                 std::string nm = c.name + (isMe ? " (You)" : "");
-                ui::drawText(st.ui, ui::clipToW(st.ui, nm, ui::SEMI, 13.f, 178.f), cx0 + 58.f,
-                             ry + 17.f, ui::SEMI, 13.f, ui::WHITE);
 
-                bool isHostRow = (st.isHost && c.participantId == st.myParticipantId) ||
-                                 (!rm.ownerId.empty() && c.authUid == rm.ownerId);
-                std::string stLabel = candidateStatusLabel(c.status);
-                ui::Color stBg = ui::rgb(0x2D3954), stFg = ui::GREY;
-                if (isHostRow && c.status == CandidateStatus::Waiting) { stLabel = "Host"; stBg = ui::rgb(0x3E3012); stFg = ui::GOLD; }
-                else if (c.status == CandidateStatus::Ready)        { stBg = ui::rgb(0x0E4A34); stFg = ui::GREEN; }
-                else if (c.status == CandidateStatus::Typing)       { stBg = ui::rgb(0x1E4C96); stFg = ui::GOLD; }
-                else if (c.status == CandidateStatus::Break)        { stBg = ui::rgb(0x2A2150); stFg = ui::rgb(0xB59CFF); }
-                else if (c.status == CandidateStatus::Completed) {
-                    if (hasQualifyTargets(rm.settings)) {
-                        bool okQ = qualifiesTest(rm.settings, c.netWpm, c.accuracy);
-                        stLabel = okQ ? "Qualified" : "Not Qualified";
-                        stBg = okQ ? ui::rgb(0x0E4A34) : ui::rgb(0x7F1D25);
-                        stFg = okQ ? ui::GREEN : ui::RED;
+                if (compactRow) {
+                    // Two-line compact card row for portrait / narrow widths
+                    if (done && i < 3) {
+                        ui::fillRRect(st.ui, cx0, ry + 8.f, 26.f, 26.f, 13.f, ui::withAlpha(rkCol, 36));
+                        ui::strokeRRect(st.ui, cx0, ry + 8.f, 26.f, 26.f, 13.f, 1.5f, rkCol);
+                        ui::drawCentered(st.ui, std::to_string(i + 1), SDL_FRect{cx0, ry + 8.f, 26.f, 26.f}, ui::BOLD, 12.f, rkCol);
                     } else {
-                        stBg = ui::rgb(0x263860); stFg = ui::CYAN;
+                        ui::drawText(st.ui, "#" + std::to_string(i + 1), cx0, ry + 13.f, ui::BOLD, 12.5f, rkCol);
                     }
-                }
-                else if (c.status == CandidateStatus::Disconnected) { stBg = ui::rgb(0x7F1D25); stFg = ui::RED; }
-                ui::box(st.ui, cx0 + 245.f, ry + 14.f, 108.f, 26.f, 13.f, 1.f, stFg, stBg);
-                ui::drawCentered(st.ui, stLabel, SDL_FRect{cx0 + 245.f, ry + 14.f, 108.f, 26.f}, ui::BOLD, 10.5f, stFg);
+                    float pillW = std::min(104.f, std::max(54.f, ui::textW(st.ui, stLabel, ui::BOLD, 9.5f) + 16.f));
+                    float pillX = stageX + stageW - 18.f - pillW;
+                    ui::box(st.ui, pillX, ry + 10.f, pillW, 22.f, 11.f, 1.f, stFg, stBg);
+                    ui::drawCentered(st.ui, ui::clipToW(st.ui, stLabel, ui::BOLD, 9.5f, pillW - 10.f),
+                                     SDL_FRect{pillX, ry + 10.f, pillW, 22.f}, ui::BOLD, 9.5f, stFg);
+                    ui::drawText(st.ui, ui::clipToW(st.ui, nm, ui::SEMI, 12.f, std::max(40.f, pillX - (cx0 + 34.f) - 8.f)),
+                                 cx0 + 34.f, ry + 12.f, ui::SEMI, 12.f, ui::WHITE);
 
-                if (done) {
-                    char wb[40], ab[40];
-                    std::snprintf(wb, sizeof(wb), "%.1f WPM", c.netWpm);
-                    std::snprintf(ab, sizeof(ab), "%.1f%% ACC", c.accuracy);
-                    ui::drawText(st.ui, wb, cx0 + 385.f, ry + 17.f, ui::BOLD, 13.f, ui::GOLD);
-                    ui::drawText(st.ui, ab, cx0 + 495.f, ry + 17.f, ui::BOLD, 12.f, ui::GREEN);
+                    float btnReserve = 0.f;
+                    float ax = stageX + stageW - 18.f;
+                    if (done && (c.hasReview || !c.reviewBlob.empty())) {
+                        btnReserve = 82.f; ax -= 76.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 36.f, 76.f, 26.f, 8.f, ui::rgb(0x2A69D0));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 36.f, 76.f, 26.f}, "Review", ui::BOLD, 10.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 12.f, true, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 36.f, 76.f, 26.f}, [pid] { openReviewFor(pid); });
+                    } else if (st.isHost && c.status == CandidateStatus::Typing &&
+                               rm.status == RoomStatus::Running && !rm.effectiveCompleted) {
+                        btnReserve = 74.f; ax -= 68.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 36.f, 68.f, 26.f, 8.f, ui::rgb(0x1E4C96));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 36.f, 68.f, 26.f}, "Live", ui::BOLD, 10.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 12.f, true, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 36.f, 68.f, 26.f}, [pid] { openReviewFor(pid); });
+                    } else if (st.isHost && rm.status == RoomStatus::Waiting) {
+                        btnReserve = 74.f; ax -= 68.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 36.f, 68.f, 26.f, 8.f, ui::rgb(0x5E181E));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 36.f, 68.f, 26.f}, "Remove", ui::SEMI, 10.f, ui::PUREW, Gfx::IC_X, 10.f, false, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 36.f, 68.f, 26.f}, [pid] { if (RS().ops.onRemoveCandidate) RS().ops.onRemoveCandidate(pid); });
+                    }
+                    float infoW = std::max(60.f, (stageX + stageW - 18.f - btnReserve) - cx0);
+                    if (done) {
+                        char statBuf[64];
+                        std::snprintf(statBuf, sizeof(statBuf), "%.1f WPM  ·  %.1f%% ACC", c.netWpm, c.accuracy);
+                        ui::drawText(st.ui, ui::clipToW(st.ui, statBuf, ui::BOLD, 11.5f, infoW), cx0, ry + 41.f, ui::BOLD, 11.5f, ui::GOLD);
+                    } else {
+                        float pct = std::clamp(c.liveProgressPct / 100.f, 0.f, 1.f);
+                        float barW = std::min(120.f, infoW);
+                        ui::fillRRect(st.ui, cx0, ry + 39.f, barW, 6.f, 3.f, ui::rgb(0x394766));
+                        if (pct > 0.01f) ui::fillRRect(st.ui, cx0, ry + 39.f, std::max(6.f, barW * pct), 6.f, 3.f, ui::rgb(0x317DF7));
+                        char lb[64];
+                        std::snprintf(lb, sizeof(lb), "%d WPM · %d%% (%d%%)",
+                                      (int)std::lround(c.liveWpm), (int)std::lround(c.liveAcc), (int)std::lround(pct * 100.f));
+                        ui::drawText(st.ui, ui::clipToW(st.ui, lb, ui::REG, 10.f, infoW), cx0, ry + 49.f, ui::REG, 10.f, ui::GREY);
+                    }
                 } else {
-                    float pct = std::clamp(c.liveProgressPct / 100.f, 0.f, 1.f);
-                    ui::fillRRect(st.ui, cx0 + 385.f, ry + 13.f, 160.f, 8.f, 4.f, ui::rgb(0x394766));
-                    if (pct > 0.01f) {
-                        float fw2 = std::max(8.f, 160.f * pct);
-                        ui::fillRRect(st.ui, cx0 + 385.f, ry + 13.f, fw2, 8.f, 4.f, ui::rgb(0x317DF7));
-                        float pl = 0.5f + 0.5f * std::sin(st.ui.tAnim * 5.f);
-                        ui::radialGlow(st.ui, cx0 + 385.f + fw2, ry + 17.f, 11.f, ui::rgb(0x31B9F7, (Uint8)(40 + 70 * pl)));
+                    if (done && i < 3) {
+                        ui::fillRRect(st.ui, cx0 - 2.f, ry + 11.f, 32.f, 32.f, 16.f, ui::withAlpha(rkCol, 36));
+                        ui::strokeRRect(st.ui, cx0 - 2.f, ry + 11.f, 32.f, 32.f, 16.f, 1.6f, rkCol);
+                        ui::drawCentered(st.ui, std::to_string(i + 1), SDL_FRect{cx0 - 2.f, ry + 11.f, 32.f, 32.f}, ui::BOLD, 14.f, rkCol);
+                    } else {
+                        ui::drawText(st.ui, "#" + std::to_string(i + 1), cx0, ry + 17.f, ui::BOLD, 14.f, rkCol);
                     }
-                    char lb[96];
-                    if (c.sessionTotal > 1)
-                        std::snprintf(lb, sizeof(lb), "S%d/%d  |  %d WPM  |  %d%% Acc (%d%%)", std::clamp(c.liveSession, 1, c.sessionTotal), c.sessionTotal,
-                                      (int)std::lround(c.liveWpm), (int)std::lround(c.liveAcc), (int)std::lround(pct * 100.f));
-                    else
-                        std::snprintf(lb, sizeof(lb), "%d WPM  |  %d%% Acc (%d%%)",
-                                      (int)std::lround(c.liveWpm), (int)std::lround(c.liveAcc), (int)std::lround(pct * 100.f));
-                    ui::drawText(st.ui, lb, cx0 + 385.f, ry + 27.f, ui::REG, 11.f, ui::GREY);
-                }
+                    ui::drawText(st.ui, ui::clipToW(st.ui, nm, ui::SEMI, 13.f, nameW), nameX,
+                                 ry + 17.f, ui::SEMI, 13.f, ui::WHITE);
+                    ui::box(st.ui, statX, ry + 14.f, statW, 26.f, 13.f, 1.f, stFg, stBg);
+                    ui::drawCentered(st.ui, ui::clipToW(st.ui, stLabel, ui::BOLD, 10.f, statW - 12.f),
+                                     SDL_FRect{statX, ry + 14.f, statW, 26.f}, ui::BOLD, 10.f, stFg);
 
-                float ax = stageX + stageW - 18.f;
-                if (done && (c.hasReview || !c.reviewBlob.empty())) {
-                    ax -= 92.f;
-                    std::string pid = c.participantId;
-                    ui::fillRRect(st.ui, ax, ry + 12.f, 92.f, 30.f, 9.f, ui::rgb(0x2A69D0));
-                    ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, "Review", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 14.f, true, 0.f);
-                    ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, [pid] {
-                        openReviewFor(pid);
-                    });
-                } else if (st.isHost && c.status == CandidateStatus::Typing &&
-                           rm.status == RoomStatus::Running && !rm.effectiveCompleted) {
-                    ax -= 92.f;
-                    std::string pid = c.participantId;
-                    ui::fillRRect(st.ui, ax, ry + 12.f, 92.f, 30.f, 9.f, ui::rgb(0x1E4C96));
-                    ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, "Live", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 14.f, true, 0.f);
-                    ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, [pid] {
-                        openReviewFor(pid);
-                    });
-                } else if (st.isHost && rm.status == RoomStatus::Waiting) {
-                    ax -= 74.f;
-                    std::string pid = c.participantId;
-                    ui::fillRRect(st.ui, ax, ry + 12.f, 74.f, 30.f, 8.f, ui::rgb(0x5E181E));
-                    ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 74.f, 30.f}, "Remove", ui::SEMI, 11.f, ui::PUREW, Gfx::IC_X, 11.f, false, 0.f);
-                    ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 74.f, 30.f}, [pid] {
-                        if (RS().ops.onRemoveCandidate) RS().ops.onRemoveCandidate(pid);
-                    });
+                    if (done) {
+                        char wb[40], ab[40];
+                        std::snprintf(wb, sizeof(wb), "%.1f WPM", c.netWpm);
+                        std::snprintf(ab, sizeof(ab), "%.1f%% ACC", c.accuracy);
+                        float ww = ui::textW(st.ui, wb, ui::BOLD, 12.5f);
+                        ui::drawText(st.ui, wb, progX, ry + 17.f, ui::BOLD, 12.5f, ui::GOLD);
+                        if (ww + 12.f + ui::textW(st.ui, ab, ui::BOLD, 11.5f) <= progW) {
+                            ui::drawText(st.ui, ab, progX + ww + 12.f, ry + 18.f, ui::BOLD, 11.5f, ui::GREEN);
+                        } else {
+                            ui::drawText(st.ui, ab, progX, ry + 32.f, ui::BOLD, 10.5f, ui::GREEN);
+                        }
+                    } else {
+                        float pct = std::clamp(c.liveProgressPct / 100.f, 0.f, 1.f);
+                        float barW = std::min(160.f, progW);
+                        ui::fillRRect(st.ui, progX, ry + 13.f, barW, 8.f, 4.f, ui::rgb(0x394766));
+                        if (pct > 0.01f) {
+                            float fw2 = std::max(8.f, barW * pct);
+                            ui::fillRRect(st.ui, progX, ry + 13.f, fw2, 8.f, 4.f, ui::rgb(0x317DF7));
+                            float pl = 0.5f + 0.5f * std::sin(st.ui.tAnim * 5.f);
+                            ui::radialGlow(st.ui, progX + fw2, ry + 17.f, 11.f, ui::rgb(0x31B9F7, (Uint8)(40 + 70 * pl)));
+                        }
+                        char lb[96];
+                        if (c.sessionTotal > 1)
+                            std::snprintf(lb, sizeof(lb), "S%d/%d | %d WPM | %d%% (%d%%)", std::clamp(c.liveSession, 1, c.sessionTotal), c.sessionTotal,
+                                          (int)std::lround(c.liveWpm), (int)std::lround(c.liveAcc), (int)std::lround(pct * 100.f));
+                        else
+                            std::snprintf(lb, sizeof(lb), "%d WPM | %d%% (%d%%)",
+                                          (int)std::lround(c.liveWpm), (int)std::lround(c.liveAcc), (int)std::lround(pct * 100.f));
+                        ui::drawText(st.ui, ui::clipToW(st.ui, lb, ui::REG, 10.8f, progW), progX, ry + 27.f, ui::REG, 10.8f, ui::GREY);
+                    }
+
+                    float ax = stageX + stageW - 16.f;
+                    if (done && (c.hasReview || !c.reviewBlob.empty())) {
+                        ax -= 92.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 12.f, 92.f, 30.f, 9.f, ui::rgb(0x2A69D0));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, "Review", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 14.f, true, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, [pid] {
+                            openReviewFor(pid);
+                        });
+                    } else if (st.isHost && c.status == CandidateStatus::Typing &&
+                               rm.status == RoomStatus::Running && !rm.effectiveCompleted) {
+                        ax -= 92.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 12.f, 92.f, 30.f, 9.f, ui::rgb(0x1E4C96));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, "Live", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CHEVRON_RIGHT, 14.f, true, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 92.f, 30.f}, [pid] {
+                            openReviewFor(pid);
+                        });
+                    } else if (st.isHost && rm.status == RoomStatus::Waiting) {
+                        ax -= 74.f;
+                        std::string pid = c.participantId;
+                        ui::fillRRect(st.ui, ax, ry + 12.f, 74.f, 30.f, 8.f, ui::rgb(0x5E181E));
+                        ui::labelIcon(st.ui, SDL_FRect{ax, ry + 12.f, 74.f, 30.f}, "Remove", ui::SEMI, 11.f, ui::PUREW, Gfx::IC_X, 11.f, false, 0.f);
+                        ui::addHit(st.ui, SDL_FRect{ax, ry + 12.f, 74.f, 30.f}, [pid] {
+                            if (RS().ops.onRemoveCandidate) RS().ops.onRemoveCandidate(pid);
+                        });
+                    }
                 }
                 st.ui.amul = 1.f;
                 ry += rh + 8.f;
@@ -5551,8 +6116,14 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     // 6. Edit Pre-Test Rules Modal (Host only, while Waiting)
     if (st.editRulesOpen && st.isHost && rm.status == RoomStatus::Waiting) {
+        // Clear underlying hits and swallow full-screen taps so clicks never leak behind modal.
+        st.ui.hits.clear();
+        st.ui.hasClip = false;
+        SDL_SetRenderClipRect(ren, nullptr);
+        ui::addHit(st.ui, SDL_FRect{0.f, 0.f, W, H}, [] {});
         ui::fillRRect(st.ui, 0, 0, W, H, 0.f, ui::BLACK, 0.68f);
-        float mw = 440.f, mh = 340.f, mx0 = (W - mw) * 0.5f, my0 = (H - mh) * 0.5f;
+        float mw = std::min(W - 32.f, 440.f), mh = std::min(H - 32.f, 340.f);
+        float mx0 = (W - mw) * 0.5f, my0 = (H - mh) * 0.5f;
         ui::glassPanel(st.ui, mx0, my0, mw, mh, 18.f, ui::rgb(0x2C528E, 195), ui::CYAN);
         ui::drawText(st.ui, "Edit Pre-Test Rules", mx0 + 22.f, my0 + 18.f, ui::BOLD, 16.f, ui::PUREW);
 

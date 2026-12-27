@@ -1,8 +1,11 @@
 #include "ar_typing_bank.hpp"
 #include "firebase_client.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdio>
 #include <ctime>
 #include <unordered_set>
@@ -13,6 +16,8 @@ namespace {
 ArSnapshot g_snap;
 int64_t g_lastFetchMs = 0;
 bool g_authFailedOffline = false;
+uint64_t g_reqGen = 0;
+uint64_t g_loadingStartMs = 0;
 
 bool isLeapYear(int y) {
     return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
@@ -112,9 +117,9 @@ void appendLangBucket(const std::string& langObjRaw,
             p.category = FirebaseClient::jsonGetString(sl.rawJson, "category");
             p.passageDate = FirebaseClient::jsonGetString(sl.rawJson, "passageDate", dateIso);
             p.language = langCode;
-            p.wordCount = (int)FirebaseClient::jsonGetInt(sl.rawJson, "wordCount", 0);
+            p.wordCount = (int)std::clamp<long long>(FirebaseClient::jsonGetInt(sl.rawJson, "wordCount", 0), 0LL, (long long)INT_MAX);
             if (p.wordCount <= 0) p.wordCount = countWordsUtf8(p.text);
-            p.charCount = (int)FirebaseClient::jsonGetInt(sl.rawJson, "charCount", 0);
+            p.charCount = (int)std::clamp<long long>(FirebaseClient::jsonGetInt(sl.rawJson, "charCount", 0), 0LL, (long long)INT_MAX);
             if (p.charCount <= 0) p.charCount = countCharsUtf8(p.text);
             p.preview = makePreview(p.text);
             out.push_back(std::move(p));
@@ -127,7 +132,11 @@ void appendLangBucket(const std::string& langObjRaw,
 std::vector<std::string> istWindowDatesForEpoch(int64_t utcEpochSec) {
     time_t istSec = (time_t)(utcEpochSec + 19800LL); // UTC + 05:30 fixed offset (IST has no DST)
     std::tm tmIst{};
-    gmtime_r(&istSec, &tmIst);
+#if defined(_WIN32)
+    if (gmtime_s(&tmIst, &istSec) != 0) return {};
+#else
+    if (gmtime_r(&istSec, &tmIst) == nullptr) return {};
+#endif
     int y = tmIst.tm_year + 1900;
     int m = tmIst.tm_mon + 1;
     int d = tmIst.tm_mday;
@@ -179,12 +188,18 @@ void parseSnapshotJson(const std::string& arDailyJson) {
 
 void refreshIfNeeded(bool force) {
     int64_t nowMs = FirebaseClient::localEpochMs();
-    if (g_snap.loading) return;
+    uint64_t nowTicks = SDL_GetTicks();
+    if (g_snap.loading) {
+        if (nowTicks - g_loadingStartMs < 20000u) return;
+        g_snap.loading = false;
+    }
     if (!force && g_lastFetchMs > 0 && (g_snap.loadedOnce || g_snap.hasError) &&
         (nowMs - g_lastFetchMs) < 60000LL) {
         return;
     }
 
+    uint64_t gen = ++g_reqGen;
+    g_loadingStartMs = nowTicks;
     g_snap.loading = true;
     g_snap.hasError = false;
     g_snap.isNetworkError = false;
@@ -192,10 +207,12 @@ void refreshIfNeeded(bool force) {
     g_authFailedOffline = false;
 
     FirebaseClient::initialize();
-    FirebaseClient::ensureAnonymousAuthAsync([](bool authOk, const std::string&, const std::string&) {
+    FirebaseClient::ensureAnonymousAuthAsync([gen](bool authOk, const std::string&, const std::string&) {
+        if (gen != g_reqGen) return;
         g_authFailedOffline = !authOk && !FirebaseClient::usingRealFirebaseAuth();
         FirebaseClient::syncServerTimeOffsetAsync({});
-        FirebaseClient::rtdbGetAsync("arTypingDaily", [](const FirebaseClient::Response& r) {
+        FirebaseClient::rtdbGetAsync("arTypingDaily", [gen](const FirebaseClient::Response& r) {
+            if (gen != g_reqGen) return;
             g_snap.loading = false;
             g_lastFetchMs = FirebaseClient::localEpochMs();
             if (!r.ok) {
@@ -218,6 +235,8 @@ void refreshIfNeeded(bool force) {
 }
 
 void resetState() {
+    ++g_reqGen;
+    g_loadingStartMs = 0;
     g_snap = ArSnapshot{};
     g_lastFetchMs = 0;
     g_authFailedOffline = false;

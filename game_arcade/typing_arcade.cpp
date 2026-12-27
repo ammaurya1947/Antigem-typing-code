@@ -196,6 +196,7 @@ static std::unordered_map<std::string, TE> tcache;
 static TTF_Font* fnt[3] = {nullptr, nullptr, nullptr};   // 0 title, 1 heading, 2 body
 static float fontU = -1.0f;
 static bool fontLand = true;
+static bool fontTried = false;
 
 static const char* kFonts[] = {
     "/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf",
@@ -229,6 +230,7 @@ static void buildFonts() {
     fnt[2] = openFont(std::max(15.0f, 21.5f * U), false);
     fontU = U;
     fontLand = land;
+    fontTried = true;
 }
 
 static SDL_Texture* getTex(int f, const std::string& s, int& w, int& h) {
@@ -302,15 +304,16 @@ static float textFit(int f, const std::string& s, float x, float cy, float maxW,
 static void wrap(int f, const std::string& s, float x, float y, float maxW, float limitY, Col c) {
     if (!fnt[f]) return;
     float lh = TTF_GetFontHeight(fnt[f]) * 1.12f;
-    std::string line, word;
-    std::vector<std::string> words;
+    static std::string line, word, t;
+    static std::vector<std::string> words;
+    line.clear(); word.clear(); words.clear();
     for (char ch : s) {
         if (ch == ' ') { if (!word.empty()) words.push_back(word); word.clear(); }
         else word += ch;
     }
     if (!word.empty()) words.push_back(word);
     for (const std::string& w : words) {
-        std::string t = line.empty() ? w : line + " " + w;
+        t = line.empty() ? w : line + " " + w;
         if (!line.empty() && textW(f, t) > maxW) {
             if (y + lh / 2 > limitY) return;
             text(f, line, x, y, 0, c);
@@ -336,6 +339,7 @@ static int g_sel = 0;
 static SDL_Texture* ptex[3] = {nullptr, nullptr, nullptr};   // each game's menu preview, rendered ONCE
 static int ptw[3] = {0, 0, 0}, pth[3] = {0, 0, 0};
 static int pWantW[3] = {0, 0, 0}, pWantH[3] = {0, 0, 0}, pWantN[3] = {0, 0, 0};
+static bool pFailed[3] = {false, false, false};
 
 // Bump this whenever a game's menu artwork changes so old cached thumbnails are ignored.
 static const int kPreviewCacheVersion = 1;
@@ -381,6 +385,7 @@ static bool loadCachedPreview(int i, int iw, int ih) {
     ptex[i] = t;
     ptw[i] = iw;
     pth[i] = ih;
+    pFailed[i] = false;
     return true;
 }
 
@@ -390,10 +395,16 @@ static void renderPreview(int i, int iw, int ih, float S) {
     if (ptex[i]) SDL_DestroyTexture(ptex[i]);
     ptex[i] = SDL_CreateTexture(rd, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, iw, ih);
     ptw[i] = iw; pth[i] = ih;
-    if (!ptex[i]) return;
+    if (!ptex[i]) { pFailed[i] = true; return; }
     SDL_SetTextureBlendMode(ptex[i], SDL_BLENDMODE_NONE);
     SDL_Texture* prevTarget = SDL_GetRenderTarget(rd);
-    SDL_SetRenderTarget(rd, ptex[i]);
+    if (!SDL_SetRenderTarget(rd, ptex[i])) {
+        SDL_DestroyTexture(ptex[i]);
+        ptex[i] = nullptr;
+        pFailed[i] = true;
+        return;
+    }
+    pFailed[i] = false;
     SDL_SetRenderDrawColor(rd, 4, 6, 14, 255);
     SDL_RenderClear(rd);
     if (i == 0) { TypingSpace::hubPrepare(rd, W, H); TypingSpace::hubRender(iw, ih, S, 14); }
@@ -455,8 +466,10 @@ static void drawCard(int i) {
 
     int iw = std::max(8, (int)aw), ih = std::max(8, (int)ah);
     float S = std::min(ih / 720.0f, iw / 440.0f);   // game world is 720 units tall; keep its content in view
-    bool havePreview = ptex[i] && previewSizeClose(ptw[i], iw) && previewSizeClose(pth[i], ih);
-    if (!havePreview) {
+    bool sizeClose = previewSizeClose(ptw[i], iw) && previewSizeClose(pth[i], ih);
+    bool havePreview = ptex[i] && sizeClose;
+    bool failedSameSize = pFailed[i] && sizeClose;
+    if (!havePreview && !failedSameSize) {
         if (loadCachedPreview(i, iw, ih)) {
             pWantN[i] = 0;
         } else if (!ptex[i]) {
@@ -511,17 +524,28 @@ static int hit(float x, float y) {
 }
 
 
-static void shutdown() {
+static void invalidate() {
     for (int k = 0; k < 3; ++k) {
         if (ptex[k]) SDL_DestroyTexture(ptex[k]);
         ptex[k] = nullptr; ptw[k] = pth[k] = 0;
         pWantW[k] = pWantH[k] = pWantN[k] = 0;
+        pFailed[k] = false;
     }
     clearText();
-    for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
+    fontU = -1.0f;
+    fontTried = false;
 }
 
-static std::string e_userName = "User";
+static bool e_hasFinger = false;
+static SDL_FingerID e_fingerId = 0;
+
+static void shutdown() {
+    invalidate();
+    for (TTF_Font*& f : fnt) { if (f) TTF_CloseFont(f); f = nullptr; }
+    e_hasFinger = false;
+}
+
+static std::string e_userName = "Maestro";
 static int e_down = -1;
 static bool e_backDown = false;
 static bool e_backHov = false;
@@ -570,7 +594,7 @@ static bool hitBack(float x, float y) {
     return x >= backR.x && x < backR.x + backR.w && y >= backR.y && y < backR.y + backR.h;
 }
 void embedInit(SDL_Renderer* r, int pw, int ph) {
-    rd = r; e_down = -1; e_backDown = false; e_backHov = false; e_pickOut = -1; e_closeOut = false;
+    rd = r; e_down = -1; e_backDown = false; e_backHov = false; e_pickOut = -1; e_closeOut = false; e_hasFinger = false;
     layoutSize(pw, ph);
 }
 void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
@@ -588,7 +612,15 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        if (inside) {
+            int h = hit(lx, ly); if (h >= 0) g_sel = h;
+            e_backHov = hitBack(lx, ly);
+        } else {
+            e_backHov = false;
+        }
+        break;
     case SDL_EVENT_FINGER_MOTION:
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
         if (inside) {
             int h = hit(lx, ly); if (h >= 0) g_sel = h;
             e_backHov = hitBack(lx, ly);
@@ -611,26 +643,29 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
         e_down = -1; e_backDown = false;
         break;
     case SDL_EVENT_FINGER_DOWN:
-        if (!inside) break;
+        if (!inside || e_hasFinger) break;
+        e_hasFinger = true; e_fingerId = e.tfinger.fingerID;
         e_backDown = hitBack(lx, ly);
         e_down = e_backDown ? -1 : hit(lx, ly);
         if (e_down >= 0) g_sel = e_down;
         break;
     case SDL_EVENT_FINGER_UP:
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
+        e_hasFinger = false;
         if (inside) {
             if (e_backDown && hitBack(lx, ly)) e_closeOut = true;
             else { int h = hit(lx, ly); if (h >= 0 && h == e_down) { g_sel = h; e_pickOut = h; } }
         }
         e_down = -1; e_backDown = false;
         break;
+    case SDL_EVENT_FINGER_CANCELED:
+        if (e_hasFinger && e.tfinger.fingerID == e_fingerId) {
+            e_hasFinger = false; e_down = -1; e_backDown = false; e_backHov = false;
+        }
+        break;
     case SDL_EVENT_RENDER_TARGETS_RESET:
     case SDL_EVENT_RENDER_DEVICE_RESET:
-        for (int k = 0; k < 3; ++k) {
-            if (ptex[k]) SDL_DestroyTexture(ptex[k]);
-            ptex[k] = nullptr; ptw[k] = pth[k] = 0;
-            pWantW[k] = pWantH[k] = pWantN[k] = 0;
-        }
-        clearText(); fontU = -1.0f;
+        invalidate();
         TypingSpace::hubInvalidate(); BubbleTyper::hubInvalidate(); TypeOrDie::hubInvalidate();
         break;
     default: break;
@@ -639,7 +674,7 @@ void embedOnEvent(const SDL_Event& e, float lx, float ly, bool inside) {
 void embedDraw(SDL_Renderer* r, int pw, int ph) {
     rd = r;
     layoutSize(pw, ph);
-    if (std::fabs(fontU - U) > 0.002f || fontLand != land || !fnt[0]) buildFonts();
+    if (std::fabs(fontU - U) > 0.002f || fontLand != land || (!fontTried && !fnt[0])) buildFonts();
     vgrad(0, 0, (float)W, (float)H, C(8, 10, 28), C(22, 12, 52));
     float pad = headerPad, headH = headerH;
     // Exclude backR from title bounds so the header title never collides with < Back Home.
@@ -705,6 +740,13 @@ bool inHub() { return s_open && cur == SCR_HUB; }
 bool inFullscreenGame() { return s_open && cur != SCR_HUB; }
 void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph, int fw, int fh) {
     if (!s_open) return;
+    if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+        Hub::invalidate();
+        TypingSpace::hubInvalidate();
+        BubbleTyper::hubInvalidate();
+        TypeOrDie::hubInvalidate();
+        if (cur == SCR_HUB) return;
+    }
     if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_MOTION) s_seenFinger = true;
     if (s_seenFinger) {
         if ((e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) ||

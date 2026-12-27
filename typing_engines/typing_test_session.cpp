@@ -70,7 +70,6 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, Mode md, const Con
     sCfg = cfg;
     sMode = md;
     sOpen = openMode(sWin, sRen, sFw, sFh, sMode, sCfg);
-    if (sOpen && sModeChanged) sModeChanged(sMode);
 }
 
 void close() {
@@ -95,7 +94,6 @@ void switchMode() {
     else TTS::Custom::close();
     sMode = (sMode == Mode::Raw) ? Mode::Custom : Mode::Raw;
     sOpen = openMode(sWin, sRen, sFw, sFh, sMode, sCfg);
-    if (sOpen && sModeChanged) sModeChanged(sMode);
 }
 
 void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
@@ -126,9 +124,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 }
 
 void resetAssets() {
-    if (!sOpen) return;
-    if (sMode == Mode::Raw) TTS::Raw::resetAssets();
-    else TTS::Custom::resetAssets();
+    TTS::Raw::resetAssets();
+    TTS::Custom::resetAssets();
 }
 
 }  // namespace TypingTestSession

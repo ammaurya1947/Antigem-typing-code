@@ -21,21 +21,34 @@ inline bool hasNonAscii(const std::string& s) {
 inline std::u32string utf8ToU32(const std::string& u8) {
     std::u32string out;
     out.reserve(u8.size());
-    for (size_t i = 0; i < u8.size();) {
+    const size_t n = u8.size();
+    for (size_t i = 0; i < n;) {
         const unsigned char c = static_cast<unsigned char>(u8[i]);
-        uint32_t cp = 0xFFFD;
+        uint32_t cp = 0xFFFDu;
         size_t len = 1;
         if (c < 0x80) {
             cp = c;
-        } else if ((c >> 5) == 0x6 && i + 1 < u8.size()) {
-            cp = ((c & 0x1Fu) << 6) | (u8[i + 1] & 0x3Fu);
-            len = 2;
-        } else if ((c >> 4) == 0xE && i + 2 < u8.size()) {
-            cp = ((c & 0x0Fu) << 12) | ((u8[i + 1] & 0x3Fu) << 6) | (u8[i + 2] & 0x3Fu);
-            len = 3;
-        } else if ((c >> 3) == 0x1E && i + 3 < u8.size()) {
-            cp = ((c & 0x07u) << 18) | ((u8[i + 1] & 0x3Fu) << 12) | ((u8[i + 2] & 0x3Fu) << 6) | (u8[i + 3] & 0x3Fu);
-            len = 4;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n &&
+                   (static_cast<unsigned char>(u8[i + 1]) & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x1Fu) << 6) |
+                            (uint32_t)(static_cast<unsigned char>(u8[i + 1]) & 0x3Fu);
+            if (cand >= 0x80) { cp = cand; len = 2; }
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
+                   (static_cast<unsigned char>(u8[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(u8[i + 2]) & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x0Fu) << 12) |
+                            ((uint32_t)(static_cast<unsigned char>(u8[i + 1]) & 0x3Fu) << 6) |
+                            (uint32_t)(static_cast<unsigned char>(u8[i + 2]) & 0x3Fu);
+            if (cand >= 0x800 && !(cand >= 0xD800 && cand <= 0xDFFF)) { cp = cand; len = 3; }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n &&
+                   (static_cast<unsigned char>(u8[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(u8[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(u8[i + 3]) & 0xC0) == 0x80) {
+            uint32_t cand = ((uint32_t)(c & 0x07u) << 18) |
+                            ((uint32_t)(static_cast<unsigned char>(u8[i + 1]) & 0x3Fu) << 12) |
+                            ((uint32_t)(static_cast<unsigned char>(u8[i + 2]) & 0x3Fu) << 6) |
+                            (uint32_t)(static_cast<unsigned char>(u8[i + 3]) & 0x3Fu);
+            if (cand >= 0x10000 && cand <= 0x10FFFF) { cp = cand; len = 4; }
         }
         out.push_back(static_cast<char32_t>(cp));
         i += len;
@@ -69,6 +82,7 @@ inline void dispatchTextInputTokens(const char* utf8, Fn&& fn) {
     if (!utf8 || !*utf8) return;
     std::string chunk;
     auto pushCp = [&](char32_t cp) {
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFDu;
         if (cp < 0x80) chunk.push_back((char)cp);
         else if (cp < 0x800) {
             chunk.push_back((char)(0xC0 | (cp >> 6)));
@@ -121,7 +135,8 @@ struct GeomPt {
 
 inline void buildRoundedContour(float x, float y, float w, float h, float rad, std::vector<GeomPt>& out) {
     out.clear();
-    if (w <= 0.f || h <= 0.f) return;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        !std::isfinite(rad) || w <= 0.f || h <= 0.f) return;
     rad = std::clamp(rad, 0.f, std::min(w, h) * 0.5f);
     if (rad < 0.75f) {
         out.push_back({x, y, -0.7071f, -0.7071f});
@@ -154,7 +169,7 @@ inline void emitContourStrip(SDL_Renderer* rd, const std::vector<GeomPt>& pts,
                              const float* offs, const float* alphas, int m,
                              Uint8 r, Uint8 g, Uint8 b, float baseA) {
     int n = static_cast<int>(pts.size());
-    if (n < 3 || !rd) return;
+    if (n < 3 || m < 2 || !offs || !alphas || !rd) return;
     static std::vector<SDL_Vertex> vtx;
     static std::vector<int> idx;
     vtx.clear();

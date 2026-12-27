@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include <SDL3/SDL.h>
+#include "app_prefs.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -109,7 +110,7 @@ int   gWinW = 1280, gWinH = 720;   // window size in window units (what events u
 float gS = 1.f;                    // UI scale factor
 float gDt = 0.016f;                // last frame delta (seconds)
 float gTime = 0.f;                 // accumulated time (animations)
-std::string gUserName = "User";      // active profile user name
+std::string gUserName = "Maestro";      // active profile user name
 
 const SDL_Color C_BG1{20, 23, 38, 255},   C_BG2{9, 11, 19, 255};
 const SDL_Color C_PANEL{29, 33, 52, 255}, C_PANEL2{22, 25, 41, 255};
@@ -263,7 +264,7 @@ void evictOldGlyphsIfFull() {
 GlyphEntry& getGlyph(int faceId, int px, uint32_t gid) {
     uint64_t key = ((uint64_t)faceId << 56) | ((uint64_t)(uint32_t)px << 32) | gid;
     auto it = gGlyph.find(key);
-    if (it != gGlyph.end() && (it->second.tex || it->second.w == 0)) {
+    if (it != gGlyph.end()) {
         it->second.lastUse = ++gGlyphTick;
         return it->second;
     }
@@ -385,7 +386,32 @@ struct ShapedGlyph {
     int cpA = 0, cpB = 0;    // inclusive code point range (word-local) this glyph represents
     int left = 0, top = 0, w = 0, h = 0;  // bitmap metrics
 };
-struct Shaped { std::vector<ShapedGlyph> g; int width = 0; int n = 0; };
+struct Shaped { std::vector<ShapedGlyph> g; int width = 0; int n = 0; uint64_t lastUse = 0; };
+
+void appendIntKey(std::string& out, int v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "%d", v);
+    if (n > 0) out.append(buf, (size_t)n);
+}
+
+void evictOldShaped(std::unordered_map<std::string, Shaped>& map, size_t maxEntries, uint64_t maxEvictTick) {
+    if (map.size() < maxEntries) return;
+    std::vector<std::pair<uint64_t, const std::string*>> ages;
+    ages.reserve(map.size());
+    for (const auto& kv : map) {
+        if (kv.second.lastUse < maxEvictTick) ages.emplace_back(kv.second.lastUse, &kv.first);
+    }
+    if (ages.empty()) return;
+    size_t kill = std::min(ages.size(), maxEntries / 2);
+    if (kill < ages.size()) {
+        std::nth_element(ages.begin(), ages.begin() + (ptrdiff_t)kill, ages.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    std::vector<std::string> doomed;
+    doomed.reserve(kill);
+    for (size_t i = 0; i < kill; ++i) doomed.push_back(*ages[i].second);
+    for (const auto& k : doomed) map.erase(k);
+}
 
 hb_buffer_t* gHbBuf = nullptr;
 void destroyHbBuf() {
@@ -448,28 +474,58 @@ Shaped shapeRaw(int faceId, int px, const std::string& utf8) {
 }
 
 std::unordered_map<std::string, Shaped> gShapeCache;   // shapeCache: per word
+uint64_t gShapeTick = 0;
+uint64_t gRelayoutFloorTick = UINT64_MAX;
 
 const Shaped& shapeWord(int faceId, int px, const std::string& word) {
-    std::string key = std::to_string(faceId) + ":" + std::to_string(px) + ":" + word;
+    thread_local std::string key;
+    key.clear();
+    key.reserve(word.size() + 20);
+    appendIntKey(key, faceId);
+    key.push_back(':');
+    appendIntKey(key, px);
+    key.push_back(':');
+    key.append(word);
     auto it = gShapeCache.find(key);
-    if (it != gShapeCache.end()) return it->second;
-    return gShapeCache.emplace(std::move(key), shapeRaw(faceId, px, word)).first->second;
+    if (it != gShapeCache.end()) {
+        it->second.lastUse = ++gShapeTick;
+        return it->second;
+    }
+    evictOldShaped(gShapeCache, 8192, gRelayoutFloorTick);
+    Shaped sh = shapeRaw(faceId, px, word);
+    sh.lastUse = ++gShapeTick;
+    std::string storedKey = key;
+    return gShapeCache.emplace(std::move(storedKey), std::move(sh)).first->second;
 }
 
-// UI strings: cache[F_COUNT], each bounded at 256 entries.
+// UI strings: cache[F_COUNT], each bounded at 256 entries with oldest-half eviction.
 enum { F_SMALL, F_LABEL, F_VALUE, F_TITLE, F_BUTTON, F_COUNT };
 const int kUiBase[F_COUNT] = {18, 16, 25, 24, 16};   // px at UI scale 1.0
 std::unordered_map<std::string, Shaped> gUiCache[F_COUNT];
+uint64_t gUiTick = 0;
 
 int uiPx(int role) { return std::max(8, (int)std::lround(kUiBase[role] * gS)); }
 
 const Shaped& shapeUI(int role, int faceId, int px, const std::string& s) {
     auto& c = gUiCache[role];
-    std::string key = std::to_string(faceId) + ":" + std::to_string(px) + ":" + s;
+    thread_local std::string key;
+    key.clear();
+    key.reserve(s.size() + 20);
+    appendIntKey(key, faceId);
+    key.push_back(':');
+    appendIntKey(key, px);
+    key.push_back(':');
+    key.append(s);
     auto it = c.find(key);
-    if (it != c.end()) return it->second;
-    if (c.size() >= 256) c.clear();
-    return c.emplace(std::move(key), shapeRaw(faceId, px, s)).first->second;
+    if (it != c.end()) {
+        it->second.lastUse = ++gUiTick;
+        return it->second;
+    }
+    evictOldShaped(c, 256, UINT64_MAX);
+    Shaped sh = shapeRaw(faceId, px, s);
+    sh.lastUse = ++gUiTick;
+    std::string storedKey = key;
+    return c.emplace(std::move(storedKey), std::move(sh)).first->second;
 }
 
 // Draw one glyph: x = wordX + ((g.x+32)>>6) + g.left, y = baseline - ((g.y+32)>>6) - g.top
@@ -719,7 +775,7 @@ float gScroll = 0;
 float gLiveRaw = 0, gLiveNet = 0, gLiveAcc = 100, gKnobT = 0;
 
 void buildTokens(const std::vector<std::string>& words) {
-    if (gShapeCache.size() >= 8192) gShapeCache.clear();
+    evictOldShaped(gShapeCache, 8192, UINT64_MAX);
     gTokens.clear(); gTarget.clear(); gTokenOf.clear();
     gTokens.reserve(words.size() * 2);
     for (size_t i = 0; i < words.size(); ++i) {
@@ -745,7 +801,7 @@ void buildTokens(const std::vector<std::string>& words) {
 
 // Wrap strictly by whole shaped-word width.
 void relayout(int px, int maxW) {
-    if (gShapeCache.size() >= 8192) gShapeCache.clear();
+    gRelayoutFloorTick = gShapeTick + 1;
     int x = 0, line = 0;
     for (auto& t : gTokens) {
         t.sh = &shapeWord(gTestFace, px, t.text);
@@ -753,6 +809,7 @@ void relayout(int px, int maxW) {
         if (!t.space && x > 0 && x + t.w > maxW) { ++line; x = 0; }
         t.line = line; t.x = x; x += t.w;
     }
+    gRelayoutFloorTick = UINT64_MAX;
     gTotalLines = line + 1;
     FontFace& f = gFace[gTestFace];
     f.setSize(px);
@@ -1027,11 +1084,18 @@ void stepFont(int dir) {
     if (n != gFontLogical) { gFontLogical = n; gLayoutDirty = true; }
 }
 
+void saveSprintPrefs() {
+    AppPrefs::update([&](AppPrefs::State& s) {
+        s.sprintLang = (gLang == 1) ? 1 : 0;
+        s.sprintMinutes = std::clamp(gMinutes, 1, 15);
+    });
+}
+
 void activate(int id) {
     switch (id) {
-        case B_EN:     gLang = 0; break;
-        case B_HI:     if (gFace[FACE_DEVA].ok) gLang = 1; break;
-        case B_START:  startTest(); break;
+        case B_EN:     gLang = 0; saveSprintPrefs(); break;
+        case B_HI:     if (gFace[FACE_DEVA].ok) { gLang = 1; saveSprintPrefs(); } break;
+        case B_START:  saveSprintPrefs(); startTest(); break;
         case B_MINUS:  stepFont(-1); break;
         case B_PLUS:   stepFont(+1); break;
         case B_RESTART: startTest(); break;
@@ -1060,7 +1124,10 @@ void ptrUp(float x, float y, bool touch) {
         gPressed = -1;
         if (gBtn[id].vis && !gBtn[id].disabled && inRect(gBtn[id].hit, x, y)) activate(id);
     }
-    gDragSlider = false;
+    if (gDragSlider) {
+        gDragSlider = false;
+        saveSprintPrefs();
+    }
     if (touch) { gPresent = false; gPx = gPy = -1e6f; }
 }
 
@@ -1492,13 +1559,13 @@ void handleEvent(const SDL_Event& e, float lx, float ly, bool& running) {
 
         // Mouse (synthetic mouse events generated from touch are ignored)
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
+            if (gFingerActive || e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
             ptrDown(lx, ly); break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
+            if (gFingerActive || e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
             ptrUp(lx, ly, false); break;
         case SDL_EVENT_MOUSE_MOTION:
-            if (e.motion.which == SDL_TOUCH_MOUSEID) break;
+            if (gFingerActive || e.motion.which == SDL_TOUCH_MOUSEID) break;
             ptrMove(lx, ly); break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             if (!gFingerActive) { gPresent = false; gPx = gPy = -1e6f; } break;
@@ -1570,7 +1637,11 @@ void open(SDL_Window* win, SDL_Renderer* rd, int fw, int fh, const std::string& 
         return;
     }
     loadFirstFont(gFace[FACE_DEVA], fontCandidates(true));
-    if (gLang == 1 && !gFace[FACE_DEVA].ok) gLang = 0;
+    {
+        const auto& pr = AppPrefs::get();
+        gLang = (pr.sprintLang == 1 && gFace[FACE_DEVA].ok) ? 1 : 0;
+        gMinutes = std::clamp(pr.sprintMinutes, 1, 15);
+    }
 
     sOpen = true;
     sRunning = true;

@@ -34,6 +34,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int midW, int midH);
 void close();
 bool isOpen();
 void resetAssets();
+void setSingleColumnMode(bool single);
 
 void setStartOwnTextHandler(OwnTextHandler fn);
 void setStartNotebookHandler(NotebookHandler fn);

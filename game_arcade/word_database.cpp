@@ -248,6 +248,7 @@ static const char* pickFromSlice(int tierIdx, int minLen, int maxLen) {
 }
 
 const char* pickWord(int tier, int minLen, int maxLen) {
+    if (minLen > maxLen) std::swap(minLen, maxLen);
     // Map 3-tier game difficulty (0=easy, 1=medium, 2=hard) onto the 5-tier database
     if (tier <= 0) return pickFromSlice(minLen >= 5 ? TIER_EASY : TIER_STARTER, minLen, maxLen);
     if (tier == 1) return pickFromSlice(minLen >= 6 ? TIER_MEDIUM : TIER_EASY, minLen, maxLen);

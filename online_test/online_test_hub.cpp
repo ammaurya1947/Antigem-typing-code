@@ -54,20 +54,46 @@ struct PanelGfx {
     float tAnim = 0.f;
     float mx = -1e5f, my = -1e5f, downX = -1e5f, downY = -1e5f;
     bool down = false, dragging = false, seenFinger = false;
+    bool hasActiveFinger = false;
+    SDL_FingerID activeFinger = 0;
     bool hasClip = false;
     SDL_FRect hitClip{0, 0, 0, 0};
     float scrollY = 0.f, contentH = 0.f;
     std::vector<Hit> hits;
-    std::vector<unsigned char> fontBytes[11];
-    bool bytesDecoded[11] = {};
     std::unordered_map<int, TTF_Font*> fonts;
     std::unordered_map<int, TTF_Font*> devaFonts;
     std::unordered_map<uint64_t, TextTex> textCache;
     float dt = 0.016f;                         // frame delta for UI animations
     float amul = 1.f;                          // global alpha multiplier (entrance fades)
-    std::unordered_map<std::string, float> anim;
+    std::unordered_map<std::string, std::pair<float, uint64_t>> anim;
     std::unordered_map<uint64_t, float> wCache;   // measured text widths
 };
+
+static size_t utf8SeqLen(const std::string& s, size_t i) {
+    if (i >= s.size()) return 0;
+    unsigned char u = (unsigned char)s[i];
+    size_t n = 1;
+    if (u < 0x80) n = 1;
+    else if (u >= 0xC2 && u <= 0xDF) n = 2;
+    else if (u >= 0xE0 && u <= 0xEF) n = 3;
+    else if (u >= 0xF0 && u <= 0xF7) n = 4;
+    else return 1;
+    if (i + n > s.size()) return 1;
+    for (size_t k = 1; k < n; ++k) {
+        unsigned char c = (unsigned char)s[i + k];
+        if (c < 0x80 || c > 0xBF) return 1;
+    }
+    return n;
+}
+
+static std::string firstUtf8Initial(const std::string& s) {
+    if (s.empty()) return "?";
+    size_t n = utf8SeqLen(s, 0);
+    if (n == 1 && (unsigned char)s[0] < 0x80) {
+        return std::string(1, (char)std::toupper((unsigned char)s[0]));
+    }
+    return s.substr(0, n);
+}
 
 static uint64_t hashStr(const std::string& s, uint64_t seed) {
     uint64_t h = 1469598103934665603ULL ^ (seed * 0x9E3779B97F4A7C15ULL);
@@ -84,11 +110,12 @@ struct HubState {
     int fw = 1280, fh = 720;
 
     HubTab activeTab = HubTab::LiveTest;
-    std::string playerName = "User";
+    std::string playerName = "Maestro";
 
     std::vector<OnlineTest::RoomInfo> liveRooms;
     std::vector<size_t> shownRoomIdx;  // reusable scratch index list (avoids per-frame RoomInfo copies)
     bool lobbyLoading = false;
+    bool joinLoading = false;
     bool skipNextLeaveRefresh = false;
     float lobbyRefreshT = 0.f;
     std::string toast;
@@ -100,6 +127,7 @@ struct HubState {
     OnlineTest::RoomInfo pendingNameRoom;
 
     SDL_Texture* logoTex = nullptr;
+    bool logoLoadAttempted = false;
     float logoAspect = 124.f / 128.f;
 
     PanelGfx mainGfx;
@@ -110,28 +138,8 @@ static void toastMsg(const std::string& m) { S().toast = m; S().toastT = 2.6f; }
 static void submitNameModal();
 
 // ---- Embedded Font & Typing-Race Glass Rendering Helpers ----
-static const std::vector<unsigned char>& decodeFB64(PanelGfx& g, int idx) {
-    idx = std::clamp(idx, 0, 10);
-    if (g.bytesDecoded[idx]) return g.fontBytes[idx];
-    g.bytesDecoded[idx] = true;
-    static int T[256]; static bool init = false;
-    if (!init) {
-        for (int& x : T) x = -1;
-        for (int i = 0; i < 64; ++i)
-            T[(unsigned char)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]] = i;
-        init = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    auto& out = g.fontBytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
-    }
-    return out;
+static const std::vector<unsigned char>& decodeFB64(PanelGfx&, int idx) {
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 
 static TTF_Font* fontOf(PanelGfx& g, Wt wt, float sz) {
@@ -151,7 +159,7 @@ static TTF_Font* fontOf(PanelGfx& g, Wt wt, float sz) {
         f = TTF_OpenFont(wt >= SEMI ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf", (float)px);
         if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
     }
-    g.fonts[key] = f;
+    if (f) g.fonts[key] = f;  // do not cache nullptr forever on transient failure
     return f;
 }
 
@@ -162,7 +170,7 @@ static TTF_Font* devaFontOf(PanelGfx& g, Wt wt, float sz) {
     auto it = g.devaFonts.find(key);
     if (it != g.devaFonts.end()) return it->second;
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
-    g.devaFonts[key] = df;
+    if (df) g.devaFonts[key] = df;
     return df;
 }
 
@@ -195,21 +203,34 @@ static float tw(PanelGfx& g, const std::string& s, Wt wt, float sz) {
     return g.wCache[key] = (float)w / g.sc;
 }
 
-static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, float sz, Color col, float am = 1.f) {
-    if (!g.ren || s.empty()) return 0.f;
-    if (g.textCache.size() > 1200) {
-        const uint64_t cutoff = g.frame > 120 ? g.frame - 120 : 0;
-        for (auto it2 = g.textCache.begin(); it2 != g.textCache.end();) {
-            if (it2->second.used < cutoff) {
+static void evictTextCacheLRU(PanelGfx& g) {
+    if (g.textCache.size() <= 1200) return;
+    const uint64_t cutoff = g.frame > 120 ? g.frame - 120 : 0;
+    for (auto it2 = g.textCache.begin(); it2 != g.textCache.end();) {
+        if (it2->second.used < cutoff) {
+            if (it2->second.tex) SDL_DestroyTexture(it2->second.tex);
+            it2 = g.textCache.erase(it2);
+        } else ++it2;
+    }
+    if (g.textCache.size() > 1600) {
+        std::vector<std::pair<uint64_t, uint64_t>> order;
+        order.reserve(g.textCache.size());
+        for (const auto& kv : g.textCache) order.emplace_back(kv.second.used, kv.first);
+        const size_t dropN = g.textCache.size() - 1200;
+        std::nth_element(order.begin(), order.begin() + (ptrdiff_t)dropN, order.end());
+        for (size_t i = 0; i < dropN; ++i) {
+            auto it2 = g.textCache.find(order[i].second);
+            if (it2 != g.textCache.end()) {
                 if (it2->second.tex) SDL_DestroyTexture(it2->second.tex);
-                it2 = g.textCache.erase(it2);
-            } else ++it2;
-        }
-        if (g.textCache.size() > 2400) {
-            for (auto& kv : g.textCache) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
-            g.textCache.clear();
+                g.textCache.erase(it2);
+            }
         }
     }
+}
+
+static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, float sz, Color col, float am = 1.f) {
+    if (!g.ren || s.empty()) return 0.f;
+    evictTextCacheLRU(g);
     const uint64_t seed = ((uint64_t)(int)wt << 40) ^ (uint64_t)(uint32_t)std::lround(sz * 10.f * g.sc);
     const uint64_t k = hashStr(s, seed);
     auto it = g.textCache.find(k);
@@ -229,6 +250,7 @@ static float drawT(PanelGfx& g, const std::string& s, float x, float y, Wt wt, f
                 SDL_DestroySurface(sf);
             }
         }
+        if (!tt.tex) return 0.f;
         it = g.textCache.emplace(k, tt).first;
     }
     it->second.used = g.frame;
@@ -249,9 +271,7 @@ static std::string clipT(PanelGfx& g, const std::string& s, Wt wt, float sz, flo
     if (tw(g, s, wt, sz) <= maxW) return s;
     std::string out;
     for (size_t i = 0; i < s.size();) {
-        unsigned char u = (unsigned char)s[i];
-        size_t n = (u < 0x80) ? 1 : ((u & 0xE0) == 0xC0) ? 2 : ((u & 0xF0) == 0xE0) ? 3 : 4;
-        if (i + n > s.size()) n = s.size() - i;
+        size_t n = utf8SeqLen(s, i);
         std::string cand = out + s.substr(i, n);
         if (tw(g, cand + "...", wt, sz) > maxW) break;
         out = std::move(cand); i += n;
@@ -433,7 +453,8 @@ static SDL_FRect configRectFor(const Layout& l) {
 }
 
 static void loadLogoTexture(HubState& st, SDL_Renderer* ren) {
-    if (st.logoTex || !ren) return;
+    if (st.logoTex || st.logoLoadAttempted || !ren) return;
+    st.logoLoadAttempted = true;
     std::vector<std::string> cands;
     if (const char* bp = SDL_GetBasePath()) {
         cands.push_back(std::string(bp) + "online_test/assets/typing_maestro_logo.bmp");
@@ -442,8 +463,6 @@ static void loadLogoTexture(HubState& st, SDL_Renderer* ren) {
     }
     cands.push_back("online_test/assets/typing_maestro_logo.bmp");
     cands.push_back("assets/typing_maestro_logo.bmp");
-    cands.push_back("/data/user/0/ai.antigem/files/home/projects/online_test/assets/typing_maestro_logo.bmp");
-    cands.push_back("/data/user/0/ai.antigem/files/home/projects/assets/typing_maestro_logo.bmp");
     for (const auto& p : cands) {
         SDL_Surface* sf = SDL_LoadBMP(p.c_str());
         if (!sf) continue;
@@ -484,11 +503,11 @@ static void openLiveTab(bool doRefresh = true) {
 
 static void openCreateTab(HubTab tab) {
     HubState& s = S();
+    if (s.activeTab == tab && OnlineTest::HostConfigUI::isOpen()) return;
     s.activeTab = tab;
     s.nameModalOpen = false;
     s.mainGfx.scrollY = 0.f;
     s.lobbyRefreshT = 0.f;
-    refreshLobby(true);   // keep room/live badges fresh without a manual refresh button
     OnlineTest::HostConfigUI::setCreateMode(tab == HubTab::CreateLiveTest ? "live" : "room");
     Layout ll = computeLayout(s.fw, s.fh);
     SDL_FRect cfg = configRectFor(ll);
@@ -527,6 +546,7 @@ static void leaveToLobby() {
     OnlineTest::ExamIntro::close();
     OnlineTest::RoomScreen::close();
     S().inRoomOverlay = false;
+    S().joinLoading = false;
     bool skip = S().skipNextLeaveRefresh;
     S().skipNextLeaveRefresh = false;
     openLiveTab(!skip);
@@ -655,7 +675,10 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
     HubState& s = S();
     if (isLiveTest) {
         if (rc.isCreator) {
+            if (s.joinLoading) return;
+            s.joinLoading = true;
             AnywhereOnlineTest::openLiveAnalysis(rc.roomId, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
+                S().joinLoading = false;
                 if (!ok) { toastMsg(err); return; }
                 openRoomConsole();
             });
@@ -682,7 +705,10 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
         return;
     }
     if (rc.iCompleted || rc.effectiveCompleted) {
+        if (s.joinLoading) return;
+        s.joinLoading = true;
         AnywhereOnlineTest::openRoomForReview(rc.roomId, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
+            S().joinLoading = false;
             if (!ok) { toastMsg(err); return; }
             openRoomConsole();
             const auto& ast = AnywhereOnlineTest::state();
@@ -702,10 +728,13 @@ static void joinOrOpenRoom(const OnlineTest::RoomInfo& rc, bool isLiveTest) {
         });
         return;
     }
+    if (s.joinLoading) return;
+    s.joinLoading = true;
     std::string nm = s.playerName.empty() ? ProfilePage::Embed::userName() : s.playerName;
     if (nm.empty()) nm = "Candidate";
     // Every room is open — join directly, no PIN / password gate.
     AnywhereOnlineTest::joinRoomById(rc.roomId, nm, [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
+        S().joinLoading = false;
         if (!ok) { toastMsg(err); return; }
         openRoomConsole();
         const auto& ast = AnywhereOnlineTest::state();
@@ -742,11 +771,13 @@ static void wireBackendCallbacks() {
 
 static void submitNameModal() {
     HubState& st = S();
-    if (!st.nameModalOpen) return;
+    if (!st.nameModalOpen || st.joinLoading) return;
     std::string nm = st.inName.empty() ? (st.playerName.empty() ? "Candidate" : st.playerName) : st.inName;
     if (nm.empty()) nm = "Candidate";
+    st.joinLoading = true;
     AnywhereOnlineTest::joinRoomById(st.pendingNameRoom.roomId, nm,
                                      [](bool ok, const OnlineTest::RoomInfo&, const std::string& err) {
+        S().joinLoading = false;
         if (!ok) { toastMsg(err); return; }
         S().nameModalOpen = false;
         if (S().win) SDL_StopTextInput(S().win);
@@ -825,12 +856,16 @@ static bool handlePointer(PanelGfx& g, const SDL_Event& e, float lx, float ly, b
         break;
     case SDL_EVENT_FINGER_DOWN:
         g.seenFinger = true;
+        if (g.hasActiveFinger) break;
         if (!inside) break;
+        g.hasActiveFinger = true;
+        g.activeFinger = e.tfinger.fingerID;
         g.mx = g.downX = vx; g.my = g.downY = vy;
         g.down = true; g.dragging = false;
         break;
     case SDL_EVENT_FINGER_MOTION:
         g.seenFinger = true;
+        if (!g.hasActiveFinger || e.tfinger.fingerID != g.activeFinger) break;
         if (!inside && !g.down) break;
         if (g.down) {
             if (!g.dragging && std::hypot(vx - g.downX, vy - g.downY) > 8.f) g.dragging = true;
@@ -841,6 +876,8 @@ static bool handlePointer(PanelGfx& g, const SDL_Event& e, float lx, float ly, b
     case SDL_EVENT_FINGER_UP:
     case SDL_EVENT_FINGER_CANCELED:
         g.seenFinger = true;
+        if (!g.hasActiveFinger || e.tfinger.fingerID != g.activeFinger) break;
+        g.hasActiveFinger = false;
         {
             bool tap = (e.type == SDL_EVENT_FINGER_UP) && g.down && !g.dragging;
             g.down = false; g.dragging = false;
@@ -874,10 +911,21 @@ static float easeOut(float t) { t = std::clamp(t, 0.f, 1.f); return 1.f - (1.f -
 
 static float animTo(PanelGfx& g, const std::string& key, float target, float speed = 12.f, float init = 0.f) {
     auto it = g.anim.find(key);
-    if (it == g.anim.end()) it = g.anim.emplace(key, init).first;
-    it->second += (target - it->second) * std::min(1.f, g.dt * speed);
-    if (std::fabs(target - it->second) < 0.001f) it->second = target;
-    return it->second;
+    if (it == g.anim.end()) {
+        if (g.anim.size() >= 512) {
+            const uint64_t cutoff = g.frame > 180 ? g.frame - 180 : 0;
+            for (auto aIt = g.anim.begin(); aIt != g.anim.end();) {
+                if (aIt->second.second < cutoff) aIt = g.anim.erase(aIt);
+                else ++aIt;
+            }
+            if (g.anim.size() >= 512) g.anim.clear();
+        }
+        it = g.anim.emplace(key, std::make_pair(init, g.frame)).first;
+    }
+    it->second.second = g.frame;
+    it->second.first += (target - it->second.first) * std::min(1.f, g.dt * speed);
+    if (std::fabs(target - it->second.first) < 0.001f) it->second.first = target;
+    return it->second.first;
 }
 
 static void iconG(PanelGfx& g, int id, float cx, float cy, float size, Color col, float am = 1.f,
@@ -985,7 +1033,7 @@ static void drawTestCard(PanelGfx& g, const OnlineTest::RoomInfo& r, SDL_FRect r
              withA(accent, live ? (int)(40 + 50 * pulse) : (int)(30 + 40 * pulse + 60 * ha)));
     gradG(g, ax, ay, av, av, av * 0.5f, live ? rgb(0x4A3812) : rgb(0x1E4C95), live ? rgb(0x241B08) : rgb(0x202F50));
     strokeRR(g, ax, ay, av, av, av * 0.5f, 1.4f, withA(accent, live ? 200 : 180));
-    std::string ini(1, (char)std::toupper((unsigned char)hostDisp[0]));
+    std::string ini = firstUtf8Initial(hostDisp);
     drawC(g, ini, SDL_FRect{ax, ay, av, av}, BOLD, compact ? 17.f : 18.f, live ? GOLD : rgb(0xC7DEFF));
 
     float tx = ax + av + 16.f;
@@ -1307,8 +1355,8 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
         }
 
         {
-            std::string nm = st.playerName.empty() ? "User" : st.playerName;
-            std::string ini(1, (char)std::toupper((unsigned char)nm[0]));
+            std::string nm = st.playerName.empty() ? "Maestro" : st.playerName;
+            std::string ini = firstUtf8Initial(nm);
             float ap = 0.5f + 0.5f * std::sin(g.tAnim * 2.f);
             radialGlow(g, ax + av * 0.5f, rowH * 0.5f, 22.f, withA(ROOMACC, (int)(26 + 24 * ap)));
             gradG(g, ax, ay, av, av, av * 0.5f, rgb(0x5895F7), rgb(0x2A69D0));
@@ -1401,8 +1449,8 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
         float pillSz = 11.5f;
         float liveW = 36.f + tw(g, "LIVE", BOLD, pillSz);
 
-        std::string nm = st.playerName.empty() ? "User" : st.playerName;
-        std::string ini(1, (char)std::toupper((unsigned char)nm[0]));
+        std::string nm = st.playerName.empty() ? "Maestro" : st.playerName;
+        std::string ini = firstUtf8Initial(nm);
         float nameSz = 15.f;
         float rawNmW = std::min(tw(g, nm, SEMI, nameSz), 150.f);
         float leftNeed = titleX + titleW + 14.f + liveW + 16.f;
@@ -1528,12 +1576,13 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
     st.fw = std::max(320, fw); st.fh = std::max(240, fh);
     loadLogoTexture(st, ren);
     st.playerName = playerName.empty() ? ProfilePage::Embed::userName() : playerName;
-    if (st.playerName.empty()) st.playerName = "User";
+    if (st.playerName.empty()) st.playerName = "Maestro";
 
     st.hubOpen = true;
     st.inRoomOverlay = false;
     st.viewingRemoteReview = false;
     st.nameModalOpen = false;
+    st.joinLoading = false;
     st.lobbyRefreshT = 0.f;
     st.mainGfx.scrollY = 0.f;
     st.mainGfx.tAnim = 0.f;
@@ -1582,6 +1631,15 @@ void close() {
     st.inRoomOverlay = false;
     st.viewingRemoteReview = false;
     st.nameModalOpen = false;
+    st.joinLoading = false;
+    st.liveRooms.clear();
+    st.shownRoomIdx.clear();
+    st.mainGfx.anim.clear();
+    st.mainGfx.wCache.clear();
+    st.mainGfx.hits.clear();
+    st.mainGfx.hasActiveFinger = false;
+    st.mainGfx.down = false;
+    st.mainGfx.dragging = false;
     OnlineTest::HostConfigUI::close();
     OnlineTest::RoomScreen::close();
     OnlineTest::ExamIntro::close();
@@ -1590,6 +1648,7 @@ void close() {
     if (ReviewPage::Embed::isOpen()) ReviewPage::Embed::close();
     AnywhereOnlineTest::reset();
     if (st.logoTex) { SDL_DestroyTexture(st.logoTex); st.logoTex = nullptr; }
+    st.logoLoadAttempted = false;
     if (st.win) SDL_StopTextInput(st.win);
 }
 
@@ -1597,6 +1656,7 @@ bool isFullscreenOpen() { return S().hubOpen; }
 
 void resetAssets() {
     if (S().logoTex) { SDL_DestroyTexture(S().logoTex); S().logoTex = nullptr; }
+    S().logoLoadAttempted = false;
     freeGfx(S().mainGfx);
     OnlineTest::HostConfigUI::resetAssets();
     OnlineTest::RoomScreen::resetAssets();
@@ -1662,25 +1722,29 @@ void onEventFullscreen(const SDL_Event& e, float lx, float ly, int fw, int fh) {
     }
 
     Layout l = computeLayout(fw, fh);
+    bool inMid = false;
     if (!st.nameModalOpen &&
         (st.activeTab == HubTab::CreateRoom || st.activeTab == HubTab::CreateLiveTest) &&
         OnlineTest::HostConfigUI::isOpen()) {
         SDL_FRect cfg = configRectFor(l);
         float midXpx = cfg.x * l.sc, midYpx = cfg.y * l.sc;
         int midWpx = (int)std::lround(cfg.w * l.sc), midHpx = (int)std::lround(cfg.h * l.sc);
-        bool inMid = (lx >= midXpx && lx < midXpx + midWpx && ly >= midYpx && ly < midYpx + midHpx);
+        inMid = (lx >= midXpx && lx < midXpx + midWpx && ly >= midYpx && ly < midYpx + midHpx);
         OnlineTest::HostConfigUI::onEvent(e, lx - midXpx, ly - midYpx, inMid, midWpx, midHpx);
     }
 
-    float maxS = std::max(0.f, st.mainGfx.contentH - std::max(80.f, l.stageH - 40.f));
-    handlePointer(st.mainGfx, e, lx, ly, true, st.mainGfx.scrollY, maxS);
+    if (!inMid || st.mainGfx.down) {
+        float maxS = std::max(0.f, st.mainGfx.contentH - std::max(80.f, l.stageH - 40.f));
+        handlePointer(st.mainGfx, e, lx, ly, true, st.mainGfx.scrollY, maxS);
+    }
 }
 
 bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
     HubState& st = S();
     if (!st.hubOpen || !ren) return false;
+    if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     st.ren = ren; st.fw = fw; st.fh = fh;
-    if (!st.logoTex) loadLogoTexture(st, ren);
+    if (!st.logoTex && !st.logoLoadAttempted) loadLogoTexture(st, ren);
     if (st.toastT > 0.f) st.toastT = std::max(0.f, st.toastT - dt);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
@@ -1724,11 +1788,13 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
         return OnlineTest::RoomScreen::stepAndDraw(ren, dt, fw, fh);
     }
 
-    // Keep lobby / room badges fresh automatically on every hub tab (there is no manual Refresh button).
-    st.lobbyRefreshT += dt;
-    if (st.lobbyRefreshT >= 8.0f) {
-        st.lobbyRefreshT = 0.f;
-        refreshLobby(true);
+    // Keep lobby / room badges fresh automatically on Active Tests (paused while on Create tabs).
+    if (st.activeTab == HubTab::LiveTest) {
+        st.lobbyRefreshT += dt;
+        if (st.lobbyRefreshT >= 8.0f) {
+            st.lobbyRefreshT = 0.f;
+            refreshLobby(true);
+        }
     }
 
     // Safety net: a Create tab with no config panel open (room console closed, host left,

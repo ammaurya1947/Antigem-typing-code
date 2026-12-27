@@ -45,13 +45,16 @@
 #include <SDL3_ttf/SDL_ttf.h>
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <functional>
+#include <list>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -140,6 +143,7 @@ using ColFn = std::function<Col(float, float)>;           // takes SCREEN pixel 
 using Stops = std::vector<std::pair<float, Col>>;
 static ColFn solid(Col c) { return [c](float, float) { return c; }; }
 static Col sampleStops(const Stops& s, float t) {
+    if (s.empty()) return Col{};
     t = sat(t);
     if (t <= s.front().first) return s.front().second;
     for (size_t i = 1; i < s.size(); i++)
@@ -431,6 +435,7 @@ static void capLine(float x0, float y0, float x1, float y1, float t, Col c) {
     fillCircle(x1, y1, t * .5f, c);
 }
 static void polylineDp(const Pts& dp, float t, Col c, bool closed = false) {
+    if (dp.size() < 2) return;
     Pts p = dp; if (closed) p.push_back(dp[0]);
     strokePolyPx(toPx(p), std::max(1.f, t * G.sc), solid(c));
 }
@@ -655,11 +660,26 @@ enum FontKind { F_SANS = 0, F_SANS_B = 1, F_MONO = 2, F_MONO_B = 3 };
 static std::string gFontPath[4];
 static bool gSynthBold[4] = {false, false, false, false};
 static std::unordered_map<int, TTF_Font*> gFonts;
+static std::list<int> gFontLru;
+static std::unordered_map<int, std::list<int>::iterator> gFontLruIt;
 static std::unordered_map<int, TTF_Font*> gFbFonts; // Devanagari fallback: (bold?1:0)*4096 + px
-static std::vector<unsigned char> gFontBytes[11];
-static bool gFontDecoded[11] = {};
-struct TexEntry { SDL_Texture* tex = nullptr; int w = 0, h = 0; uint64_t used = 0; };
+static std::list<int> gFbFontLru;
+static std::unordered_map<int, std::list<int>::iterator> gFbFontLruIt;
+static bool gFontPickFailed = false;
+static constexpr size_t kMaxFonts = 48;
+static constexpr size_t kMaxFbFonts = 24;
+struct TexEntry {
+    SDL_Texture* tex = nullptr;
+    int w = 0, h = 0;
+    size_t bytes = 0;
+    uint64_t used = 0;
+    std::list<std::string>::iterator lruIt;
+};
 static std::unordered_map<std::string, TexEntry> gTex;
+static std::list<std::string> gTexLru;
+static size_t gTexBytes = 0;
+static constexpr size_t kMaxTexEntries = 512;
+static constexpr size_t kMaxTexBytes = 24u * 1024u * 1024u;
 static std::unordered_map<std::string, std::pair<int, int>> gMeasure;
 static uint64_t gFrame = 0;
 
@@ -720,34 +740,18 @@ static bool pickFonts(const std::string& userDir) {
     return true;
 }
 static const std::vector<unsigned char>& fontBytes(int idx) {
-    idx = std::clamp(idx, 0, 10);
-    if (gFontDecoded[idx]) return gFontBytes[idx];
-    gFontDecoded[idx] = true;
-    static int T[256]; static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        init = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    auto& out = gFontBytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
-    }
-    return out;
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 // Devanagari fallback so Hindi names / text render instead of tofu.
 // Prefers the embedded Noto Sans Devanagari (same as Review/Learn), then system fonts.
 static TTF_Font* getDevaFallback(bool bold, int px) {
     int fkey = (bold ? 1 : 0) * 4096 + px;
     auto it = gFbFonts.find(fkey);
-    if (it != gFbFonts.end()) return it->second;
+    if (it != gFbFonts.end()) {
+        auto lit = gFbFontLruIt.find(fkey);
+        if (lit != gFbFontLruIt.end()) gFbFontLru.splice(gFbFontLru.end(), gFbFontLru, lit->second);
+        return it->second;
+    }
     const auto& dbytes = fontBytes(bold ? 10 : 9);
     TTF_Font* fb = nullptr;
     bool fromBoldFace = false;
@@ -777,24 +781,49 @@ static TTF_Font* getDevaFallback(bool bold, int px) {
         }
         if (sDevaIdx >= 0) fb = TTF_OpenFont(cands[sDevaIdx], (float)px);
     }
-    if (fb) {
-        TTF_SetFontHinting(fb, TTF_HINTING_NORMAL);
-        if (bold && !fromBoldFace) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
+    if (!fb) return nullptr;
+    TTF_SetFontHinting(fb, TTF_HINTING_NORMAL);
+    if (bold && !fromBoldFace) TTF_SetFontStyle(fb, TTF_STYLE_BOLD);
+    while (gFbFonts.size() >= kMaxFbFonts && !gFbFontLru.empty()) {
+        int oldKey = gFbFontLru.front();
+        gFbFontLru.pop_front();
+        gFbFontLruIt.erase(oldKey);
+        auto oit = gFbFonts.find(oldKey);
+        if (oit != gFbFonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            gFbFonts.erase(oit);
+        }
     }
     gFbFonts[fkey] = fb;
+    gFbFontLruIt[fkey] = gFbFontLru.insert(gFbFontLru.end(), fkey);
     return fb;
 }
 static int fpx(float dp) { return std::max(6, (int)std::lround(dp * G.sc)); }
 static TTF_Font* getFont(int kind, int px) {
     int key = kind * 4096 + px;
     auto it = gFonts.find(key);
-    if (it != gFonts.end()) return it->second;
+    if (it != gFonts.end()) {
+        auto lit = gFontLruIt.find(key);
+        if (lit != gFontLruIt.end()) gFontLru.splice(gFontLru.end(), gFontLru, lit->second);
+        return it->second;
+    }
+    if (gFontPath[kind].empty()) return nullptr;
     TTF_Font* f = TTF_OpenFont(gFontPath[kind].c_str(), (float)px);
-    if (f) {
-        TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
-        if (gSynthBold[kind]) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
+    if (!f) return nullptr;
+    TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+    if (gSynthBold[kind]) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
+    while (gFonts.size() >= kMaxFonts && !gFontLru.empty()) {
+        int oldKey = gFontLru.front();
+        gFontLru.pop_front();
+        gFontLruIt.erase(oldKey);
+        auto oit = gFonts.find(oldKey);
+        if (oit != gFonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            gFonts.erase(oit);
+        }
     }
     gFonts[key] = f;
+    gFontLruIt[key] = gFontLru.insert(gFontLru.end(), key);
     return f;
 }
 static std::string tkey(int kind, int px, const std::string& s) {
@@ -804,14 +833,30 @@ static std::string tkey(int kind, int px, const std::string& s) {
     k += s;
     return k;
 }
+static void evictOldestTex() {
+    if (gTexLru.empty()) return;
+    auto oldIt = gTex.find(gTexLru.front());
+    if (oldIt != gTex.end()) {
+        if (oldIt->second.tex) SDL_DestroyTexture(oldIt->second.tex);
+        gTexBytes = (oldIt->second.bytes <= gTexBytes) ? (gTexBytes - oldIt->second.bytes) : 0;
+        gTex.erase(oldIt);
+    }
+    gTexLru.pop_front();
+}
 static TexEntry* getTex(int kind, float size, const std::string& s) {
-    if (s.empty()) return nullptr;
+    if (s.empty() || !G.ren) return nullptr;
     int px = fpx(size);
     std::string key = tkey(kind, px, s);
     auto it = gTex.find(key);
     if (it != gTex.end()) {
-        it->second.used = gFrame;
-        return it->second.tex ? &it->second : nullptr;
+        if (!it->second.tex) {
+            gTexLru.erase(it->second.lruIt);
+            gTex.erase(it);
+        } else {
+            it->second.used = gFrame;
+            gTexLru.splice(gTexLru.end(), gTexLru, it->second.lruIt);
+            return &it->second;
+        }
     }
     TexEntry e;
     e.used = gFrame;
@@ -823,28 +868,51 @@ static TexEntry* getTex(int kind, float size, const std::string& s) {
         if (sf) {
             e.tex = SDL_CreateTextureFromSurface(G.ren, sf);
             e.w = sf->w; e.h = sf->h;
+            if (e.tex) {
+                SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
+                if (e.w > 0 && e.h > 0) e.bytes = (size_t)e.w * (size_t)e.h * 4u;
+            }
             SDL_DestroySurface(sf);
-            if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
         }
     }
+    if (!e.tex) return nullptr;
+    while ((gTex.size() >= kMaxTexEntries || gTexBytes + e.bytes > kMaxTexBytes) && !gTexLru.empty()) {
+        evictOldestTex();
+    }
+    e.lruIt = gTexLru.insert(gTexLru.end(), key);
+    gTexBytes += e.bytes;
     auto ins = gTex.emplace(std::move(key), e).first;
-    return ins->second.tex ? &ins->second : nullptr;
+    return &ins->second;
 }
 static void flushSprites(bool all);          // defined with the card renderer
+static void trimSprites(size_t maxEntries);  // defined with the card renderer
 static void flushTextCaches(bool all) {
     flushSprites(all);
-    for (auto it = gTex.begin(); it != gTex.end();) {
-        if (all || it->second.used + 240 < gFrame) {
-            if (it->second.tex) SDL_DestroyTexture(it->second.tex);
-            it = gTex.erase(it);
-        } else ++it;
+    if (all) {
+        for (auto& kv : gTex) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+        gTex.clear();
+        gTexLru.clear();
+        gTexBytes = 0;
+    } else {
+        while (!gTexLru.empty()) {
+            auto it = gTex.find(gTexLru.front());
+            if (it == gTex.end()) { gTexLru.pop_front(); continue; }
+            if (it->second.used + 240 >= gFrame) break;
+            evictOldestTex();
+        }
     }
     if (all || gMeasure.size() > 2048) gMeasure.clear();
-    if (all || gFonts.size() > 160) {
+    if (all) {
         for (auto& kv : gFonts) if (kv.second) TTF_CloseFont(kv.second);
-        gFonts.clear();
+        gFonts.clear(); gFontLru.clear(); gFontLruIt.clear();
         for (auto& kv : gFbFonts) if (kv.second) TTF_CloseFont(kv.second);
-        gFbFonts.clear();
+        gFbFonts.clear(); gFbFontLru.clear(); gFbFontLruIt.clear();
+    }
+}
+static void trimCachesOnClose() {
+    trimSprites(16);
+    while ((gTex.size() > 64 || gTexBytes > (4u << 20)) && !gTexLru.empty()) {
+        evictOldestTex();
     }
 }
 // width in dp
@@ -1084,11 +1152,15 @@ struct Field {
     void setText(const std::string& t) { s = t; caret = (int)s.size(); hscroll = 0; vscroll = 0; blink = 0; spanW = -1; }
     void insert(const std::string& in) {
         std::string t;
-        for (char ch : in) {
+        for (unsigned char ch : in) {
             if (ch == '\r') continue;
-            if (ch == '\n' && !multi) continue;
+            if (ch == '\n') {
+                if (!multi) continue;
+            } else if (ch < 0x20 || ch == 0x7F) {
+                continue;
+            }
             if (digits && !(ch >= '0' && ch <= '9')) continue;
-            t.push_back(ch);
+            t.push_back((char)ch);
         }
         if (maxLen > 0) {
             int room = maxLen - cpCount(s);
@@ -1105,7 +1177,7 @@ struct Field {
     void left()  { if (caret <= 0) return; int i = caret - 1; while (i > 0 && (s[i] & 0xC0) == 0x80) i--; caret = i; blink = 0; }
     void right() { if (caret >= (int)s.size()) return; int i = caret + 1; while (i < (int)s.size() && (s[i] & 0xC0) == 0x80) i++; caret = i; blink = 0; }
     const std::vector<LineSpan>& lines(int kind, float size, float w) {
-        if (spanW != w || spanTxt != s) { spans = wrapSpans(kind, size, s, w); spanTxt = s; spanW = w; }
+        if (std::fabs(spanW - w) > 0.25f || spanTxt != s) { spans = wrapSpans(kind, size, s, w); spanTxt = s; spanW = w; }
         return spans;
     }
 };
@@ -1174,9 +1246,7 @@ enum RightWid {
     RW_STAR0, RW_STAR1, RW_STAR2, RW_STAR3, RW_STAR4,
     RW_COUNTRY, RW_PHONE, RW_FBTEXT, RW_SUBMIT, RW_DD_SEARCH, RW_DD_LIST,
     RW_REPLY_INPUT, RW_REPLY_SEND, RW_REPLY_CANCEL,
-    RW_BODY, RW_COUNT,
-    RW_ITEM_BASE = 100,
-    RW_REPLY_BTN_BASE = 1000
+    RW_BODY, RW_ITEM, RW_REPLY_BTN, RW_COUNT
 };
 enum Focus { FO_NONE, FO_NAME, FO_PHONE, FO_FEEDBACK, FO_SEARCH, FO_REPLY };
 
@@ -1358,7 +1428,7 @@ struct App {
     Scroller* dragSc = nullptr;
     float hv[W_COUNT] = {0}, pr[W_COUNT] = {0};
     // model
-    std::string userName = "Gullu"; int mode = 0; float modeT = 0; int unread = 3;
+    std::string userName = "Maestro"; int mode = 0; float modeT = 0; int unread = 3;
     bool editing = false; float editT = 0, letterPop = 1.f, avPulse = 0, badgeBump = 0;
     Field nameF;
     // right-column interactive pages (Messages, Feedback, Privacy, All Badges)
@@ -1398,7 +1468,7 @@ struct App {
     bool rPtrActive = false, rPtrTouch = false, rDown = false, rDragStarted = false;
     float rDownX = 0, rDownY = 0, rLastY = 0, rDragV = 0;
     uint64_t rLastTs = 0;
-    int rHover = -1, rPress = -1;
+    int rHover = -1, rHoverIdx = -1, rPress = -1, rPressIdx = -1;
     bool msgSyncing = false;
     bool msgSynced = false;
     std::string msgSyncNote = "Local";
@@ -1412,17 +1482,14 @@ struct App {
 } A;
 
 static std::vector<BadgeEval> gCachedBadges;
-static int gBadgeSig[11] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+static int gBadgeSig[13] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
 static const std::vector<BadgeEval>& evaluateBadgesCached() {
-    int sig[11] = {PD.tests, PD.bestWpm, PD.accuracy, PD.streak, PD.level,
-                   PD.week[0], PD.week[1], PD.week[2], PD.week[3], PD.week[4], PD.week[5]};
+    int sig[13] = {PD.tests, PD.bestWpm, PD.accuracy, PD.streak, PD.level, PD.today,
+                   PD.week[0], PD.week[1], PD.week[2], PD.week[3], PD.week[4], PD.week[5], PD.week[6]};
     bool same = true;
-    for (int i = 0; i < 11; ++i) if (sig[i] != gBadgeSig[i]) { same = false; break; }
-    static int gW6 = -1;
-    if (gW6 != PD.week[6]) same = false;
+    for (int i = 0; i < 13; ++i) if (sig[i] != gBadgeSig[i]) { same = false; break; }
     if (!same || gCachedBadges.empty()) {
-        for (int i = 0; i < 11; ++i) gBadgeSig[i] = sig[i];
-        gW6 = PD.week[6];
+        for (int i = 0; i < 13; ++i) gBadgeSig[i] = sig[i];
         gCachedBadges = evaluateBadges();
     }
     return gCachedBadges;
@@ -1552,7 +1619,7 @@ static void layoutBase() {
     }
     float nameSz = narrowHero ? 23.f : 30.f;
     float nameMax = std::max(44.f, right - rx0 - 44.f);
-    L.nameShown = ellipsize(F_SANS_B, nameSz, A.userName.empty() ? "User" : A.userName, nameMax);
+    L.nameShown = ellipsize(F_SANS_B, nameSz, A.userName.empty() ? "Maestro" : A.userName, nameMax);
     L.nameDrawW = tw(F_SANS_B, nameSz, L.nameShown);
     setWC(W_EDITNAME, R{rx0 + L.nameDrawW + 8.f, y + 36.f - 20.f, 40.f, 40.f}, !A.editing, sr);
     setWC(W_NAMEFIELD, L.nameField, A.editing, sr);
@@ -1632,34 +1699,77 @@ static void drawCardDirect(const R& r, float rad, int kind, const Col* tint) {
     fillRR(r, rad, solid(rgba(255, 255, 255, 0.045f)));
     strokeRR(r, rad, 1.f, solid(rgba(255, 255, 255, 0.09f)));
 }
-struct Sprite { SDL_Texture* tex = nullptr; int w = 0, h = 0, mg = 0; uint64_t used = 0, first = 0; bool seen = false, failed = false; };
+struct Sprite {
+    SDL_Texture* tex = nullptr;
+    int w = 0, h = 0, mg = 0;
+    uint64_t used = 0, first = 0;
+    bool seen = false;
+    std::list<std::string>::iterator lruIt;
+};
 static std::unordered_map<std::string, Sprite> gSprites;
+static std::list<std::string> gSpriteLru;
+static constexpr size_t kMaxSprites = 64;
+static void evictOldestSprite() {
+    if (gSpriteLru.empty()) return;
+    auto it = gSprites.find(gSpriteLru.front());
+    if (it != gSprites.end()) {
+        if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+        gSprites.erase(it);
+    }
+    gSpriteLru.pop_front();
+}
+static void trimSprites(size_t maxEntries) {
+    while (gSprites.size() > maxEntries && !gSpriteLru.empty()) evictOldestSprite();
+}
 static void flushSprites(bool all) {
-    for (auto it = gSprites.begin(); it != gSprites.end();) {
-        if (all || it->second.used + 240 < gFrame) { if (it->second.tex) SDL_DestroyTexture(it->second.tex); it = gSprites.erase(it); }
-        else ++it;
+    if (all) {
+        for (auto& kv : gSprites) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+        gSprites.clear();
+        gSpriteLru.clear();
+        return;
+    }
+    while (!gSpriteLru.empty()) {
+        auto it = gSprites.find(gSpriteLru.front());
+        if (it == gSprites.end()) { gSpriteLru.pop_front(); continue; }
+        if (it->second.used + 240 >= gFrame) break;
+        evictOldestSprite();
     }
 }
 static Sprite* getSprite(const R& base, float rad, int kind, const Col* tint) {
     int wp = (int)std::lround(base.w * G.sc), hp = (int)std::lround(base.h * G.sc);
-    if (wp < 8 || hp < 8) return nullptr;
-    int tc = tint ? (((int)(tint->r * 255) << 16) | ((int)(tint->g * 255) << 8) | (int)(tint->b * 255)) : -1;
-    char key[112];
-    std::snprintf(key, sizeof key, "%d:%d:%d:%d:%d:%d:%d", kind, wp, hp, (int)std::lround(rad * G.sc), tc, (int)std::lround(G.sc * 100), (int)std::lround(sat(A.modeT) * 10.f));
-    Sprite& s = gSprites[key];
+    if (wp < 8 || hp < 8 || !G.ren) return nullptr;
+    char key[64];
+    std::snprintf(key, sizeof key, "%d:%d:%d:%d", wp, hp, (int)std::lround(rad * G.sc), (int)std::lround(G.sc * 100));
+    std::string kstr(key);
+    auto it = gSprites.find(kstr);
+    if (it == gSprites.end()) {
+        while (gSprites.size() >= kMaxSprites && !gSpriteLru.empty()) evictOldestSprite();
+        Sprite ns;
+        ns.used = gFrame;
+        ns.seen = true;
+        ns.first = gFrame;
+        ns.lruIt = gSpriteLru.insert(gSpriteLru.end(), kstr);
+        gSprites.emplace(std::move(kstr), ns);
+        return nullptr;
+    }
+    Sprite& s = it->second;
     s.used = gFrame;
+    gSpriteLru.splice(gSpriteLru.end(), gSpriteLru, s.lruIt);
     if (s.tex) return &s;
-    if (s.failed) return nullptr;
     if (!s.seen) { s.seen = true; s.first = gFrame; return nullptr; }
     if (gFrame <= s.first) return nullptr;                    // wait for a second frame at the same size
     static uint64_t bakeFrame = 0; static int bakes = 0;      // at most 2 bakes per frame -> never a hitch
     if (bakeFrame != gFrame) { bakeFrame = gFrame; bakes = 0; }
     if (bakes >= 2) return nullptr;
     bakes++;
-    int mg = (int)std::ceil((kind == 1 ? 64.f : 36.f) * G.sc);
+    int mg = (int)std::ceil(4.f * G.sc);
     s.w = wp + 2 * mg; s.h = hp + 2 * mg; s.mg = mg;
     s.tex = SDL_CreateTexture(G.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, s.w, s.h);
-    if (!s.tex) { s.failed = true; return nullptr; }
+    if (!s.tex) {
+        gSpriteLru.erase(s.lruIt);
+        gSprites.erase(it);
+        return nullptr;
+    }
     SDL_SetTextureBlendMode(s.tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);   // target holds premultiplied colour
     SDL_SetTextureScaleMode(s.tex, SDL_SCALEMODE_LINEAR);
     SDL_Texture* prev = SDL_GetRenderTarget(G.ren);
@@ -1690,7 +1800,7 @@ static void cardShape(const R& base, const R& at, float rad, int kind = 0, const
 static bool vis(const R& r) { return r.bottom() > L.topH - 60 && r.y < L.H + 60; }      // skip off-screen cards entirely
 
 // ---- background: baked once per size (practice + maestro), then one opaque blit (+ one cross-fade blit) ------
-struct BgCache { SDL_Texture* tex[2] = {nullptr, nullptr}; int w = 0, h = 0; } gBgMid, gBgRight;
+struct BgCache { SDL_Texture* tex[2] = {nullptr, nullptr}; int w = 0, h = 0; bool bakeFailed = false; } gBgMid, gBgRight;
 static void bakeBg(BgCache& bg, int which) {
     Pal p = palette((float)which);
     SDL_Texture* prev = SDL_GetRenderTarget(G.ren);
@@ -1711,12 +1821,20 @@ static void bakeBg(BgCache& bg, int which) {
 static void drawBackground(BgCache& bg, const Pal& p, float widthDp, float heightDp, float scrollPos) {
     (void)p;
     G.alpha = 1; G.ty = 0; G.snap = true;
-    if (bg.w != G.pxW || bg.h != G.pxH || !bg.tex[0]) {
+    if (bg.w != G.pxW || bg.h != G.pxH) {
         for (auto& t : bg.tex) if (t) { SDL_DestroyTexture(t); t = nullptr; }
         bg.w = G.pxW; bg.h = G.pxH;
+        bg.bakeFailed = false;
+    }
+    if (!bg.tex[0] && !bg.bakeFailed && G.ren) {
+        for (auto& t : bg.tex) if (t) { SDL_DestroyTexture(t); t = nullptr; }
         for (int i = 0; i < 2; i++) {
             bg.tex[i] = SDL_CreateTexture(G.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, bg.w, bg.h);
             if (bg.tex[i]) bakeBg(bg, i);
+            else { bg.bakeFailed = true; break; }
+        }
+        if (bg.bakeFailed) {
+            for (auto& t : bg.tex) if (t) { SDL_DestroyTexture(t); t = nullptr; }
         }
     }
     float m = sat(A.modeT);
@@ -2032,6 +2150,7 @@ static const std::vector<FlagOp>* flagOps(const std::string& iso) {
                     op.wts.push_back(at == std::string::npos ? 1.f : (float)std::atof(tok.c_str() + at + 1));
                 }
             } else {
+                if (a.empty()) continue;
                 op.c = flagCol(a.back());
                 for (size_t i = 0; i + 1 < a.size(); i++) op.v.push_back((float)std::atof(a[i].c_str()));
             }
@@ -2062,6 +2181,7 @@ static void drawFlag(const R& r, const std::string& iso) {
         switch (op.t) {
         case 'H': case 'V': {
             float tot = 0; for (float w : op.wts) tot += w;
+            if (tot <= 0.f) break;
             float acc = 0;
             for (size_t i = 0; i < op.cols.size(); i++) {
                 float a = acc / tot, b = (acc + op.wts[i]) / tot; acc += op.wts[i];
@@ -2740,57 +2860,86 @@ static std::string unescField(const std::string& s) {
     }
     return out;
 }
-static void loadUserConfig() {
-    std::string path = profileStoreDir() + "user_profile.cfg";
-    if (FILE* f = std::fopen(path.c_str(), "r")) {
-        char buf[256];
-        while (std::fgets(buf, sizeof(buf), f)) {
-            std::string s(buf);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-            if (s.rfind("user=", 0) == 0) {
-                std::string u = trimStr(s.substr(5));
-                if (!u.empty()) { A.userName = u; A.nameEditedByUser = true; }
-            }
+static std::string sanitizeName(const std::string& raw, size_t maxCp = 20) {
+    std::string clean;
+    clean.reserve(raw.size());
+    size_t n = raw.size();
+    size_t cps = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c < 0x20 || c == 0x7F) { ++i; continue; }
+        size_t len = 1;
+        if (c >= 0x80) {
+            if ((c & 0xE0) == 0xC0 && i + 1 < n && ((unsigned char)raw[i + 1] & 0xC0) == 0x80) len = 2;
+            else if ((c & 0xF0) == 0xE0 && i + 2 < n && ((unsigned char)raw[i + 1] & 0xC0) == 0x80 && ((unsigned char)raw[i + 2] & 0xC0) == 0x80) len = 3;
+            else if ((c & 0xF8) == 0xF0 && i + 3 < n && ((unsigned char)raw[i + 1] & 0xC0) == 0x80 && ((unsigned char)raw[i + 2] & 0xC0) == 0x80 && ((unsigned char)raw[i + 3] & 0xC0) == 0x80) len = 4;
+            else { ++i; continue; }
         }
-        std::fclose(f);
+        if (cps >= maxCp) break;
+        clean.append(raw, i, len);
+        ++cps;
+        i += len;
+    }
+    return trimStr(clean);
+}
+static bool atomicWriteFile(const std::string& path, const std::string& content) {
+    std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = content.empty() || std::fwrite(content.data(), 1, content.size(), f) == content.size();
+    if (ok && std::fflush(f) != 0) ok = false;
+    if (std::ferror(f)) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+static bool gUserConfigLoaded = false;
+static void loadUserConfig() {
+    if (gUserConfigLoaded) return;
+    gUserConfigLoaded = true;
+    std::string path = profileStoreDir() + "user_profile.cfg";
+    std::ifstream ifs(path);
+    if (!ifs) return;
+    std::string s;
+    while (std::getline(ifs, s)) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (s.rfind("user=", 0) == 0) {
+            std::string u = sanitizeName(s.substr(5), 20);
+            if (!u.empty()) { A.userName = u; A.nameEditedByUser = true; }
+        }
     }
 }
 static void saveUserConfig() {
     std::string path = profileStoreDir() + "user_profile.cfg";
-    std::string tmp = path + ".tmp";
-    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-        std::fprintf(f, "user=%s\n", trimStr(A.userName).c_str());
-        std::fclose(f);
-        std::rename(tmp.c_str(), path.c_str());
-    }
+    std::string content = "user=" + sanitizeName(A.userName, 20) + "\n";
+    atomicWriteFile(path, content);
 }
 static void saveLocalFeedbackCache() {
     std::string path = profileStoreDir() + "feedback_inbox.dat";
-    std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "w");
-    if (!f) return;
+    std::string out;
+    out.reserve(A.localFeedbacks.size() * 128);
     for (const auto& m : A.localFeedbacks) {
-        std::fprintf(f, "F\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%lld\t%d\n",
-                     escField(m.fbKey).c_str(), escField(m.from).c_str(), escField(m.category).c_str(),
-                     m.rating, escField(m.phone).c_str(), escField(m.time).c_str(),
-                     escField(m.body).c_str(), m.ts, m.read ? 1 : 0);
+        out += "F\t" + escField(m.fbKey) + "\t" + escField(m.from) + "\t" + escField(m.category) + "\t" +
+               std::to_string(m.rating) + "\t" + escField(m.phone) + "\t" + escField(m.time) + "\t" +
+               escField(m.body) + "\t" + std::to_string(m.ts) + "\t" + (m.read ? "1" : "0") + "\n";
         for (const auto& rp : m.replies) {
-            std::fprintf(f, "R\t%s\t%s\t%s\t%lld\n",
-                         escField(rp.author).c_str(), escField(rp.time).c_str(), escField(rp.text).c_str(), rp.ts);
+            out += "R\t" + escField(rp.author) + "\t" + escField(rp.time) + "\t" + escField(rp.text) + "\t" +
+                   std::to_string(rp.ts) + "\n";
         }
     }
-    std::fclose(f);
-    std::rename(tmp.c_str(), path.c_str());
+    atomicWriteFile(path, out);
 }
 static void loadLocalFeedbackCache() {
     A.localFeedbacks.clear();
     std::string path = profileStoreDir() + "feedback_inbox.dat";
-    FILE* f = std::fopen(path.c_str(), "r");
-    if (!f) return;
-    char buf[4096];
+    std::ifstream ifs(path);
+    if (!ifs) return;
+    std::string line;
     int nextId = 9000;
-    while (std::fgets(buf, sizeof(buf), f)) {
-        std::string line(buf);
+    while (std::getline(ifs, line)) {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         std::vector<std::string> cols;
         size_t start = 0;
@@ -2808,23 +2957,23 @@ static void loadLocalFeedbackCache() {
             m.fbKey = cols[1];
             m.from = cols[2];
             m.category = cols[3];
-            m.rating = std::atoi(cols[4].c_str());
+            m.rating = (int)std::clamp<long>(std::strtol(cols[4].c_str(), nullptr, 10), 0L, 5L);
             m.phone = cols[5];
             m.time = cols[6];
             m.body = cols[7];
-            m.ts = std::atoll(cols[8].c_str());
-            m.read = (std::atoi(cols[9].c_str()) != 0);
+            m.ts = (long long)std::strtoll(cols[8].c_str(), nullptr, 10);
+            m.read = (std::strtol(cols[9].c_str(), nullptr, 10) != 0);
             m.title = "Feedback \xC2\xB7 " + (m.category.empty() ? "General" : m.category) +
                       (m.rating > 0 ? (" (" + std::to_string(m.rating) + "/5)") : "");
             m.tint = rgb(0x38BDF8);
             A.localFeedbacks.push_back(std::move(m));
         } else if (cols[0] == "R" && cols.size() >= 5 && !A.localFeedbacks.empty()) {
             MsgReply rp;
-            rp.author = cols[1]; rp.time = cols[2]; rp.text = cols[3]; rp.ts = std::atoll(cols[4].c_str());
+            rp.author = cols[1]; rp.time = cols[2]; rp.text = cols[3];
+            rp.ts = (long long)std::strtoll(cols[4].c_str(), nullptr, 10);
             A.localFeedbacks.back().replies.push_back(std::move(rp));
         }
     }
-    std::fclose(f);
 }
 
 static Field* focusedField() {
@@ -2842,6 +2991,12 @@ static void revealInBody(const R& r);
 static float gMidSc = 1.f, gRightSc = 1.f;
 static int   gMidPxW = 1, gMidPxH = 1, gRightPxW = 1, gRightPxH = 1;
 static int   gWrapMsgVersion = 1;
+struct MsgWrapEntry {
+    int ver = 0; float innerW = -1.f; size_t replyCount = 0;
+    std::vector<std::string> body;
+    std::vector<std::vector<std::string>> replies;
+};
+static std::unordered_map<int, MsgWrapEntry> sWrapCache;
 static void syncTextInputArea(Focus f) {
     if (!A.win || f == FO_NONE) return;
     R in = innerOf(f);
@@ -2855,12 +3010,13 @@ static void setFocus(Focus f) {
     A.focus = f;
     if (f != FO_NONE) {
         syncTextInputArea(f);
-        SDL_StartTextInput(A.win);
+        if (A.win) SDL_StartTextInput(A.win);
         if (Field* ff = focusedField()) ff->blink = 0;
         if (f == FO_PHONE) revealInBody(L.phoneRow);
         else if (f == FO_FEEDBACK) revealInBody(L.fbBox);
+    } else if (A.win) {
+        SDL_StopTextInput(A.win);
     }
-    else SDL_StopTextInput(A.win);
 }
 static void revealInBody(const R& r) {
     if (r.y < L.body.y) A.fbSc.target -= (L.body.y - r.y) + 10.f;
@@ -3081,7 +3237,8 @@ static void placeCaret(Focus fo) {
     R in = innerOf(fo);
     if (fo == FO_FEEDBACK) {
         auto& sp = f->lines(kind, size, in.w);
-        int li = std::clamp((int)std::floor((py - in.y) / 19.f), 0, (int)sp.size() - 1);
+        if (sp.empty()) return;
+        int li = std::clamp((int)std::floor((py - in.y + f->vscroll) / 19.f), 0, (int)sp.size() - 1);
         f->caret = colAtX(kind, size, f->s, sp[li], px - in.x);
     } else {
         f->caret = colAtX(kind, size, f->s, LineSpan{0, (int)f->s.size()}, px - in.x + f->hscroll);
@@ -3154,6 +3311,7 @@ static void syncUnreadFromInbox() {
 }
 static void rebuildInbox(const std::vector<InboxMsg>* remoteMsgs, const std::vector<InboxMsg>* remoteFbs) {
     gWrapMsgVersion++;
+    sWrapCache.clear();
     const std::vector<InboxMsg>& rm = remoteMsgs ? *remoteMsgs : gRemoteMsgs;
     const std::vector<InboxMsg>& rf = remoteFbs ? *remoteFbs : gRemoteFeedbacks;
     std::vector<InboxMsg> merged;
@@ -3186,20 +3344,38 @@ static void rebuildInbox(const std::vector<InboxMsg>* remoteMsgs, const std::vec
     syncUnreadFromInbox();
 }
 
+static int gMsgSyncPending = 0;
+static bool gMsgSyncAnyOk = false;
+static int gMsgLastHttpCode = 0;
 static void syncMessagesFromFirebase() {
     initInboxIfEmpty();
     syncPendingLocalFeedbacks();
     if (A.msgSyncing) return;
     A.msgSyncing = true;
     A.msgSyncNote = "Syncing...";
+    gMsgSyncPending = 2;
+    gMsgSyncAnyOk = false;
+    gMsgLastHttpCode = 0;
+
+    auto finishOne = []() {
+        if (--gMsgSyncPending <= 0) {
+            gMsgSyncPending = 0;
+            A.msgSyncing = false;
+            if (!gMsgSyncAnyOk) {
+                A.msgSynced = false;
+                A.msgSyncNote = (gMsgLastHttpCode == 404) ? "RTDB off" : "Offline";
+            }
+        }
+    };
 
     // Fetch announcements + submitted feedback threads concurrently
-    FirebaseClient::rtdbGetAsync("messages", [](const FirebaseClient::Response& r) {
+    FirebaseClient::rtdbGetAsync("messages", [finishOne](const FirebaseClient::Response& r) {
         if (!r.ok) {
-            A.msgSynced = false;
-            A.msgSyncNote = (r.httpCode == 404) ? "RTDB off" : "Offline";
+            gMsgLastHttpCode = r.httpCode;
+            finishOne();
             return;
         }
+        gMsgSyncAnyOk = true;
         A.msgSynced = true;
         A.msgSyncNote = "Synced";
         std::string trimmed = trimStr(r.body);
@@ -3226,14 +3402,16 @@ static void syncMessagesFromFirebase() {
             }
         }
         rebuildInbox(&gRemoteMsgs, &gRemoteFeedbacks);
+        finishOne();
     });
 
-    FirebaseClient::rtdbGetAsync("feedback", [](const FirebaseClient::Response& r) {
-        A.msgSyncing = false;
+    FirebaseClient::rtdbGetAsync("feedback", [finishOne](const FirebaseClient::Response& r) {
         if (!r.ok) {
-            if (!A.msgSynced) A.msgSyncNote = (r.httpCode == 404) ? "RTDB off" : "Offline";
+            gMsgLastHttpCode = r.httpCode;
+            finishOne();
             return;
         }
+        gMsgSyncAnyOk = true;
         A.msgSynced = true;
         A.msgSyncNote = "Synced";
         gRemoteFeedbacks.clear();
@@ -3264,6 +3442,7 @@ static void syncMessagesFromFirebase() {
             }
         }
         rebuildInbox(&gRemoteMsgs, &gRemoteFeedbacks);
+        finishOne();
     });
 }
 
@@ -3284,17 +3463,26 @@ static void submitReply() {
     for (auto& m : A.inbox) {
         if (m.id == A.replyTargetId) { target = &m; break; }
     }
-    if (!target) return;
+    if (!target) {
+        A.replyTargetId = -1;
+        setFocus(FO_NONE);
+        return;
+    }
 
     target->replies.push_back(rp);
     target->read = true;
-    for (auto& lf : A.localFeedbacks) {
-        if ((!lf.fbKey.empty() && lf.fbKey == target->fbKey) || (lf.ts > 0 && lf.ts == target->ts && lf.body == target->body)) {
-            lf.replies.push_back(rp);
-            lf.read = true;
-            break;
+    auto matchAndAppend = [&](std::vector<InboxMsg>& vec) {
+        for (auto& e : vec) {
+            if ((!e.fbKey.empty() && e.fbKey == target->fbKey) ||
+                (e.ts > 0 && e.ts == target->ts && e.body == target->body)) {
+                e.replies.push_back(rp);
+                e.read = true;
+                break;
+            }
         }
-    }
+    };
+    matchAndAppend(A.localFeedbacks);
+    matchAndAppend(target->isFeedback ? gRemoteFeedbacks : gRemoteMsgs);
     saveLocalFeedbackCache();
 
     if (!target->fbKey.empty() && target->fbKey.rfind("local_", 0) != 0) {
@@ -3364,23 +3552,26 @@ static Scroller* scrollerAt(float x, float y, float& mx) {
 }
 static float gDragMax = 0;
 static void setPtr(float pxX, float pxY, bool touch) { A.mx = pxX / G.sc; A.my = pxY / G.sc; A.ptrTouch = touch; A.ptrActive = true; }
-static void onDown() {
-    A.down = true; A.dragStarted = false; A.downX = A.mx; A.downY = A.my; A.lastY = A.my; A.dragV = 0; A.lastTs = SDL_GetTicksNS();
+static void onDown(uint64_t evTs) {
+    A.down = true; A.dragStarted = false; A.downX = A.mx; A.downY = A.my; A.lastY = A.my; A.dragV = 0; A.lastTs = evTs;
     A.pressId = hitTest(A.mx, A.my);
     A.dragSc = scrollerAt(A.mx, A.my, gDragMax);
     if (A.dragSc) { A.dragSc->fling = false; A.dragSc->vel = 0; A.dragSc->target = A.dragSc->pos; }
 }
-static void onMove() {
+static void onMove(uint64_t evTs) {
     if (!A.down || !A.dragSc) return;
     if (!A.dragStarted && std::hypot(A.mx - A.downX, A.my - A.downY) > 9.f) {
         A.dragStarted = true; A.dragSc->dragging = true; A.pressId = -1;
     }
     if (A.dragStarted) {
-        uint64_t now = SDL_GetTicksNS();
-        float dy = A.my - A.lastY, dts = std::max(1e-3f, (float)(now - A.lastTs) * 1e-9f);
+        float dy = A.my - A.lastY;
         A.dragSc->dragBy(dy, gDragMax);
-        A.dragV = lerpf(A.dragV, -dy / dts, 0.4f);
-        A.lastY = A.my; A.lastTs = now;
+        if (evTs > A.lastTs) {
+            float dts = std::max(1e-3f, (float)(evTs - A.lastTs) * 1e-9f);
+            A.dragV = lerpf(A.dragV, -dy / dts, 0.4f);
+            A.lastTs = evTs;
+        }
+        A.lastY = A.my;
     }
 }
 static void onUp() {
@@ -3527,12 +3718,15 @@ static void updateHover(float dt) {
     }
     if (A.ptrActive && !A.ptrTouch) {
         int want = (A.hovered == W_NAMEFIELD) ? 2 : (A.hovered >= 0 ? 1 : 0);
-        if (want != A.curState) { A.curState = want; SDL_SetCursor(want == 2 ? A.curText : want == 1 ? A.curPointer : A.curDefault); }
+        if (want != A.curState) {
+            SDL_Cursor* cur = (want == 2 ? A.curText : want == 1 ? A.curPointer : A.curDefault);
+            if (cur) { A.curState = want; SDL_SetCursor(cur); }
+        }
     }
 }
 
 // ---- Unified Right-Panel Layout ---------------------------------------------------------------
-struct RightHit { R r; R clip; bool hasClip = false; int id; };
+struct RightHit { R r; R clip; bool hasClip = false; int id; int idx = -1; };
 struct RightLayout {
     float W = 0, H = 0, topH = 54.f, filterY = 64.f, listTop = 104.f, scrollMax = 0, contentH = 0;
     R closeBtn, markBtn, syncBtn, tab[3], listR;
@@ -3552,8 +3746,8 @@ struct RightLayout {
     std::vector<std::vector<std::string>> bDescLines;
 } RL;
 
-static void addRightHit(int id, const R& r) { RL.hits.push_back({r, R{}, false, id}); }
-static void addRightHitClip(int id, const R& r, const R& clip) { RL.hits.push_back({r, clip, true, id}); }
+static void addRightHit(int id, const R& r, int idx = -1) { RL.hits.push_back({r, R{}, false, id, idx}); }
+static void addRightHitClip(int id, const R& r, const R& clip, int idx = -1) { RL.hits.push_back({r, clip, true, id, idx}); }
 
 // phone number is shown only on feedback sent from this device
 static bool showPhone(const InboxMsg& m) {
@@ -3595,12 +3789,6 @@ static void buildRightLayout(float W, float H) {
         RL.visIdx.clear(); RL.cardR.clear(); RL.replyBtnR.clear(); RL.cardLines.clear(); RL.replyLines.clear();
         RL.replyInputR = RL.replySendR = RL.replyCancelR = R{};
         float cardW = std::max(120.f, W - 28.f), innerW = std::max(80.f, cardW - 28.f);
-        struct MsgWrapEntry {
-            int ver = 0; float innerW = -1.f; size_t replyCount = 0;
-            std::vector<std::string> body;
-            std::vector<std::vector<std::string>> replies;
-        };
-        static std::unordered_map<int, MsgWrapEntry> sWrapCache;
         float sp = A.msgSc.snapped(), y = RL.listTop + 2.f - sp, startY = y;
         for (size_t i = 0; i < A.inbox.size(); ++i) {
             const InboxMsg& m = A.inbox[i];
@@ -3645,11 +3833,11 @@ static void buildRightLayout(float W, float H) {
                 } else {
                     float bw = 76.f;
                     rbtn = R{cr.right() - 14.f - bw, cr.bottom() - 38.f, bw, 30.f};
-                    addRightHitClip(RW_REPLY_BTN_BASE + (int)i, {rbtn.x - 4.f, rbtn.y - 6.f, rbtn.w + 8.f, 42.f}, RL.listR);
+                    addRightHitClip(RW_REPLY_BTN, {rbtn.x - 4.f, rbtn.y - 6.f, rbtn.w + 8.f, 42.f}, RL.listR, (int)i);
                 }
             }
             RL.replyBtnR.push_back(rbtn);
-            addRightHitClip(RW_ITEM_BASE + (int)i, cr, RL.listR);
+            addRightHitClip(RW_ITEM, cr, RL.listR, (int)i);
             y += ch + 10.f;
         }
         RL.contentH = std::max(0.f, (y - startY) + 12.f);
@@ -3675,7 +3863,7 @@ static void buildRightLayout(float W, float H) {
         L.yPhoneLabel = y; y += 20;
         float phoneY = y; y += 44 + 16;
         L.yFbLabel = y; y += 20;
-        int fbLines = (int)A.fbF.lines(F_SANS, 13.5f, L.innerW - 24 - 3).size();
+        int fbLines = (int)A.fbF.lines(F_SANS, 13.5f, L.innerW - 24).size();
         float fbH = clampf(fbLines * 19.f + 22 + 3, 94.f, 175.f);
         float fbY = y; y += fbH + 8;
 
@@ -3799,7 +3987,7 @@ static void buildRightLayout(float W, float H) {
         for (int bIdx : RL.bVisIdx) {
             R cr{14.f, y, cardW, ch};
             RL.bCardR.push_back(cr);
-            addRightHitClip(RW_ITEM_BASE + bIdx, cr, RL.listR);
+            addRightHitClip(RW_ITEM, cr, RL.listR, bIdx);
             y += ch + 8.f;
         }
         RL.contentH = std::max(0.f, (y - startY) + 10.f);
@@ -3808,7 +3996,10 @@ static void buildRightLayout(float W, float H) {
 }
 
 static void scrollToBadgeCard(int bIdx) {
+    float savedSc = G.sc; int savedW = G.pxW, savedH = G.pxH;
+    G.sc = std::max(0.5f, gRightSc); G.pxW = gRightPxW; G.pxH = gRightPxH;
     buildRightLayout(gRightPxW / std::max(0.5f, gRightSc), gRightPxH / std::max(0.5f, gRightSc));
+    G.sc = savedSc; G.pxW = savedW; G.pxH = savedH;
     int visRow = 0;
     for (size_t k = 0; k < RL.bVisIdx.size(); ++k) {
         if (RL.bVisIdx[k] == bIdx) { visRow = (int)k; break; }
@@ -3816,12 +4007,14 @@ static void scrollToBadgeCard(int bIdx) {
     A.badgeSc.jumpTo(clampf(visRow * 76.f - 80.f, 0.f, RL.scrollMax));
 }
 
-static int rightHitTest(float x, float y) {
+static int rightHitTest(float x, float y, int* outIdx = nullptr) {
     for (const auto& h : RL.hits) {
         if (!h.r.has(x, y)) continue;
         if (h.hasClip && !h.clip.has(x, y)) continue;
+        if (outIdx) *outIdx = h.idx;
         return h.id;
     }
+    if (outIdx) *outIdx = -1;
     return -1;
 }
 static Scroller* rightScrollerAt(float x, float y, float& mx) {
@@ -3838,7 +4031,7 @@ static Scroller* rightScrollerAt(float x, float y, float& mx) {
     if (A.rightPage == RP_BADGES) { mx = RL.scrollMax; return &A.badgeSc; }
     return nullptr;
 }
-static void rightActivate(int id) {
+static void rightActivate(int id, int idx = -1) {
     if (id == RW_CLOSE) { closeRightPage(); return; }
     if (A.rightPage == RP_MESSAGES) {
         if (id == RW_SYNC) { syncMessagesFromFirebase(); return; }
@@ -3858,8 +4051,8 @@ static void rightActivate(int id) {
         if (id == RW_REPLY_INPUT) { setFocus(FO_REPLY); placeCaret(FO_REPLY); return; }
         if (id == RW_REPLY_SEND) { submitReply(); return; }
         if (id == RW_REPLY_CANCEL) { A.replyTargetId = -1; setFocus(FO_NONE); return; }
-        if (id >= RW_REPLY_BTN_BASE) {
-            int mIdx = id - RW_REPLY_BTN_BASE;
+        if (id == RW_REPLY_BTN) {
+            int mIdx = idx;
             if (mIdx >= 0 && mIdx < (int)A.inbox.size()) {
                 InboxMsg& m = A.inbox[mIdx];
                 A.expandedMsgId = m.id;
@@ -3869,7 +4062,8 @@ static void rightActivate(int id) {
             }
             return;
         }
-        int mIdx = id - RW_ITEM_BASE;
+        if (id != RW_ITEM) return;
+        int mIdx = idx;
         if (mIdx >= 0 && mIdx < (int)A.inbox.size()) {
             InboxMsg& m = A.inbox[mIdx];
             if (A.expandedMsgId == m.id) {
@@ -3915,8 +4109,8 @@ static void rightActivate(int id) {
         if (id == RW_TAB0) { A.badgeFilter = 0; A.badgeSc.jumpTo(0); }
         else if (id == RW_TAB1) { A.badgeFilter = 1; A.badgeSc.jumpTo(0); }
         else if (id == RW_TAB2) { A.badgeFilter = 2; A.badgeSc.jumpTo(0); }
-        else if (id >= RW_ITEM_BASE) {
-            int bIdx = id - RW_ITEM_BASE;
+        else if (id == RW_ITEM) {
+            int bIdx = idx;
             if (bIdx >= 0 && bIdx < kBadgeTotal) {
                 A.selectedBadge = bIdx;
                 auto allB = evaluateBadges();
@@ -3929,10 +4123,14 @@ static void rightActivate(int id) {
 static void initAssetsIfNeeded(SDL_Window* win, SDL_Renderer* ren) {
     A.win = win;
     G.ren = ren;
-    if (!A.fontsReady) {
+    if (!A.fontsReady && !gFontPickFailed) {
         const char* envDir = std::getenv("TM_FONT_DIR");
         A.fontsReady = pickFonts(envDir ? envDir : "");
+        if (!A.fontsReady) gFontPickFailed = true;
     }
+    if (!A.curDefault) A.curDefault = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (!A.curPointer) A.curPointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    if (!A.curText) A.curText = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
     if (!A.assetsInited) {
         A.assetsInited = true;
         A.nameF.maxLen = 20; A.phoneF.maxLen = 14; A.phoneF.digits = true;
@@ -3941,9 +4139,6 @@ static void initAssetsIfNeeded(SDL_Window* win, SDL_Renderer* ren) {
         loadUserConfig();
         loadLocalFeedbackCache();
         A.country = indiaIndex();
-        if (!A.curDefault) A.curDefault = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
-        if (!A.curPointer) A.curPointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
-        if (!A.curText) A.curText = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
         if (win) {
             if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win)))
                 if (dm->refresh_rate > 20.f) A.refreshHz = dm->refresh_rate;
@@ -3984,6 +4179,8 @@ void close() {
     closeRightPage();
     A.editing = false;
     setFocus(FO_NONE);
+    sWrapCache.clear();
+    trimCachesOnClose();
 }
 
 bool isOpen() { return A.open; }
@@ -4018,9 +4215,17 @@ void syncFromHud(const std::string& name, int bestWpm, int accuracy, int streak,
     }
 }
 
-std::string userName() { return A.userName; }
+std::string userName() {
+    loadUserConfig();
+    return A.userName;
+}
+bool hasSavedUserName() {
+    loadUserConfig();
+    return A.nameEditedByUser;
+}
 void setUserName(const std::string& name) {
-    std::string t = trimStr(name);
+    loadUserConfig();
+    std::string t = sanitizeName(name, 20);
     if (t.empty()) return;
     A.userName = t;
     A.nameEditedByUser = true;
@@ -4032,7 +4237,7 @@ bool maestroMode() { return A.mode != 0; }
 int unreadCount() { return A.unread; }
 
 void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph) {
-    if (!A.open) return;
+    if (!A.open || !A.fontsReady) return;
     gMidPxW = std::max(64, pw); gMidPxH = std::max(64, ph);
     gMidSc = uiFactor((float)gMidPxW, (float)gMidPxH);
     G.pxW = gMidPxW; G.pxH = gMidPxH; G.sc = gMidSc; G.density = 1.f;
@@ -4049,14 +4254,14 @@ void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int
         if (!inside && !A.down) { A.ptrActive = false; break; }
         A.ptrTouch = false; A.ptrActive = true;
         A.mx = lx / gMidSc; A.my = ly / gMidSc;
-        onMove();
+        onMove(e.motion.timestamp);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
         if (!inside) { if (A.focus == FO_NAME) setFocus(FO_NONE); break; }
         A.ptrTouch = false; A.ptrActive = true;
         A.mx = lx / gMidSc; A.my = ly / gMidSc;
-        onDown();
+        onDown(e.button.timestamp);
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
@@ -4075,16 +4280,16 @@ void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int
         if (A.midTouchActive) break;
         A.midTouchActive = true; A.midFingerId = e.tfinger.fingerID;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
-        onDown();
+        onDown(e.tfinger.timestamp);
         break;
     case SDL_EVENT_FINGER_MOTION:
-        if (A.midTouchActive && e.tfinger.fingerID != A.midFingerId) break;
+        if (!A.midTouchActive || e.tfinger.fingerID != A.midFingerId) break;
         if (!inside && !A.down) break;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
-        onMove();
+        onMove(e.tfinger.timestamp);
         break;
     case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
-        if (A.midTouchActive && e.tfinger.fingerID != A.midFingerId) break;
+        if (!A.midTouchActive || e.tfinger.fingerID != A.midFingerId) break;
         A.midTouchActive = false;
         A.mx = lx / gMidSc; A.my = ly / gMidSc; A.ptrTouch = true; A.ptrActive = true;
         if (e.type == SDL_EVENT_FINGER_CANCELED) A.pressId = -1;
@@ -4095,29 +4300,32 @@ void onEventMid(const SDL_Event& e, float lx, float ly, bool inside, int pw, int
 }
 
 void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, int rh) {
-    if (!A.open || A.rightPage == RP_NONE) return;
+    if (!A.open || A.rightPage == RP_NONE || !A.fontsReady) return;
     gRightPxW = std::max(64, rw); gRightPxH = std::max(64, rh);
     gRightSc = msgFactor((float)gRightPxW, (float)gRightPxH);
     G.pxW = gRightPxW; G.pxH = gRightPxH; G.sc = gRightSc; G.density = 1.f;
     buildRightLayout(gRightPxW / gRightSc, gRightPxH / gRightSc);
 
-    auto rDownFn = [&]() {
-        A.rDown = true; A.rDragStarted = false; A.rDownX = A.rmx; A.rDownY = A.rmy; A.rLastY = A.rmy; A.rDragV = 0; A.rLastTs = SDL_GetTicksNS();
-        A.rPress = rightHitTest(A.rmx, A.rmy);
+    auto rDownFn = [&](uint64_t evTs) {
+        A.rDown = true; A.rDragStarted = false; A.rDownX = A.rmx; A.rDownY = A.rmy; A.rLastY = A.rmy; A.rDragV = 0; A.rLastTs = evTs;
+        A.rPress = rightHitTest(A.rmx, A.rmy, &A.rPressIdx);
         A.rDragSc = rightScrollerAt(A.rmx, A.rmy, A.rDragMax);
         if (A.rDragSc) { A.rDragSc->fling = false; A.rDragSc->vel = 0; A.rDragSc->target = A.rDragSc->pos; }
     };
-    auto rMoveFn = [&]() {
+    auto rMoveFn = [&](uint64_t evTs) {
         if (!A.rDown || !A.rDragSc) return;
         if (!A.rDragStarted && std::hypot(A.rmx - A.rDownX, A.rmy - A.rDownY) > 9.f && A.rDragMax > 0.f) {
-            A.rDragStarted = true; A.rDragSc->dragging = true; A.rPress = -1;
+            A.rDragStarted = true; A.rDragSc->dragging = true; A.rPress = -1; A.rPressIdx = -1;
         }
         if (A.rDragStarted) {
-            uint64_t now = SDL_GetTicksNS();
-            float dy = A.rmy - A.rLastY, dts = std::max(1e-3f, (float)(now - A.rLastTs) * 1e-9f);
+            float dy = A.rmy - A.rLastY;
             A.rDragSc->dragBy(dy, A.rDragMax);
-            A.rDragV = lerpf(A.rDragV, -dy / dts, 0.4f);
-            A.rLastY = A.rmy; A.rLastTs = now;
+            if (evTs > A.rLastTs) {
+                float dts = std::max(1e-3f, (float)(evTs - A.rLastTs) * 1e-9f);
+                A.rDragV = lerpf(A.rDragV, -dy / dts, 0.4f);
+                A.rLastTs = evTs;
+            }
+            A.rLastY = A.rmy;
         }
     };
     auto rUpFn = [&]() {
@@ -4128,11 +4336,12 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
             if (std::fabs(A.rDragV) > 60.f) { A.rDragSc->vel = clampf(A.rDragV, -4500.f, 4500.f); A.rDragSc->fling = true; }
             else A.rDragSc->target = A.rDragSc->pos;
         } else {
-            int id = rightHitTest(A.rmx, A.rmy);
-            if (id != -1 && id == A.rPress) rightActivate(id);
-            else if (id == -1 && A.rPress == -1) rightActivate(-1);
+            int idx = -1;
+            int id = rightHitTest(A.rmx, A.rmy, &idx);
+            if (id != -1 && id == A.rPress && idx == A.rPressIdx) rightActivate(id, idx);
+            else if (id == -1 && A.rPress == -1) rightActivate(-1, -1);
         }
-        A.rDragSc = nullptr; A.rDragStarted = false; A.rPress = -1;
+        A.rDragSc = nullptr; A.rDragStarted = false; A.rPress = -1; A.rPressIdx = -1;
         if (A.rPtrTouch) A.rPtrActive = false;
     };
 
@@ -4156,14 +4365,14 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
         if (!inside && !A.rDown) { A.rPtrActive = false; break; }
         A.rPtrTouch = false; A.rPtrActive = true;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc;
-        rMoveFn();
+        rMoveFn(e.motion.timestamp);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
         if (!inside) { if (A.focus != FO_NAME) setFocus(FO_NONE); break; }
         A.rPtrTouch = false; A.rPtrActive = true;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc;
-        rDownFn();
+        rDownFn(e.button.timestamp);
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) break;
@@ -4182,19 +4391,19 @@ void onEventRight(const SDL_Event& e, float lx, float ly, bool inside, int rw, i
         if (A.rightTouchActive) break;
         A.rightTouchActive = true; A.rightFingerId = e.tfinger.fingerID;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
-        rDownFn();
+        rDownFn(e.tfinger.timestamp);
         break;
     case SDL_EVENT_FINGER_MOTION:
-        if (A.rightTouchActive && e.tfinger.fingerID != A.rightFingerId) break;
+        if (!A.rightTouchActive || e.tfinger.fingerID != A.rightFingerId) break;
         if (!inside && !A.rDown) break;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
-        rMoveFn();
+        rMoveFn(e.tfinger.timestamp);
         break;
     case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
-        if (A.rightTouchActive && e.tfinger.fingerID != A.rightFingerId) break;
+        if (!A.rightTouchActive || e.tfinger.fingerID != A.rightFingerId) break;
         A.rightTouchActive = false;
         A.rmx = lx / gRightSc; A.rmy = ly / gRightSc; A.rPtrTouch = true; A.rPtrActive = true;
-        if (e.type == SDL_EVENT_FINGER_CANCELED) A.rPress = -1;
+        if (e.type == SDL_EVENT_FINGER_CANCELED) { A.rPress = -1; A.rPressIdx = -1; }
         rUpFn();
         break;
     default: break;
@@ -4259,7 +4468,7 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
     A.badgeSc.update(dt, A.rightPage == RP_BADGES ? RL.scrollMax : 0.f);
     A.ddSc.update(dt, (A.rightPage == RP_FEEDBACK && A.dd) ? std::max(0.f, filteredCountries().size() * 40.f - L.ddListH) : 0.f);
 
-    A.rHover = (A.rPtrActive && !A.rDragStarted) ? rightHitTest(A.rmx, A.rmy) : -1;
+    A.rHover = (A.rPtrActive && !A.rDragStarted) ? rightHitTest(A.rmx, A.rmy, &A.rHoverIdx) : -1;
     for (int i = 0; i < RW_COUNT; ++i) {
         float h = (A.rHover == i && !A.rPtrTouch) ? 1.f : 0.f;
         float p = (A.rDown && A.rPress == i && A.rHover == i) ? 1.f : 0.f;
@@ -4268,9 +4477,9 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
     }
     if (A.rightPage == RP_MESSAGES) {
         for (size_t i = 0; i < A.inbox.size(); ++i) {
-            int wid = RW_ITEM_BASE + (int)i;
-            float h = (A.rHover == wid && !A.rPtrTouch) ? 1.f : 0.f;
-            float p = (A.rDown && A.rPress == wid && A.rHover == wid) ? 1.f : 0.f;
+            float h = (A.rHover == RW_ITEM && A.rHoverIdx == (int)i && !A.rPtrTouch) ? 1.f : 0.f;
+            float p = (A.rDown && A.rPress == RW_ITEM && A.rPressIdx == (int)i &&
+                       A.rHover == RW_ITEM && A.rHoverIdx == (int)i) ? 1.f : 0.f;
             A.msgHv[i] = expSmooth(A.msgHv[i], h, 14.f, dt);
             A.msgPr[i] = expSmooth(A.msgPr[i], p, p > 0.5f ? 32.f : 16.f, dt);
         }
@@ -4281,7 +4490,10 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
     if (A.rPtrActive && !A.rPtrTouch) {
         int want = (A.rHover == RW_PHONE || A.rHover == RW_FBTEXT || A.rHover == RW_DD_SEARCH || A.rHover == RW_REPLY_INPUT) ? 2 :
                    (A.rHover >= 0 && A.rHover != RW_BODY ? 1 : 0);
-        if (want != A.curState) { A.curState = want; SDL_SetCursor(want == 2 ? A.curText : want == 1 ? A.curPointer : A.curDefault); }
+        if (want != A.curState) {
+            SDL_Cursor* cur = (want == 2 ? A.curText : want == 1 ? A.curPointer : A.curDefault);
+            if (cur) { A.curState = want; SDL_SetCursor(cur); }
+        }
     }
 
     gClips.clear(); applyClip();
@@ -4404,7 +4616,7 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
                         fillRR(rin, 9.f, solid(FIELD));
                         strokeRR(rin, 9.f, 1.3f, solid(mixc(CHIP_B, pal.accent, fo)));
                         R in{rin.x + 10.f, rin.y + 2.f, std::max(40.f, rin.w - 20.f), std::max(16.f, rin.h - 4.f)};
-                        std::string ph = "Reply as " + (A.userName.empty() ? "User" : A.userName) + "...";
+                        std::string ph = "Reply as " + (A.userName.empty() ? "Maestro" : A.userName) + "...";
                         drawFieldSingle(A.replyF, F_SANS, 12.5f, in, A.focus == FO_REPLY, INK, ph.c_str(), PLACEH);
 
                         R rcan = RL.replyCancelR;
@@ -4464,9 +4676,9 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
             const R& cr = RL.bCardR[k];
             if (cr.bottom() < RL.listTop - 20.f || cr.y > RL.H + 20.f) continue;
 
-            int wid = RW_ITEM_BASE + bIdx;
-            float hv = (A.rHover == wid && !A.rPtrTouch) ? 1.f : 0.f;
-            float pr = (A.rDown && A.rPress == wid && A.rHover == wid) ? 1.f : 0.f;
+            float hv = (A.rHover == RW_ITEM && A.rHoverIdx == bIdx && !A.rPtrTouch) ? 1.f : 0.f;
+            float pr = (A.rDown && A.rPress == RW_ITEM && A.rPressIdx == bIdx &&
+                        A.rHover == RW_ITEM && A.rHoverIdx == bIdx) ? 1.f : 0.f;
             R q = scaledR(cr, 1.f - 0.02f * pr); q.y -= 1.f * hv;
             Col tint = ev.unlocked ? GOLD : pal.accent;
             bool sel = (A.selectedBadge == bIdx);
@@ -4513,9 +4725,18 @@ bool stepAndDrawRight(SDL_Renderer* ren, float rawDt, int rw, int rh) {
 void resetAssets() {
     flushTextCaches(true);
     for (auto& t : gBgMid.tex) if (t) { SDL_DestroyTexture(t); t = nullptr; }
-    gBgMid.w = gBgMid.h = 0;
+    gBgMid.w = gBgMid.h = 0; gBgMid.bakeFailed = false;
     for (auto& t : gBgRight.tex) if (t) { SDL_DestroyTexture(t); t = nullptr; }
-    gBgRight.w = gBgRight.h = 0;
+    gBgRight.w = gBgRight.h = 0; gBgRight.bakeFailed = false;
+    sWrapCache.clear();
+    gCachedBadges.clear();
+    for (int& v : gBadgeSig) v = -1;
+    gFontPickFailed = false;
+    A.fontsReady = false;
+    if (A.curDefault) { SDL_DestroyCursor(A.curDefault); A.curDefault = nullptr; }
+    if (A.curPointer) { SDL_DestroyCursor(A.curPointer); A.curPointer = nullptr; }
+    if (A.curText) { SDL_DestroyCursor(A.curText); A.curText = nullptr; }
+    A.curState = -1;
 }
 
 }  // namespace Embed

@@ -2,6 +2,7 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
@@ -190,6 +191,10 @@ struct TexLruCache {
         order.clear();
         map.clear();
     }
+    void drop() {
+        order.clear();
+        map.clear();
+    }
 };
 
 static TexLruCache<int> g_round{{}, {}, ROUND_CACHE_MAX};
@@ -198,6 +203,10 @@ static TexLruCache<uint64_t> g_ring{{}, {}, RING_CACHE_MAX};
 static void clearRoundCache() {
     g_round.clear();
     g_ring.clear();
+}
+static void dropRoundCache() {
+    g_round.drop();
+    g_ring.drop();
 }
 
 static SDL_Texture* roundTexture(int r) {
@@ -593,6 +602,10 @@ public:
             a = FontAtlas{};
         }
     }
+    void drop() {
+        for (FontAtlas& a : fa_) a = FontAtlas{};
+        builtScale = -1.0f;
+    }
 
     int height(FontSlot f) const { return fa_[f].height; }
 
@@ -768,11 +781,18 @@ static int g_audioRate = 44100;
 static Voice g_voices[48];
 static Music g_mus;
 static uint32_t g_noise = 22222u;
-static bool g_soundOn = true;
+static std::atomic<bool> g_soundOn{true};
 
 static const int ECHO_LEN = 9000;
 static float g_echoBuf[ECHO_LEN] = {};
 static int g_echoPos = 0;
+
+static void resetAudioState() {
+    for (Voice& v : g_voices) v = Voice{};
+    std::memset(g_echoBuf, 0, sizeof(g_echoBuf));
+    g_echoPos = 0;
+    g_mus = Music{};
+}
 
 static void addVoiceRaw(int kind, float f0, float f1, float dur, float vol, float delay, float attack, float vib) {
     for (Voice& v : g_voices) {
@@ -829,7 +849,7 @@ static void renderAudio(Sint16* out, int n) {
 
     for (int i = 0; i < n; ++i) {
         // music sequencer
-        if (g_mus.on && g_soundOn) {
+        if (g_mus.on && g_soundOn.load(std::memory_order_relaxed)) {
             const int st = std::max(0, std::min(2, g_mus.style));
             float stepLen = 60.0f / (st == 0 ? 98.0f : (st == 1 ? 108.0f : 118.0f)) * 0.5f;
             stepLen /= (1.0f + 0.18f * g_mus.intensity);
@@ -944,7 +964,7 @@ static void initAudio() {
 
 static void tone(int kind, float f0, float f1, float dur, float vol, float delay = 0.0f,
                  float attack = 0.004f, float vib = 0.0f) {
-    if (!g_audio || !g_soundOn) return;
+    if (!g_audio || !g_soundOn.load(std::memory_order_relaxed)) return;
 
     SDL_LockAudioStream(g_audio);
     addVoiceRaw(kind, f0, f1, dur, vol, delay, attack, vib);
@@ -1763,7 +1783,8 @@ static void drawMuteButton() {
     fillRound(SDL_Rect{r.x + PS(2.5f), r.y + PS(2.5f), r.w - PS(5.0f), r.h / 2 - PS(2.0f)}, PS(9), rgb(255, 255, 255, 10));
 
     float cx = x + w * 0.5f - 4.0f, cy = y + h * 0.5f;
-    Color ic = g_soundOn ? mix(rgb(170, 192, 222), WHITE, hv) : rgb(138, 154, 182);
+    bool soundOn = g_soundOn.load(std::memory_order_relaxed);
+    Color ic = soundOn ? mix(rgb(170, 192, 222), WHITE, hv) : rgb(138, 154, 182);
     const float u = 0.8f;
 
     fill(SDL_Rect{static_cast<int>((cx - 9.0f * u) * S), static_cast<int>(UYF(cy - 4.5f * u)), PS(5.0f * u), PS(9.0f * u)}, ic);
@@ -1771,7 +1792,7 @@ static void drawMuteButton() {
                      (cx + 2.5f * u) * S, UYF(cy + 10.0f * u), (cx - 5.0f * u) * S, UYF(cy + 4.5f * u)};
     fanPoly((cx - 1.0f) * S, UYF(cy), cone, 4, ic);
 
-    if (g_soundOn) {
+    if (soundOn) {
         for (int wv = 0; wv < 2; ++wv) {
             float rad = (7.0f + wv * 5.5f) * u;
             float px = 0, py = 0;
@@ -2130,6 +2151,8 @@ static void initScenery() {
     }
 }
 
+static void sfxThunder();
+
 static void updateScenery(float dt, bool storm) {
     if (V.ww > 1.0f && g_sceneryW > 1.0f && std::fabs(V.ww - g_sceneryW) > 1.0f) {
         float s = V.ww / g_sceneryW;
@@ -2164,6 +2187,7 @@ static void updateScenery(float dt, bool storm) {
             }
             g_boltPts[8] = x;
             g_whiteFlash = std::max(g_whiteFlash, 0.45f);
+            sfxThunder();
         }
     }
 }
@@ -2209,14 +2233,14 @@ static void onSaveLine(const char* key, int val) {
     if (k == "best") G.best = std::max(0, val);
     else if (k == "level") g_set.startLevel = std::max(1, std::min(MAX_LEVEL, val));
     else if (k == "auto") g_set.autoIncrease = val != 0;
-    else if (k == "sound") g_soundOn = val != 0;
-    else if (k == "games") g_stats.games = val;
-    else if (k == "correct") g_stats.correct = val;
-    else if (k == "wrong") g_stats.wrong = val;
-    else if (k == "bestwpm") g_stats.bestWpm = val;
-    else if (k == "bestcombo") g_stats.bestCombo = val;
-    else if (k == "words") g_stats.words = val;
-    else if (k == "toplevel") g_stats.topLevel = val;
+    else if (k == "sound") g_soundOn.store(val != 0, std::memory_order_relaxed);
+    else if (k == "games") g_stats.games = std::max(0, val);
+    else if (k == "correct") g_stats.correct = std::max(0, val);
+    else if (k == "wrong") g_stats.wrong = std::max(0, val);
+    else if (k == "bestwpm") g_stats.bestWpm = std::max(0, val);
+    else if (k == "bestcombo") g_stats.bestCombo = std::max(0, val);
+    else if (k == "words") g_stats.words = std::max(0, val);
+    else if (k == "toplevel") g_stats.topLevel = std::max(1, val);
 }
 
 static void writeSave() {
@@ -2224,7 +2248,7 @@ static void writeSave() {
     std::snprintf(out, sizeof(out),
                   "best %d\nlevel %d\nauto %d\nsound %d\ngames %d\ncorrect %d\nwrong %d\n"
                   "bestwpm %d\nbestcombo %d\nwords %d\ntoplevel %d\n",
-                  G.best, g_set.startLevel, g_set.autoIncrease ? 1 : 0, g_soundOn ? 1 : 0,
+                  G.best, g_set.startLevel, g_set.autoIncrease ? 1 : 0, g_soundOn.load(std::memory_order_relaxed) ? 1 : 0,
                   g_stats.games, g_stats.correct, g_stats.wrong, g_stats.bestWpm, g_stats.bestCombo,
                   g_stats.words, g_stats.topLevel);
     saveWrite(out);
@@ -2681,7 +2705,7 @@ static void loseLife() {
 
 static void rockDone() {
     G.rock.active = false;
-    G.nextSpawnTime = G.playTime + LEVEL_SPAWN_S[G.level - 1];
+    G.nextSpawnTime = G.playTime + LEVEL_SPAWN_S[std::max(0, std::min(9, G.level - 1))];
     G.spawnPending = true;
 }
 
@@ -2868,7 +2892,7 @@ void gameActivate(int id) {
     case B_LVL_DN: changeLevel(-1); break;
     case B_LVL_UP: changeLevel(+1); break;
     case B_AUTO:   g_set.autoIncrease = !g_set.autoIncrease; writeSave(); sfxUi(); break;
-    case B_SOUND:  g_soundOn = !g_soundOn; writeSave(); sfxUi(); break;
+    case B_SOUND:  g_soundOn.store(!g_soundOn.load(std::memory_order_relaxed), std::memory_order_relaxed); writeSave(); sfxUi(); break;
     case B_CLOSE:  g_quit = true; break;
     case B_RESUME: sfxUi(); resumeGame(); break;
     case B_MENU:   sfxUi(); toMenu(); break;
@@ -2922,8 +2946,6 @@ static void updatePlay(float dt) {
         }
     }
 
-    // thunder follows a lightning flash
-    if (g_boltT > 0.26f && g_lastBolt <= 0.26f) sfxThunder();
     g_lastBolt = g_boltT;
 
     for (Person& p : G.crowd) {
@@ -2937,9 +2959,12 @@ static void updatePlay(float dt) {
         r.rot += r.spin * dt;
         r.plateShake = std::max(0.0f, r.plateShake - dt * 5.0f);
 
-        float speed = LEVEL_SPEED[G.level - 1] * (WORLD_H / 800.0f) * 60.0f;   // units / second
+        float speed = LEVEL_SPEED[std::max(0, std::min(9, G.level - 1))] * (WORLD_H / 800.0f) * 60.0f;   // units / second
         r.y += speed * r.speedMult * dt;
-        r.x = r.originX + std::sin(G.tick * 0.03f + r.seed) * 10.0f * VS;
+        float laneX0 = 140.0f, laneX1 = V.ww - 140.0f;
+        ScreenNorm::laneBounds(V.ww, 160.0f, laneX0, laneX1);
+        r.originX = clampf(r.originX, laneX0, laneX1);
+        r.x = clampf(r.originX + std::sin(G.tick * 0.03f + r.seed) * 10.0f * VS, 60.0f, std::max(60.0f, V.ww - 60.0f));
 
         // fiery trail behind the meteor
         r.trailT -= dt;
@@ -3753,14 +3778,33 @@ void gameShutdown() { writeSave(); }
 // ---- hub banner: this game's own menu preview (left half of its menu) ----
 // Everything heavy (text atlas except 120px F_BIG, sprites, background) is baked ONCE here at
 // the game's real screen scale and reused by run(), so starting and returning are instant.
-void hubInvalidate() {
+static SDL_Renderer* g_boundRd = nullptr;
+
+static void resetGpuAssetState(bool destroyTex) {
+    if (destroyTex) {
+        clearRoundCache();
+        g_text.clear();
+        freeShapes();
+        if (g_bg) SDL_DestroyTexture(g_bg);
+    } else {
+        dropRoundCache();
+        g_text.drop();
+        for (SDL_Texture*& t : g_tex) t = nullptr;
+    }
+    g_bg = nullptr;
     g_hubReady = false;
     g_assetsBaked = false;
     g_bgValid = false;
     g_text.builtScale = -1.0f;
+    g_boundRd = nullptr;
+}
+void hubInvalidate() {
+    resetGpuAssetState(g_boundRd != nullptr);
 }
 void hubPrepare(SDL_Renderer* rdr, int nW, int nH) {
+    if (g_boundRd && g_boundRd != rdr) resetGpuAssetState(false);
     g_rd = rdr;
+    g_boundRd = rdr;
     g_ptrX = g_ptrY = -1;
     float Sn = nH / WORLD_H;
     bool rebuild = !g_hubReady || nW != g_hubW || nH != g_hubH || std::fabs(Sn - g_text.builtScale) > 0.002f;
@@ -3793,15 +3837,22 @@ void hubRender(int iw, int ih, float Sp, int steps) {
 }
 
 static bool e_assetsDirty = false;
+static bool e_hasFinger = false;
+static SDL_FingerID e_fingerId = 0;
+static int e_lastKeyCh = 0;
+static Uint64 e_lastKeyTs = 0;
 static float e_dtSmooth = 1.0f / 60.0f;
 static int e_lastHid = -1;
 void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
+    if (g_boundRd && g_boundRd != rd) resetGpuAssetState(false);
     g_rd = rd;
+    g_boundRd = rd;
     g_quit = false;
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
     auto sm = ScreenNorm::compute(pw, ph);
     V.W = std::max(1, pw); V.H = std::max(1, ph);
     V.S = sm.scale; V.ww = sm.worldW; V.yOff = sm.yOffset;
+    resetAudioState();
     initAudio();
     if (!g_assetsBaked) { bakeShapes(); g_assetsBaked = true; }
     if (std::fabs(V.S - g_text.builtScale) > 0.002f) {
@@ -3814,8 +3865,12 @@ void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
     G.screen = SC_MENU;
     gameInit();
     e_assetsDirty = false;
+    e_hasFinger = false;
+    e_lastKeyCh = 0;
+    e_lastKeyTs = 0;
     e_dtSmooth = 1.0f / 60.0f;
     e_lastHid = -1;
+    g_btns.clear();
     g_pressed = -1;
     g_ptrX = g_ptrY = -1;
 }
@@ -3830,6 +3885,11 @@ void leaveEmbed() {
     clearFloaters();
     resetScreenFx();
     if (g_audio) { SDL_DestroyAudioStream(g_audio); g_audio = nullptr; }
+    resetAudioState();
+    g_btns.clear();
+    g_pressed = -1;
+    e_hasFinger = false;
+    e_lastKeyCh = 0;
     g_rd = nullptr;
 }
 void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
@@ -3845,11 +3905,35 @@ void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
     case SDL_EVENT_RENDER_TARGETS_RESET:
         e_assetsDirty = true;
         break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (G.screen == SC_PLAY && G.intro <= 0.0f && e.text.text) {
+            for (const unsigned char* p = reinterpret_cast<const unsigned char*>(e.text.text); *p; ++p) {
+                char c = static_cast<char>(std::tolower(*p));
+                if (c == ' ' || (c >= 'a' && c <= 'z')) {
+                    if (c == e_lastKeyCh && e.text.timestamp >= e_lastKeyTs &&
+                        (e.text.timestamp - e_lastKeyTs) < 50000000ULL) {
+                        e_lastKeyCh = 0;
+                        continue;
+                    }
+                    if (c == ' ') onSpace();
+                    else onLetter(c);
+                }
+            }
+        }
+        break;
     case SDL_EVENT_KEY_DOWN:
+        if (G.screen == SC_PLAY && G.intro <= 0.0f && !e.key.repeat) {
+            if (e.key.key == SDLK_SPACE) { e_lastKeyCh = ' '; e_lastKeyTs = e.key.timestamp; }
+            else if (e.key.key >= 'a' && e.key.key <= 'z') { e_lastKeyCh = static_cast<char>(e.key.key); e_lastKeyTs = e.key.timestamp; }
+        }
         gameKey(e.key.key, e.key.mod, e.key.repeat);
         break;
     case SDL_EVENT_MOUSE_MOTION:
+        if (inside) { g_ptrX = lx; g_ptrY = ay; }
+        else { g_ptrX = g_ptrY = -1; }
+        break;
     case SDL_EVENT_FINGER_MOTION:
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
         if (inside) { g_ptrX = lx; g_ptrY = ay; }
         else { g_ptrX = g_ptrY = -1; }
         break;
@@ -3865,15 +3949,27 @@ void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
         }
         break;
     case SDL_EVENT_FINGER_DOWN:
-        if (inside) { g_ptrX = lx; g_ptrY = ay; g_pressed = hitBtn(lx, ay); }
+        if (!inside || e_hasFinger) break;
+        e_hasFinger = true;
+        e_fingerId = e.tfinger.fingerID;
+        g_ptrX = lx; g_ptrY = ay; g_pressed = hitBtn(lx, ay);
         break;
     case SDL_EVENT_FINGER_UP:
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
+        e_hasFinger = false;
         if (inside) {
             int id = hitBtn(lx, ay);
             if (id >= 0 && id == g_pressed) gameActivate(id);
         }
         g_pressed = -1;
         g_ptrX = g_ptrY = -1;
+        break;
+    case SDL_EVENT_FINGER_CANCELED:
+        if (e_hasFinger && e.tfinger.fingerID == e_fingerId) {
+            e_hasFinger = false;
+            g_pressed = -1;
+            g_ptrX = g_ptrY = -1;
+        }
         break;
     default: break;
     }
@@ -3885,17 +3981,18 @@ bool stepAndDrawEmbed(float rawDt, int pw, int ph) {
     auto sm = ScreenNorm::compute(pw, ph);
     V.W = std::max(1, pw); V.H = std::max(1, ph);
     V.S = sm.scale; V.ww = sm.worldW; V.yOff = sm.yOffset;
-    if (std::fabs(V.S - g_text.builtScale) > 0.002f) {
-        clearRoundCache();
-        g_text.build(V.S, true);
-        gameRebuild();
-    }
+    bool needTextRebuild = std::fabs(V.S - g_text.builtScale) > 0.002f;
     if (e_assetsDirty) {
         e_assetsDirty = false;
-        clearRoundCache();
-        g_text.build(V.S, true);
+        resetGpuAssetState(g_boundRd != nullptr);
+        g_boundRd = g_rd;
         bakeShapes();
         g_assetsBaked = true;
+        g_text.build(V.S, true);
+        gameRebuild();
+    } else if (needTextRebuild) {
+        clearRoundCache();
+        g_text.build(V.S, true);
         gameRebuild();
     }
     g_dt = dt;

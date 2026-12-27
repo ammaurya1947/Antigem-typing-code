@@ -25,6 +25,7 @@ void closeMessages();
 
 void syncFromHud(const std::string& name, int bestWpm, int accuracy, int streak, int tests);
 std::string userName();
+bool hasSavedUserName();
 void setUserName(const std::string& name);
 bool maestroMode();
 int unreadCount();

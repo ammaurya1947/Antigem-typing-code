@@ -35,6 +35,7 @@
 #endif
 
 #include <cstdint>
+#include "app_prefs.hpp"
 #include "hindi_keymap.hpp"
 #include "typing_backend.hpp"
 #include "review_page.hpp"
@@ -556,12 +557,35 @@ struct ShapedSeg {
 
 struct ShapedRunWord {
     int totalW = 0;
+    uint64_t lastUse = 0;
     std::vector<ShapedSeg> segs;
 };
 
 static fthb::Font* g_wordLatin = nullptr;
 static fthb::Font* g_wordDeva  = nullptr;
 static std::unordered_map<std::string, ShapedRunWord> g_wordShapeCache;
+static uint64_t g_wordShapeTick = 0;
+static SDL_Renderer* g_boundRd = nullptr;
+
+static void appendIntKey(std::string& out, int v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "%d", v);
+    if (n > 0) out.append(buf, static_cast<size_t>(n));
+}
+
+static void evictOldWordShapesIfFull() {
+    if (g_wordShapeCache.size() < 6000) return;
+    std::vector<std::pair<uint64_t, const std::string*>> ages;
+    ages.reserve(g_wordShapeCache.size());
+    for (const auto& kv : g_wordShapeCache) ages.emplace_back(kv.second.lastUse, &kv.first);
+    size_t kill = ages.size() / 2;
+    std::nth_element(ages.begin(), ages.begin() + static_cast<ptrdiff_t>(kill), ages.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::string> doomed;
+    doomed.reserve(kill);
+    for (size_t i = 0; i < kill; ++i) doomed.push_back(*ages[i].second);
+    for (const auto& k : doomed) g_wordShapeCache.erase(k);
+}
 
 static float clamp01(float v) { return clampf(v, 0.0f, 1.0f); }
 
@@ -933,7 +957,10 @@ class TextEngine {
 public:
     void buildAll(float scale) {
         scale_ = scale;
-        for (int i = 0; i < F_COUNT; ++i) buildSlot(static_cast<FontSlot>(i));
+        for (int i = 0; i < F_COUNT; ++i) {
+            if (i == F_MONO || i == F_MONO_HALF) continue;
+            buildSlot(static_cast<FontSlot>(i));
+        }
         buildMono(g_fontSize);   // override F_MONO / F_MONO_HALF to the current runtime size
     }
 
@@ -1085,13 +1112,23 @@ static int g_cellHalfPx = 8;   // advance width of the half-size skip-dash font 
 static const ShapedRunWord& getShapedRunWord(const std::string& utf8) {
     static const ShapedRunWord kEmpty;
     if (utf8.empty() || (!g_wordLatin && !g_wordDeva)) return kEmpty;
-    std::string key = std::to_string(g_wordLatin ? g_wordLatin->id : 0) + ":" +
-                      std::to_string(g_wordDeva ? g_wordDeva->id : 0) + ":" + utf8;
+    thread_local std::string key;
+    key.clear();
+    key.reserve(utf8.size() + 28);
+    appendIntKey(key, g_wordLatin ? g_wordLatin->id : 0);
+    key.push_back(':');
+    appendIntKey(key, g_wordDeva ? g_wordDeva->id : 0);
+    key.push_back(':');
+    key.append(utf8);
     auto it = g_wordShapeCache.find(key);
-    if (it != g_wordShapeCache.end()) return it->second;
-    if (g_wordShapeCache.size() > 6000) g_wordShapeCache.clear();
+    if (it != g_wordShapeCache.end()) {
+        it->second.lastUse = ++g_wordShapeTick;
+        return it->second;
+    }
+    evictOldWordShapesIfFull();
 
     ShapedRunWord out;
+    out.lastUse = ++g_wordShapeTick;
     std::u32string u32 = TTS::Utils::utf8ToU32(utf8);
     std::vector<TTS::Utils::ScriptSeg> segs;
     TTS::Utils::splitScriptSegs(u32, segs);
@@ -1109,7 +1146,8 @@ static const ShapedRunWord& getShapedRunWord(const std::string& utf8) {
         out.segs.push_back(std::move(ss));
     }
     out.totalW = x;
-    return g_wordShapeCache.emplace(std::move(key), std::move(out)).first->second;
+    std::string storedKey = key;
+    return g_wordShapeCache.emplace(std::move(storedKey), std::move(out)).first->second;
 }
 
 static bool useShapedText(const std::string& s) {
@@ -1303,7 +1341,13 @@ static void buildRows() {
     g_rowOf.assign(g_words.size(), 0);
 
     std::vector<int> row;
-    if (CFG_HINDI) {
+    bool hasShaped = CFG_HINDI;
+    if (!hasShaped) {
+        for (const auto& w : g_words) {
+            if (useShapedText(w.text)) { hasShaped = true; break; }
+        }
+    }
+    if (hasShaped) {
         float availW = std::max(80.0f, V.wdp - CANVAS_X - SIDEBAR_W - 8.0f);
         float gap = spaceGapDp();
         float rowW = 0.0f;
@@ -1594,9 +1638,10 @@ static void updateAnimations(float dt) {
     if (g_words.empty()) return;
     if (g_wa.size() != g_words.size()) g_wa.resize(g_words.size());
     if (g_rowsDirty) buildRows();
+    if (g_rows.empty() || g_rowOf.size() != g_words.size()) return;
 
-    int cur = g_curIdx;
-    int activeRow = g_rowOf[cur];
+    int cur = std::clamp(g_curIdx, 0, static_cast<int>(g_words.size()) - 1);
+    int activeRow = std::clamp(g_rowOf[cur], 0, static_cast<int>(g_rows.size()) - 1);
 
     // ---- row transition ----
     // x (dp, row-local) of the active word
@@ -1685,7 +1730,7 @@ static void updateAnimations(float dt) {
     g_dispWpm = approach(g_dispWpm, static_cast<float>(g_wpm), 9.0f, dt);
     g_dispAcc = approach(g_dispAcc, static_cast<float>(g_accuracy), 9.0f, dt);
 
-    float total = static_cast<float>(CFG_DURATION_MIN * 60);
+    float total = std::max(1.0f, static_cast<float>(CFG_DURATION_MIN * 60));
     g_barTime = approach(g_barTime, clamp01(g_remainSec / total), 6.0f, dt);
     g_barWpm = approach(g_barWpm, clamp01(g_wpm / 100.0f), 6.0f, dt);
     g_barAcc = approach(g_barAcc, clamp01(g_accuracy / 100.0f), 6.0f, dt);
@@ -1827,6 +1872,7 @@ static void scaleFont(int delta) {
     if (nfs == g_fontSize) return;
 
     g_fontSize = nfs;
+    AppPrefs::update([](AppPrefs::State& p) { p.ttsRawFontSize = g_fontSize; });
     g_text.buildMono(g_fontSize);
     applyFontMetrics();
     g_snap = true;   // avoid the camera/highlight animating through the sudden layout jump
@@ -1862,7 +1908,7 @@ static void drawRow(const Anchors& A, int r, float d, float globalA) {
         }
     };
 
-    bool isActive = (r == g_rowOf[g_curIdx]);
+    bool isActive = (g_curIdx >= 0 && static_cast<size_t>(g_curIdx) < g_rowOf.size() && r == g_rowOf[g_curIdx]);
 
     // -------- role -1 : previous row (target line + typed line) --------
     float wPast = clamp01(1.0f - std::fabs(d + 1.0f));
@@ -1940,7 +1986,7 @@ static void drawRow(const Anchors& A, int r, float d, float globalA) {
                 xi += wordPx(w.typed.empty() ? w.text : w.typed) + gapPx;
         }
 
-        if (isActive) {
+        if (isActive && static_cast<size_t>(g_curIdx) < g_words.size()) {
             const std::string& target = g_words[g_curIdx].text;
             const std::string& typed = g_typed;
 
@@ -1979,7 +2025,9 @@ static void computeInputGeometry(float& pastW, float& boxW) {
     float halfCellDp = g_cellHalfPx / V.S;
     pastW = 0.0f;
 
+    if (g_curIdx < 0 || static_cast<size_t>(g_curIdx) >= g_rowOf.size()) return;
     int ar = g_rowOf[g_curIdx];
+    if (ar < 0 || static_cast<size_t>(ar) >= g_rows.size()) return;
     for (int idx : g_rows[ar]) {
         if (idx >= g_curIdx) break;
         const WordObj& w = g_words[idx];
@@ -2051,7 +2099,9 @@ static void drawCanvas() {
     for (int r = r0; r <= r1; ++r) drawRow(A, r, r - g_rowPos.x, globalA);
 
     // caret of the active row (after all rows so it stays on top)
-    drawCaret(A, g_rowOf[g_curIdx] - g_rowPos.x, globalA);
+    if (!g_rows.empty() && g_curIdx >= 0 && static_cast<size_t>(g_curIdx) < g_rowOf.size()) {
+        drawCaret(A, g_rowOf[g_curIdx] - g_rowPos.x, globalA);
+    }
 
     // soft fade where rows slide in / out at the top and bottom
     {
@@ -2437,7 +2487,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
                  bool hlWrong, bool clCorrect, bool clWrong,
                  const std::string& language, const std::string& topic,
                  const std::string& playerName, const std::string& text) {
-    CFG_DURATION_MIN  = durationMin;
+    CFG_DURATION_MIN  = std::max(1, durationMin);
     CFG_USE_BACKSPACE = useBackspace;
     CFG_HL_RUNNING    = hlRunning;
     CFG_HL_WRONG      = hlWrong;
@@ -2450,13 +2500,18 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
 
     gEmbedWin = win;
     g_rd = rd;
+    g_boundRd = rd;
     gEmbedW = std::max(64, fw);
     gEmbedH = std::max(64, fh);
     V.W = gEmbedW; V.H = gEmbedH;
     V.S = std::max(0.80f, std::min(static_cast<float>(V.H) / 380.0f, static_cast<float>(V.W) / 620.0f));
     V.wdp = V.W / V.S;
     V.hdp = V.H / V.S;
-    g_fontSize = FONT_SIZE_DEFAULT;
+    g_fontSize = std::clamp(AppPrefs::get().ttsRawFontSize, FONT_SIZE_MIN, FONT_SIZE_MAX);
+    {
+        float availH = V.hdp - (HEADER_H + 12.0f) - 14.0f;
+        while (g_fontSize > FONT_SIZE_MIN && estimateCanvasNeed(g_fontSize) > availH) g_fontSize -= 2;
+    }
     g_btns.clear();
     g_pressed = B_NONE;
     for (float& p : g_press) p = 0.0f;
@@ -2487,7 +2542,7 @@ void initSession(SDL_Window* win, SDL_Renderer* rd, int fw, int fh,
     bcfg.difficulty = "standard";
     bcfg.topic = topic;
     bcfg.paragraphText = text;
-    bcfg.durationMin = durationMin;
+    bcfg.durationMin = CFG_DURATION_MIN;
     bcfg.useBackspace = useBackspace;
     bcfg.backspaceWordLock = false;
     bcfg.loopWords = true;
@@ -2514,8 +2569,20 @@ void close() {
     if (gEmbedWin && (USE_TEXT_INPUT_EVENTS || g_softKbd)) SDL_StopTextInput(gEmbedWin);
     g_softKbd = false;
     g_text.clear();
+    fthb::invalidateGlyphCache();
     for (SDL_Texture*& t : g_sprite) { if (t) { SDL_DestroyTexture(t); t = nullptr; } }
     fthb::quit();
+    CFG_INJECT_TEXT.clear();
+    g_sourceText.clear();
+    g_words.clear();
+    g_orig.clear();
+    g_rows.clear();
+    g_rowOf.clear();
+    g_wa.clear();
+    g_typed.clear();
+    g_btns.clear();
+    g_boundRd = nullptr;
+    g_rd = nullptr;
     sOpen = false;
 }
 
@@ -2540,7 +2607,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         SDL_Keycode k = e.key.key;
         if (k == SDLK_ESCAPE || k == SDLK_AC_BACK) sQuit = true;
         else if (k == SDLK_BACKSPACE) doBackspace();
-        else if (!USE_TEXT_INPUT_EVENTS) { char c; if (keyToChar(e.key.key, e.key.mod, c)) typeChar(c); }
+        else if (!USE_TEXT_INPUT_EVENTS && !e.key.repeat) { char c; if (keyToChar(e.key.key, e.key.mod, c)) typeChar(c); }
         break;
     }
     case SDL_EVENT_TEXT_INPUT:
@@ -2549,11 +2616,11 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID))
+        if (e.button.button == SDL_BUTTON_LEFT && !g_fingerActive && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID))
             g_pressed = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+        if (e.button.button == SDL_BUTTON_LEFT && !g_fingerActive && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
             int id = hitBtn(static_cast<int>(lx), static_cast<int>(ly));
             if (id != B_NONE && id == g_pressed) activate(id);
             g_pressed = B_NONE;
@@ -2600,7 +2667,12 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     V.wdp = W / V.S;
     V.hdp = H / V.S;
 
-    if (std::fabs(V.S - gLastScale) > 0.015f) {
+    if (rd != g_boundRd) {
+        g_boundRd = rd;
+        fthb::invalidateGlyphCache();
+        gLastScale = V.S; gLastOutW = W; gLastOutH = H;
+        g_text.buildAll(V.S); bakeSprites(); applyFontMetrics(); g_snap = true;
+    } else if (std::fabs(V.S - gLastScale) > 0.015f) {
         gLastScale = V.S; gLastOutW = W; gLastOutH = H;
         g_text.buildAll(V.S); applyFontMetrics(); g_snap = true;
     } else if (std::abs(W - gLastOutW) > 2 || std::abs(H - gLastOutH) > 2) {
@@ -2633,8 +2705,16 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
 }
 
 void resetAssets() {
-    if (!sOpen) return;
-    fthb::invalidateGlyphCache(); g_text.buildAll(V.S); bakeSprites();
+    fthb::invalidateGlyphCache();
+    if (!sOpen || !g_rd) {
+        g_text.clear();
+        for (SDL_Texture*& t : g_sprite) { if (t) { SDL_DestroyTexture(t); t = nullptr; } }
+        g_boundRd = nullptr;
+        return;
+    }
+    g_boundRd = g_rd;
+    g_text.buildAll(V.S);
+    bakeSprites();
 }
 
 }  // namespace Raw

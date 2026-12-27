@@ -209,6 +209,31 @@ private:
     uint64_t rightHits_ = 0, rightErr_ = 0;
     double   rightTime_ = 0.0;
 
+    struct WordContrib {
+        int okWithSpace = 0;
+        int bad = 0;
+        int extra = 0;
+        int missed = 0;
+        bool correctWord = false;
+    };
+    struct PrefixCache {
+        size_t wordsSize = 0;
+        size_t prefixEnd = 0;
+        std::string firstWord, firstEntered;
+        std::string lastWord, lastEntered;
+        int ok = 0, bad = 0, extra = 0, missed = 0, correctWords = 0, wrongWords = 0;
+        std::vector<WordContrib> hist;
+        void clear() {
+            wordsSize = 0;
+            prefixEnd = 0;
+            firstWord.clear(); firstEntered.clear();
+            lastWord.clear(); lastEntered.clear();
+            ok = bad = extra = missed = correctWords = wrongWords = 0;
+            hist.clear();
+        }
+    };
+    PrefixCache prefixCache_;
+
     void beginIfNeeded(double now);
     void appendLoopPassIfNeeded();
     void recompute();

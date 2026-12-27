@@ -1,8 +1,10 @@
 #include "exam_typing.hpp"
+#include "app_prefs.hpp"
 #include "typing_backend.hpp"
 #include "review_page.hpp"
 #include "hindi_keymap.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 #include "tts_utils.hpp"
 
 #include <SDL3/SDL.h>
@@ -35,41 +37,6 @@ namespace ExamTyping {
 namespace {
 
 // -----------------------------------------------------------------------------
-//  Bundled Inter + NotoSansDevanagari Memory Buffer Store
-// -----------------------------------------------------------------------------
-const std::shared_ptr<std::vector<unsigned char>>& sharedFontBytes(int fbIdx) {
-    static std::shared_ptr<std::vector<unsigned char>> cache[11];
-    static bool init[11] = {};
-    if (fbIdx < 0 || fbIdx >= 11) fbIdx = 0;
-    if (init[fbIdx]) return cache[fbIdx];
-    init[fbIdx] = true;
-
-    static int T[256];
-    static bool tblInit = false;
-    if (!tblInit) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        tblInit = true;
-    }
-    auto vec = std::make_shared<std::vector<unsigned char>>();
-    const char* s = LearnTypingFonts::FB64[fbIdx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) {
-            vec->push_back((unsigned char)((val >> bits) & 0xFF));
-            bits -= 8;
-        }
-    }
-    cache[fbIdx] = vec;
-    return cache[fbIdx];
-}
-
-// -----------------------------------------------------------------------------
 //  FreeType + HarfBuzz Font Engine
 // -----------------------------------------------------------------------------
 namespace fthb {
@@ -80,7 +47,7 @@ FT_Library g_lib = nullptr;
 bool init() { return g_lib != nullptr || FT_Init_FreeType(&g_lib) == 0; }
 
 struct Font {
-    std::shared_ptr<Bytes> bytes;
+    const Bytes* bytes = nullptr;
     FT_Face ft = nullptr;
     hb_blob_t* blob = nullptr;
     hb_face_t* hbFace = nullptr;
@@ -128,13 +95,13 @@ void dropGlyphsOf(int fontId) {
 
 Font* openMem(int fbIdx, int px, bool deva) {
     if (!init() || px < 1) return nullptr;
-    const auto& bytes = sharedFontBytes(fbIdx);
-    if (!bytes || bytes->empty()) return nullptr;
+    const Bytes& bytes = TTF_ScriptText::fb64Bytes(fbIdx);
+    if (bytes.empty()) return nullptr;
 
     Font* f = new Font;
-    f->bytes = bytes;
+    f->bytes = &bytes;
     f->deva = deva;
-    if (FT_New_Memory_Face(g_lib, bytes->data(), (FT_Long)bytes->size(), 0, &f->ft) != 0) {
+    if (FT_New_Memory_Face(g_lib, bytes.data(), (FT_Long)bytes.size(), 0, &f->ft) != 0) {
         delete f;
         return nullptr;
     }
@@ -143,7 +110,7 @@ Font* openMem(int fbIdx, int px, bool deva) {
         delete f;
         return nullptr;
     }
-    f->blob = hb_blob_create((const char*)bytes->data(), (unsigned)bytes->size(),
+    f->blob = hb_blob_create((const char*)bytes.data(), (unsigned)bytes.size(),
                              HB_MEMORY_MODE_READONLY, nullptr, nullptr);
     f->hbFace = hb_face_create(f->blob, 0);
     f->hbFont = hb_font_create(f->hbFace);
@@ -1064,6 +1031,20 @@ struct InLayout { std::vector<Frag> frags; int lines = 1, caretLine = 0, caretX 
 struct PassLayer { Wrapped wrap; int atlas = 0; float lh = 1.f, cam = 0.f, pad = 0.f; };
 struct InLayer   { std::vector<Frag> frags; int atlas = 0; float lh = 1.f, cam = 0.f, pad = 0.f; };
 
+static bool isDevaClusterContCp(char32_t cp) {
+    return (cp >= 0x0900 && cp <= 0x0903) || (cp >= 0x093A && cp <= 0x094F) ||
+           (cp >= 0x0951 && cp <= 0x0957) || (cp >= 0x0962 && cp <= 0x0963) ||
+           cp == 0x200C || cp == 0x200D;
+}
+
+static void encodeU32Slice(std::string& out, const std::u32string& u, size_t from, size_t to) {
+    out.clear();
+    out.reserve((to - from) * 3);
+    for (size_t i = from; i < to; ++i) {
+        out.append(HindiKeymap::utf8Encode((uint32_t)u[i]));
+    }
+}
+
 void buildInput(const TypingBackend::Attempt& att, Fonts& fonts, int stepIdx,
                 int boxW, int gap, InLayout& out) {
     out.frags.clear();
@@ -1073,6 +1054,7 @@ void buildInput(const TypingBackend::Attempt& att, Fonts& fonts, int stepIdx,
     int line = 0, cx = 0;
     const size_t cur = att.curWord();
     const size_t n = std::min(cur + 1, att.wordCount());
+    std::string chunk;
     for (size_t i = 0; i < n; ++i) {
         const std::string& s = att.enteredWord(i);
         if (s.empty()) {
@@ -1089,24 +1071,44 @@ void buildInput(const TypingBackend::Attempt& att, Fonts& fonts, int stepIdx,
         } else {
             if (cx > 0) { ++line; cx = 0; }
             std::u32string u = TTS::Utils::utf8ToU32(s);
-            size_t off = 0;
+            std::vector<size_t> bounds;
+            bounds.reserve(u.size() + 1);
+            bounds.push_back(0);
+            for (size_t j = 1; j < u.size(); ++j) {
+                if (isDevaClusterContCp(u[j]) || u[j - 1] == 0x094D) continue;
+                bounds.push_back(j);
+            }
+            bounds.push_back(u.size());
+            size_t bi = 0;
             int lastW = 0;
-            while (off < u.size()) {
-                size_t k = 1;
-                std::string chunk = HindiKeymap::utf8Encode((uint32_t)u[off]);
-                int cw = fonts.width(fa, atlasIdx, chunk);
-                while (off + k < u.size()) {
-                    std::string next = chunk + HindiKeymap::utf8Encode((uint32_t)u[off + k]);
-                    int nw = fonts.width(fa, atlasIdx, next);
-                    if (nw > boxW) break;
-                    chunk = std::move(next);
-                    cw = nw;
-                    ++k;
+            while (bi + 1 < bounds.size()) {
+                size_t startCp = bounds[bi];
+                size_t lo = bi + 1;
+                size_t hi = bounds.size() - 1;
+                size_t bestIdx = lo;
+                encodeU32Slice(chunk, u, startCp, bounds[lo]);
+                int bestW = fonts.width(fa, atlasIdx, chunk);
+                if (bestW <= boxW && lo < hi) {
+                    size_t l = lo + 1, r = hi;
+                    while (l <= r) {
+                        size_t mid = l + (r - l) / 2;
+                        encodeU32Slice(chunk, u, startCp, bounds[mid]);
+                        int mw = fonts.width(fa, atlasIdx, chunk);
+                        if (mw <= boxW) {
+                            bestIdx = mid;
+                            bestW = mw;
+                            l = mid + 1;
+                        } else {
+                            if (mid == 0) break;
+                            r = mid - 1;
+                        }
+                    }
                 }
-                out.frags.push_back(Frag{line, 0, cw, chunk});
-                off += k;
-                lastW = cw;
-                if (off < u.size()) ++line;
+                encodeU32Slice(chunk, u, startCp, bounds[bestIdx]);
+                out.frags.push_back(Frag{line, 0, bestW, chunk});
+                bi = bestIdx;
+                lastW = bestW;
+                if (bi + 1 < bounds.size()) ++line;
             }
             if (i == cur) { out.caretLine = line; out.caretX = lastW; }
             cx = lastW + gap;
@@ -1152,6 +1154,8 @@ struct ExamSoundPlayer {
 
         const bool wantOn = self->active.load(std::memory_order_relaxed);
         const int ch = std::max(1, self->spec.channels);
+        const size_t totalFrames = self->sampleCount / (size_t)ch;
+        if (totalFrames == 0) return;
         const float step = 1.0f / std::max(1.0f, 0.025f * (float)std::max(8000, self->spec.freq));
 
         Sint16 buf[2048];
@@ -1169,12 +1173,13 @@ struct ExamSoundPlayer {
                     if (wantOn) self->gain = std::min(1.0f, self->gain + step);
                     else        self->gain = std::max(0.0f, self->gain - step);
 
+                    const size_t base = self->cursor * (size_t)ch;
                     for (int c = 0; c < ch; ++c) {
-                        Sint16 s = self->samples[self->cursor];
-                        if (++self->cursor >= self->sampleCount) self->cursor = 0;
+                        Sint16 s = self->samples[base + (size_t)c];
                         float scaled = (float)s * self->gain;
                         buf[f * ch + c] = (Sint16)std::clamp((int)std::lround(scaled), -32768, 32767);
                     }
+                    if (++self->cursor >= totalFrames) self->cursor = 0;
                 }
             }
             SDL_PutAudioStreamData(st, buf, putSamp * (int)sizeof(Sint16));
@@ -1191,8 +1196,6 @@ struct ExamSoundPlayer {
         }
         cands.push_back("typing_engines/assets/exam_typing_sound.wav");
         cands.push_back("assets/exam_typing_sound.wav");
-        cands.push_back("/data/user/0/ai.antigem/files/home/projects/typing_engines/assets/exam_typing_sound.wav");
-        cands.push_back("/data/user/0/ai.antigem/files/home/projects/assets/exam_typing_sound.wav");
         for (const auto& p : cands) {
             if (FILE* f = std::fopen(p.c_str(), "rb")) {
                 std::fclose(f);
@@ -1255,12 +1258,13 @@ struct ExamSoundPlayer {
             sampleCount = 0;
             return false;
         }
-        SDL_ResumeAudioStreamDevice(stream);
+        if (on) SDL_ResumeAudioStreamDevice(stream);
         return true;
     }
 
     void setActive(bool on) {
         active.store(on, std::memory_order_relaxed);
+        if (stream && on) SDL_ResumeAudioStreamDevice(stream);
     }
 
     void shutdown() {
@@ -1274,6 +1278,19 @@ struct ExamSoundPlayer {
         sampleCount = 0;
         cursor = 0;
         gain = 0.f;
+    }
+
+    void releaseCachedWav() {
+        shutdown();
+        CachedWav& cw = sharedWav();
+        if (cw.pcmRaw) {
+            SDL_free(cw.pcmRaw);
+            cw.pcmRaw = nullptr;
+        }
+        cw.spec = SDL_AudioSpec{};
+        cw.sampleCount = 0;
+        cw.ok = false;
+        cw.attempted = false;
     }
 };
 
@@ -1609,6 +1626,7 @@ struct Session {
     void setAutoScroll(bool on) {
         if (on == autoScroll) return;
         autoScroll = on;
+        if (!spectator) AppPrefs::update([&](AppPrefs::State& p) { p.examAutoScroll = autoScroll; });
         flingV = 0.f;
         trackDir = 0;
         if (on && L.passLH > 0.f)
@@ -1629,6 +1647,7 @@ struct Session {
         stepIdx = i;
         curDp = fonts.step(i).px / S;
         lines = fonts.step(i).lines;
+        if (!spectator) AppPrefs::update([&](AppPrefs::State& p) { p.examFontDp = curDp; });
         snapScroll = true;
         showToast("Text size " + std::to_string(i + 1) + " / " + std::to_string(fonts.stepCount()));
     }
@@ -1639,6 +1658,7 @@ struct Session {
                 if (spectator) break;
                 speakerOn = !speakerOn;
                 g_examSound.setActive(speakerOn);
+                AppPrefs::update([&](AppPrefs::State& p) { p.examSoundOn = speakerOn; });
                 showToast(speakerOn ? "Exam sound: On" : "Exam sound: Muted");
                 break;
             case B_MINUS:   setStep(stepIdx - 1); break;
@@ -1653,7 +1673,11 @@ struct Session {
                 spectatorUserQuit = spectator;
                 if (cfg.onlineMode && cfg.onOnlineQuit) cfg.onOnlineQuit();
                 break;
-            case B_SWITCH:  focus = !focus; showToast(focus ? "Focus Mode: On" : "Focus Mode: Off"); break;
+            case B_SWITCH:
+                focus = !focus;
+                if (!spectator) AppPrefs::update([&](AppPrefs::State& p) { p.examFocus = focus; });
+                showToast(focus ? "Focus Mode: On" : "Focus Mode: Off");
+                break;
             case B_SUBMIT:  submit(); break;
             default: break;
         }
@@ -1839,7 +1863,10 @@ struct Session {
                 if (!hasFinger || e.tfinger.fingerID != activeFinger) break;
                 hasFinger = false;
                 if (dragging && !autoScroll) {
-                    if (e.tfinger.timestamp - lastMoveTs > 90000000ull) dragVel = 0.f;
+                    if (lastMoveTs != 0 && e.tfinger.timestamp > lastMoveTs &&
+                        e.tfinger.timestamp - lastMoveTs > 90000000ull) {
+                        dragVel = 0.f;
+                    }
                     if (std::fabs(dragVel) > 220.f) flingV = -dragVel;
                 }
                 pointerUp((int)std::lround(e.tfinger.x), (int)std::lround(e.tfinger.y));
@@ -2210,9 +2237,11 @@ struct Session {
 
     void drawScrollbar() {
         const float vis = sbT;
-        SDL_SetTextureColorMod(icons.sbTrack, 255, 255, 255);
-        SDL_SetTextureAlphaMod(icons.sbTrack, a8(vis));
-        blitI(rd, icons.sbTrack, nullptr, &L.trackR);
+        if (icons.sbTrack) {
+            SDL_SetTextureColorMod(icons.sbTrack, 255, 255, 255);
+            SDL_SetTextureAlphaMod(icons.sbTrack, a8(vis));
+            blitI(rd, icons.sbTrack, nullptr, &L.trackR);
+        }
 
         int upSt = pressed == B_UP ? 2 : (hover[B_UP] > 0.3f ? 1 : 0);
         int dnSt = pressed == B_DOWN ? 2 : (hover[B_DOWN] > 0.3f ? 1 : 0);
@@ -2222,7 +2251,7 @@ struct Session {
         thumb3(icons.sbThumb[0], a8(vis * (1.f - std::max(thumbHov, thumbPrs))));
         thumb3(icons.sbThumb[1], a8(thumbHov * (1.f - thumbPrs) * vis));
         thumb3(icons.sbThumb[2], a8(thumbPrs * vis));
-        if (thumbR.h >= icons.gripH + 2 * icons.sbCap) {
+        if (icons.sbGrip && thumbR.h >= icons.gripH + 2 * icons.sbCap) {
             SDL_Rect gd{thumbR.x + (thumbR.w - icons.gripW) / 2, thumbR.y + (thumbR.h - icons.gripH) / 2, icons.gripW, icons.gripH};
             SDL_SetTextureAlphaMod(icons.sbGrip, a8(vis));
             blitI(rd, icons.sbGrip, nullptr, &gd);
@@ -2440,19 +2469,27 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg)
     if (cfg.onlineMode && cfg.errorLimit > 0) ex += "  |  Max Errors: " + std::to_string(cfg.errorLimit);
     s.examBarInfo = ex;
 
-    s.speakerOn = !g_openSpectator;
-    s.autoScroll = true;
-    s.focus = false;
-    s.curDp = START_FONT_DP;
+    if (g_openSpectator) {
+        s.speakerOn = false;
+        s.autoScroll = true;
+        s.focus = false;
+        s.curDp = START_FONT_DP;
+    } else {
+        const auto& pr = AppPrefs::get();
+        s.speakerOn = pr.examSoundOn;
+        s.autoScroll = pr.examAutoScroll;
+        s.focus = pr.examFocus;
+        s.curDp = std::clamp(pr.examFontDp, 12.f, 72.f);
+    }
     s.introT = 0.f;
     s.toastTimer = 0.f;
     if (!cfg.initialToast.empty() && !g_openSpectator) {
         s.toastStr = cfg.initialToast;
         s.toastTimer = 4.2f;
     }
-    s.focusT = 0.f;
+    s.focusT = s.focus ? 1.f : 0.f;
     s.sbT = 0.f;
-    s.checkT = 1.f;
+    s.checkT = s.autoScroll ? 1.f : 0.f;
     s.pressed = -1;
     s.mouseX = s.mouseY = -1;
     for (int i = 0; i < B_COUNT; ++i) s.hover[i] = s.press[i] = 0.f;
@@ -2487,13 +2524,18 @@ void closeSpectator() { if (sess().open && sess().spectator) close(); }
 void close() {
     Session& s = sess();
     s.stopTextInputPlain();
-    g_examSound.shutdown();
-    if (!s.open) return;
+    g_examSound.releaseCachedWav();
     s.open = false;
     s.embedded = false;
     s.fonts.destroy();
     s.icons.destroy();
     s.gfx.reset();
+    fthb::invalidateGlyphCache();
+    s.words.clear();
+    s.onlineLastTyped.clear();
+    s.specApplied.clear();
+    s.oldPass = PassLayer{};
+    s.oldIn = InLayer{};
     s.builtH = -1;
     s.builtS = -1.f;
     s.builtVpBucket = -1;
@@ -2523,12 +2565,27 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
     s.now = (double)SDL_GetPerformanceCounter() / (double)freq;
     float clamped = std::clamp(dt, 0.0005f, 0.05f);
     s.update(clamped);
+    if (!s.open) { close(); return false; }
 
-    SDL_SetRenderTarget(rd, nullptr);
-    SDL_SetRenderDrawBlendMode(rd, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderClipRect(rd, nullptr);
-    SDL_SetRenderScale(rd, 1.f, 1.f);
-    s.render();
+    if (s.embedded) {
+        SDL_Texture* prevTarget = SDL_GetRenderTarget(rd);
+        float prevScaleX = 1.f, prevScaleY = 1.f;
+        SDL_GetRenderScale(rd, &prevScaleX, &prevScaleY);
+        const bool hadClip = SDL_RenderClipEnabled(rd);
+        SDL_Rect prevClip{};
+        if (hadClip) SDL_GetRenderClipRect(rd, &prevClip);
+        SDL_SetRenderDrawBlendMode(rd, SDL_BLENDMODE_BLEND);
+        s.render();
+        SDL_SetRenderTarget(rd, prevTarget);
+        SDL_SetRenderScale(rd, prevScaleX, prevScaleY);
+        SDL_SetRenderClipRect(rd, hadClip ? &prevClip : nullptr);
+    } else {
+        SDL_SetRenderTarget(rd, nullptr);
+        SDL_SetRenderDrawBlendMode(rd, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(rd, nullptr);
+        SDL_SetRenderScale(rd, 1.f, 1.f);
+        s.render();
+    }
 
     if (!s.open) { close(); return false; }
     return true;
@@ -2536,11 +2593,16 @@ bool stepAndDraw(SDL_Renderer* rd, float dt, int fw, int fh) {
 
 void resetAssets() {
     Session& s = sess();
-    if (!s.open) return;
+    g_examSound.releaseCachedWav();
+    s.fonts.destroy();
+    s.icons.destroy();
+    s.gfx.reset();
     fthb::invalidateGlyphCache();
     s.builtH = -1;
     s.builtS = -1.f;
+    s.builtVpBucket = -1;
     s.builtRd = nullptr;
+    s.laidW = s.laidH = s.laidStep = -1;
 }
 
 }  // namespace Embed

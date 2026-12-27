@@ -1,7 +1,9 @@
 #include "notebook_session.hpp"
+#include "app_prefs.hpp"
 #include "hindi_keymap.hpp"
 #include "keymap_heatmap.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 #include "typing_backend.hpp"
 #include "tts_utils.hpp"
 
@@ -94,34 +96,7 @@ bool init() { return g_lib != nullptr || FT_Init_FreeType(&g_lib) == 0; }
 void quit() { if (g_lib) { FT_Done_FreeType(g_lib); g_lib = nullptr; } }
 
 const Bytes& decodeFB64(int fbIdx) {
-    static Bytes cache[11];
-    static bool decoded[11] = {};
-    if (fbIdx < 0 || fbIdx >= 11) fbIdx = 0;
-    if (decoded[fbIdx]) return cache[fbIdx];
-    decoded[fbIdx] = true;
-
-    static int T[256];
-    static bool initTbl = false;
-    if (!initTbl) {
-        for (int& x : T) x = -1;
-        for (int i = 0; i < 64; ++i)
-            T[(unsigned char)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]] = i;
-        initTbl = true;
-    }
-    const char* s = LearnTypingFonts::FB64[fbIdx];
-    Bytes& out = cache[fbIdx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back((unsigned char)((val >> bits) & 0xFF));
-            bits -= 8;
-        }
-    }
-    return out;
+    return TTF_ScriptText::fb64Bytes(fbIdx);
 }
 
 std::shared_ptr<Bytes> loadFileBytes(const char* path) {
@@ -1011,7 +986,7 @@ void finishSession(const std::string& reason) {
     }
 }
 
-void newSession() {
+void newSession(bool rebuildFonts = true) {
     g_text.clear();
     g_statsDirty = true;
     g_statsElapsedSec = -1;
@@ -1025,7 +1000,8 @@ void newSession() {
     g_scrollY = g_maxScrollY = 0.f;
     g_scrollVel = 0.f;
     g_toastT = 0.f;
-    setFontSize(START_FS);
+    if (rebuildFonts) rebuildWordFonts(g_fs);
+    layoutText();
     if (USE_TEXT_INPUT) startTextInputPlain();
     else stopTextInputPlain();
 }
@@ -1054,8 +1030,21 @@ void checkTargetsAfterInput(bool endedWord) {
     }
 }
 
+static constexpr size_t kMaxNotebookTextBytes = 65536u;
+
+static size_t utf8SafePrefixLen(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s.size();
+    size_t cut = maxBytes;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
+    return cut;
+}
+
 void typeUtf8(const std::string& rawAdd) {
     if (g_finished || g_quitVisible || rawAdd.empty()) return;
+    if (g_text.size() >= kMaxNotebookTextBytes) {
+        showToast("Notebook limit reached (64 KB)");
+        return;
+    }
     std::string add = rawAdd;
     bool endedWord = false;
     if (g_cfg.language == "hi" && add.size() == 1 && (unsigned char)add[0] >= 32 && (unsigned char)add[0] < 127) {
@@ -1070,6 +1059,15 @@ void typeUtf8(const std::string& rawAdd) {
         }
     } else if (add == " " || add == "\n") {
         endedWord = true;
+    }
+
+    size_t room = kMaxNotebookTextBytes - g_text.size();
+    if (add.size() > room) {
+        add.resize(utf8SafePrefixLen(add, room));
+        if (add.empty()) {
+            showToast("Notebook limit reached (64 KB)");
+            return;
+        }
     }
 
     if (!g_started) {
@@ -1092,8 +1090,14 @@ void typeBackspace(bool wholeWord) {
     }
     if (g_text.empty()) return;
     if (wholeWord) {
-        while (!g_text.empty() && g_text.back() == ' ') TTS::Utils::popLastUtf8(g_text);
-        while (!g_text.empty() && g_text.back() != ' ' && g_text.back() != '\n') TTS::Utils::popLastUtf8(g_text);
+        while (!g_text.empty() && (g_text.back() == ' ' || g_text.back() == '\n' ||
+                                   g_text.back() == '\r' || g_text.back() == '\t')) {
+            TTS::Utils::popLastUtf8(g_text);
+        }
+        while (!g_text.empty() && g_text.back() != ' ' && g_text.back() != '\n' &&
+               g_text.back() != '\r' && g_text.back() != '\t') {
+            TTS::Utils::popLastUtf8(g_text);
+        }
     } else {
         TTS::Utils::popLastUtf8(g_text);
     }
@@ -1189,8 +1193,9 @@ void drawTyping() {
         SDL_RenderFillRect(g_rd, &mr);
     }
 
-    // Notebook horizontal rules aligned cleanly under each text row
-    for (int i = 0;; ++i) {
+    // Notebook horizontal rules aligned cleanly under each text row (start directly at first visible rule)
+    int firstRule = std::max(0, (int)std::floor((g_scrollY - padTop * 1.45f - g_fs * 1.15f) / lh));
+    for (int i = firstRule;; ++i) {
         float y = lineTop(i) + padTop * 0.45f + g_fs * 1.15f;
         if (y > vpBot) break;
         if (y < vpTop) continue;
@@ -1206,25 +1211,35 @@ void drawTyping() {
 
     // Current word highlight (when enabled) + crisp subtle bottom accent underline
     if (g_cfg.highlightRunning) {
-        for (const TokenBox& tb : g_tokens) {
-            if (!tb.isActiveWord) continue;
-            float ty = lineTop(tb.line);
+        bool seenActive = false;
+        for (auto it = g_tokens.rbegin(); it != g_tokens.rend(); ++it) {
+            if (!it->isActiveWord) {
+                if (seenActive) break;
+                continue;
+            }
+            seenActive = true;
+            float ty = lineTop(it->line);
             if (ty > vpBot || ty + lh < vpTop) continue;
-            float rxDp = (leftPx + tb.xPx) / S - 4.f;
-            float rwDp = tb.wPx / S + 8.f;
+            float rxDp = (leftPx + it->xPx) / S - 4.f;
+            float rwDp = it->wPx / S + 8.f;
             fillRound(rxDp, ty + 2.f, rwDp, lh - 4.f, 7.f, rgb(14, 165, 233, 42));
             fillRound(rxDp + 2.f, ty + lh - 5.f, std::max(4.f, rwDp - 4.f), 2.f, 1.f, rgb(14, 165, 233, 185));
         }
     }
 
-    // Render shaped words (English mono & Hindi Devanagari clusters cleanly on ruled baseline)
+    // Render shaped words (binary-search first visible line + early exit below viewport)
     fthb::Font* lf = g_slotFonts[F_WORD];
     fthb::Font* df = g_slotFonts[F_DEVA];
     int wordAsc = lf ? lf->asc : (df ? df->asc : (int)(g_fs * S * 0.78f));
     int wordH = lf ? fthb::height(lf) : (df ? fthb::height(df) : (int)(g_fs * S));
-    for (const TokenBox& tb : g_tokens) {
+    int firstVisLine = std::max(0, (int)std::floor((g_scrollY - padTop) / lh) - 1);
+    auto tokIt = std::lower_bound(g_tokens.begin(), g_tokens.end(), firstVisLine,
+                                  [](const TokenBox& tb, int ln) { return tb.line < ln; });
+    for (; tokIt != g_tokens.end(); ++tokIt) {
+        const TokenBox& tb = *tokIt;
         float ty = lineTop(tb.line);
-        if (ty > vpBot || ty + lh < vpTop) continue;
+        if (ty > vpBot) break;
+        if (ty + lh < vpTop) continue;
         float baselineY = std::round(ty * S + (lh * S - (float)wordH) * 0.5f + (float)wordAsc);
         fthb::drawShapedWord(g_rd, shapedWord(tb.text), std::round(leftPx + tb.xPx), baselineY, BLACK);
     }
@@ -1368,7 +1383,8 @@ void drawTyping() {
         float fW = std::max(50.f, uiWidthDp(F_BTN, "FINISH", 0.3f) + 14.f);
         float rawAct = cW + qW + fW + 2.f * g2;
         if (rawAct > remW) {
-            float scaleF = (remW - 2.f * g2) / std::max(1.f, cW + qW + fW);
+            float availBtns = std::max(60.f, remW - 2.f * g2);
+            float scaleF = std::max(0.5f, availBtns / std::max(1.f, cW + qW + fW));
             cW *= scaleF; qW *= scaleF; fW *= scaleF;
         }
         float fx = pad;
@@ -1380,7 +1396,7 @@ void drawTyping() {
         TB(F_FB, "+", fx + fontW - 6.f - btnW, ay, btnW, ah, rgb(226, 232, 240));
         addReg(fx + fontW - btnW - 8.f, ay - 4.f, btnW + 8.f, ah + 8.f, ID_FONT_INC);
 
-        float ax = pad + contentW - (cW + qW + fW + 2.f * g2);
+        float ax = std::max(fx + fontW + g2, pad + contentW - (cW + qW + fW + 2.f * g2));
         fillRound(ax, ay, cW, ah, 8.f, rgb(217, 119, 6));
         strokeRound(ax, ay, cW, ah, 8.f, 1.f, rgb(253, 224, 71, 70));
         TB(F_BTN, cLbl, ax, ay, cW, ah, WHITE, 0.3f);
@@ -1397,23 +1413,47 @@ void drawTyping() {
         addReg(ax, ay, fW, ah, ID_FINISH);
     } else {
         float pw[4], statsW = 0.f;
+        float statGap = 6.f;
         for (int i = 0; i < 4; ++i) {
             pw[i] = std::max(58.f, std::max(uiWidthDp(F_PV, pills[i].v), uiWidthDp(F_PL, pills[i].l, 0.6f)) + 18.f);
             statsW += pw[i];
         }
-        statsW += 3.f * 6.f;
+        statsW += 3.f * statGap;
         float btnW = std::max(18.f, uiWidthDp(F_FB, "+") + 8.f);
         float valW = std::max(24.f, uiWidthDp(F_FV, fsStr));
         float fontW = 8.f + btnW + 6.f + valW + 6.f + btnW + 8.f;
         auto bw = [](const char* s) { return uiWidthDp(F_BTN, s, 0.5f) + 22.f; };
-        float cW = bw("CLEAR ALL"), qW = bw("QUIT"), fW = bw("FINISH");
-        float actW = cW + 8.f + qW + 8.f + fW;
-        float gap = std::max(6.f, (contentW - statsW - fontW - actW) * 0.5f);
+        const char* cLbl = "CLEAR ALL";
+        float actGap = 8.f;
+        float cW = bw(cLbl), qW = bw("QUIT"), fW = bw("FINISH");
+        float actW = cW + actGap + qW + actGap + fW;
+        if (statsW + fontW + actW + 12.f > contentW) {
+            cLbl = "CLEAR";
+            cW = uiWidthDp(F_BTN, cLbl, 0.3f) + 14.f;
+            qW = uiWidthDp(F_BTN, "QUIT", 0.3f) + 14.f;
+            fW = uiWidthDp(F_BTN, "FINISH", 0.3f) + 14.f;
+            actGap = 5.f;
+            actW = cW + actGap + qW + actGap + fW;
+            statGap = 4.f;
+            statsW = 0.f;
+            for (int i = 0; i < 4; ++i) {
+                pw[i] = std::max(46.f, std::max(uiWidthDp(F_PV, pills[i].v), uiWidthDp(F_PL, pills[i].l, 0.4f)) + 10.f);
+                statsW += pw[i];
+            }
+            statsW += 3.f * statGap;
+            if (statsW + fontW + actW + 8.f > contentW) {
+                float availAct = std::max(120.f, contentW - statsW - fontW - 8.f - 2.f * actGap);
+                float sf = std::clamp(availAct / std::max(1.f, cW + qW + fW), 0.7f, 1.f);
+                cW *= sf; qW *= sf; fW *= sf;
+                actW = cW + actGap + qW + actGap + fW;
+            }
+        }
+        float gap = std::max(4.f, (contentW - statsW - fontW - actW) * 0.5f);
 
         float x = pad, pH = 40.f, pY = dashY + (dashH - pH) * 0.5f;
         for (int i = 0; i < 4; ++i) {
             drawPillStat(x, pY, pw[i], pH, pills[i].v, pills[i].l, pills[i].c, pills[i].frac);
-            x += pw[i] + 6.f;
+            x += pw[i] + statGap;
         }
         float fx = pad + statsW + gap, fh = 36.f, fy = dashY + (dashH - fh) * 0.5f;
         fillRound(fx, fy, fontW, fh, 18.f, rgb(255, 255, 255, 14));
@@ -1426,17 +1466,17 @@ void drawTyping() {
         TB(F_FB, "+", fx + 8.f + btnW + 6.f + valW + 6.f, fy, btnW, fh, rgb(226, 232, 240));
         addReg(fx + fontW - 10.f - btnW - 6.f, fy - 8.f, 10.f + btnW + 6.f, fh + 16.f, ID_FONT_INC);
 
-        float ax = pad + contentW - actW, ah = 34.f, ay = dashY + (dashH - ah) * 0.5f;
+        float ax = std::max(fx + fontW + 4.f, pad + contentW - actW), ah = 34.f, ay = dashY + (dashH - ah) * 0.5f;
         fillRound(ax, ay, cW, ah, 8.f, rgb(217, 119, 6));
         strokeRound(ax, ay, cW, ah, 8.f, 1.f, rgb(253, 224, 71, 70));
-        TB(F_BTN, "CLEAR ALL", ax, ay, cW, ah, WHITE, 0.5f);
+        TB(F_BTN, cLbl, ax, ay, cW, ah, WHITE, 0.5f);
         addReg(ax, ay, cW, ah, ID_CLEAR);
-        ax += cW + 8.f;
+        ax += cW + actGap;
         fillRound(ax, ay, qW, ah, 8.f, rgb(220, 38, 38));
         strokeRound(ax, ay, qW, ah, 8.f, 1.f, rgb(252, 165, 165, 70));
         TB(F_BTN, "QUIT", ax, ay, qW, ah, WHITE, 0.5f);
         addReg(ax, ay, qW, ah, ID_QUIT);
-        ax += qW + 8.f;
+        ax += qW + actGap;
         fillRound(ax, ay, fW, ah, 8.f, rgb(2, 132, 199));
         strokeRound(ax, ay, fW, ah, 8.f, 1.f, rgb(125, 211, 252, 85));
         TB(F_BTN, "FINISH", ax, ay, fW, ah, WHITE, 0.5f);
@@ -1575,8 +1615,18 @@ void drawResultPage() {
 
 void handleClick(int id) {
     switch (id) {
-        case ID_FONT_DEC:  if (!g_hasResult && !g_quitVisible) setFontSize(g_fs - 2); break;
-        case ID_FONT_INC:  if (!g_hasResult && !g_quitVisible) setFontSize(g_fs + 2); break;
+        case ID_FONT_DEC:
+            if (!g_hasResult && !g_quitVisible) {
+                setFontSize(g_fs - 2);
+                AppPrefs::update([](AppPrefs::State& p) { p.notebookFontSize = g_fs; });
+            }
+            break;
+        case ID_FONT_INC:
+            if (!g_hasResult && !g_quitVisible) {
+                setFontSize(g_fs + 2);
+                AppPrefs::update([](AppPrefs::State& p) { p.notebookFontSize = g_fs; });
+            }
+            break;
         case ID_CLEAR:     clearAll(); break;
         case ID_KB:
             // On-screen keyboard is intentionally blocked during typing sessions.
@@ -1592,11 +1642,15 @@ void handleClick(int id) {
     }
 }
 
-void syncSize(int fw, int fh) {
-    int nw = std::max(64, fw), nh = std::max(64, fh);
-    float newS = (nw < nh)
+float computeScale(int nw, int nh) {
+    return (nw < nh)
         ? std::clamp((float)nw / 390.f, 0.85f, 3.6f)
         : std::clamp(std::min((float)nw / 620.f, (float)nh / 385.f), 0.85f, 3.6f);
+}
+
+void syncSize(int fw, int fh) {
+    int nw = std::max(64, fw), nh = std::max(64, fh);
+    float newS = computeScale(nw, nh);
     bool dimChanged = (nw != g_winW || nh != g_winH);
     bool scaleChanged = (std::fabs(newS - g_wordCacheScale) > 0.01f || std::fabs(newS - S) > 0.01f);
     if (dimChanged || scaleChanged) {
@@ -1625,10 +1679,8 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg)
     g_realNow = (double)SDL_GetPerformanceCounter() / (double)freq + g_simBoost;
     g_winW = std::max(64, fw);
     g_winH = std::max(64, fh);
-    S = (g_winW < g_winH)
-        ? std::clamp((float)g_winW / 390.f, 0.72f, 3.0f)
-        : std::clamp(std::min((float)g_winW / 680.f, (float)g_winH / REF_H_DP), 0.72f, 3.0f);
-    g_fs = START_FS;
+    S = computeScale(g_winW, g_winH);
+    g_fs = std::clamp(AppPrefs::get().notebookFontSize, MIN_FS, MAX_FS);
     buildFonts(g_fs);
     g_open = true;
     g_seenFinger = false;
@@ -1637,7 +1689,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const Config& cfg)
     g_scrollVel = 0.f;
     g_downId = ID_NONE;
     for (float& v : g_pressV) v = 0.f;
-    newSession();
+    newSession(false);
 }
 
 void close() {
@@ -1645,6 +1697,10 @@ void close() {
     g_open = false;
     stopTextInputPlain();
     clearCaches();
+    g_text.clear();
+    g_tokens.clear();
+    g_regs.clear();
+    g_toast.clear();
     fthb::destroyHbBuf();
     fthb::quit();
 }
@@ -1731,7 +1787,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+        if (e.button.button == SDL_BUTTON_LEFT && !g_hasFinger && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
             g_downId = regAt(lx, ly);
             g_downX = lx; g_downY = ly; g_dragY = ly;
             g_dragging = false;
@@ -1741,7 +1797,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         }
         break;
     case SDL_EVENT_MOUSE_MOTION:
-        if ((!g_seenFinger || e.motion.which != SDL_TOUCH_MOUSEID) && g_tapSheet) {
+        if (!g_hasFinger && (!g_seenFinger || e.motion.which != SDL_TOUCH_MOUSEID) && g_tapSheet) {
             if (!g_dragging && std::hypot(lx - g_downX, ly - g_downY) > 8.f * S) g_dragging = true;
             if (g_dragging) {
                 float dy = (ly - g_dragY) / S;
@@ -1749,15 +1805,18 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                 g_autoScroll = false;
                 g_scrollY = std::clamp(g_scrollY - dy, 0.f, g_maxScrollY);
                 Uint64 ts = e.motion.timestamp;
-                float dts = g_lastMoveNs ? (float)(ts - g_lastMoveNs) / 1e9f : 0.f;
+                float dts = (g_lastMoveNs && ts > g_lastMoveNs) ? (float)(ts - g_lastMoveNs) / 1e9f : 0.f;
                 if (dts > 0.0005f) g_scrollVel = 0.5f * g_scrollVel + 0.5f * std::clamp(-dy / dts, -6000.f, 6000.f);
                 g_lastMoveNs = ts;
             }
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
-            if (g_dragging && SDL_GetTicksNS() - g_lastMoveNs > 80000000ULL) g_scrollVel = 0.f;
+        if (e.button.button == SDL_BUTTON_LEFT && !g_hasFinger && (!g_seenFinger || e.button.which != SDL_TOUCH_MOUSEID)) {
+            {
+                Uint64 now = SDL_GetTicksNS();
+                if (g_dragging && (!g_lastMoveNs || (now > g_lastMoveNs && now - g_lastMoveNs > 80000000ULL))) g_scrollVel = 0.f;
+            }
             if (!g_dragging) {
                 int id = regAt(lx, ly);
                 if (id != ID_NONE && id == g_downId) handleClick(id);
@@ -1791,7 +1850,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                 g_autoScroll = false;
                 g_scrollY = std::clamp(g_scrollY - dy, 0.f, g_maxScrollY);
                 Uint64 ts = e.tfinger.timestamp;
-                float dts = g_lastMoveNs ? (float)(ts - g_lastMoveNs) / 1e9f : 0.f;
+                float dts = (g_lastMoveNs && ts > g_lastMoveNs) ? (float)(ts - g_lastMoveNs) / 1e9f : 0.f;
                 if (dts > 0.0005f) g_scrollVel = 0.5f * g_scrollVel + 0.5f * std::clamp(-dy / dts, -6000.f, 6000.f);
                 g_lastMoveNs = ts;
             }
@@ -1802,8 +1861,12 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         g_seenFinger = true;
         if (!g_hasFinger || e.tfinger.fingerID != g_activeFinger) break;
         g_hasFinger = false;
-        if (e.type == SDL_EVENT_FINGER_CANCELED || (g_dragging && SDL_GetTicksNS() - g_lastMoveNs > 80000000ULL)) {
-            g_scrollVel = 0.f;
+        {
+            Uint64 now = SDL_GetTicksNS();
+            if (e.type == SDL_EVENT_FINGER_CANCELED ||
+                (g_dragging && (!g_lastMoveNs || (now > g_lastMoveNs && now - g_lastMoveNs > 80000000ULL)))) {
+                g_scrollVel = 0.f;
+            }
         }
         if (e.type == SDL_EVENT_FINGER_UP && !g_dragging) {
             int id = regAt(lx, ly);
@@ -1880,8 +1943,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 }
 
 void resetAssets() {
-    if (!g_open) return;
-    buildFonts(g_fs);
+    clearCaches();
+    if (g_open && g_rd) {
+        buildFonts(g_fs);
+        layoutText();
+    }
 }
 
 }  // namespace Embed

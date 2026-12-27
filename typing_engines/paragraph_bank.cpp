@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <sstream>
+#include <iterator>
 #include <unordered_map>
 
 namespace ParagraphBank {
@@ -202,14 +204,32 @@ bool skipJsonValue(const char*& p, const char* end) {
     return true;
 }
 
+std::string sanitizeAttemptId(const std::string& id) {
+    std::string out = id;
+    for (char& ch : out) {
+        if (ch == '=' || ch == '\n' || ch == '\r' || ch == '\t') ch = '_';
+    }
+    return out;
+}
+
 bool parseJsonInt(const char*& p, const char* end, int& out) {
     skipWs(p, end);
     if (p >= end) return false;
+    errno = 0;
     char* next = nullptr;
     long v = std::strtol(p, &next, 10);
     if (next == p) return false;
+    if (next > end) return false;
     p = next;
-    out = (int)v;
+    if (errno == ERANGE) {
+        out = (v == LONG_MIN) ? INT_MIN : INT_MAX;
+    } else if (v < INT_MIN) {
+        out = INT_MIN;
+    } else if (v > INT_MAX) {
+        out = INT_MAX;
+    } else {
+        out = (int)v;
+    }
     return true;
 }
 
@@ -248,11 +268,23 @@ std::vector<ParagraphItem> loadFromFile(const char* filename) {
     std::string path = findJsonPath(filename);
     if (path.empty()) return items;
 
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.good()) return items;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::string raw = ss.str();
+    std::streamsize sz = f.tellg();
+    std::string raw;
+    if (sz > 0) {
+        raw.resize((size_t)sz);
+        f.seekg(0, std::ios::beg);
+        if (!f.read(&raw[0], sz)) {
+            std::streamsize got = f.gcount();
+            if (got <= 0) return items;
+            raw.resize((size_t)got);
+        }
+    } else {
+        f.seekg(0, std::ios::beg);
+        raw.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    if (raw.empty()) return items;
 
     const char* p = raw.data();
     const char* end = p + raw.size();
@@ -282,22 +314,22 @@ std::vector<ParagraphItem> loadFromFile(const char* filename) {
             skipWs(p, end);
 
             if (key == "id") {
-                parseJsonString(p, end, item.id);
+                if (!parseJsonString(p, end, item.id)) skipJsonValue(p, end);
             } else if (key == "category") {
-                parseJsonString(p, end, item.category);
+                if (!parseJsonString(p, end, item.category)) skipJsonValue(p, end);
             } else if (key == "topic") {
-                parseJsonString(p, end, item.topic);
+                if (!parseJsonString(p, end, item.topic)) skipJsonValue(p, end);
             } else if (key == "preview") {
-                parseJsonString(p, end, item.preview);
+                if (!parseJsonString(p, end, item.preview)) skipJsonValue(p, end);
             } else if (key == "text") {
-                parseJsonString(p, end, item.text);
+                if (!parseJsonString(p, end, item.text)) skipJsonValue(p, end);
             } else if (key == "keystrokes") {
-                parseJsonInt(p, end, item.keystrokes);
+                if (!parseJsonInt(p, end, item.keystrokes)) skipJsonValue(p, end);
             } else if (key == "words") {
-                parseJsonInt(p, end, item.words);
+                if (!parseJsonInt(p, end, item.words)) skipJsonValue(p, end);
             } else if (key == "order") {
-                parseJsonInt(p, end, item.order);
-                hasOrder = true;
+                if (parseJsonInt(p, end, item.order)) hasOrder = true;
+                else skipJsonValue(p, end);
             } else {
                 skipJsonValue(p, end);
             }
@@ -306,7 +338,7 @@ std::vector<ParagraphItem> loadFromFile(const char* filename) {
         if (!item.id.empty() && !item.text.empty()) {
             if (item.preview.empty()) item.preview = sanitizeInlinePreview(item.text);
             if (!hasOrder) item.order = (int)items.size() + 1;
-            auto it = gAttempts.find(item.id);
+            auto it = gAttempts.find(sanitizeAttemptId(item.id));
             item.attempts = (it != gAttempts.end()) ? it->second : 0;
             items.push_back(std::move(item));
         }
@@ -365,20 +397,22 @@ const ParagraphItem* findById(const std::string& language, const std::string& di
 
 int attemptsFor(const std::string& id) {
     ensureAttemptsLoaded();
-    auto it = gAttempts.find(id);
+    auto it = gAttempts.find(sanitizeAttemptId(id));
     return (it != gAttempts.end()) ? it->second : 0;
 }
 
 void recordAttempt(const std::string& id) {
     if (id.empty()) return;
+    std::string key = sanitizeAttemptId(id);
+    if (key.empty()) return;
     ensureAttemptsLoaded();
-    int v = ++gAttempts[id];
+    int v = ++gAttempts[key];
     saveAttempts();
     BankCache& c = bankCache();
     for (int i = 0; i < 4; ++i) {
         if (!c.loaded[i]) continue;
         for (auto& it : c.list[i]) {
-            if (it.id == id) { it.attempts = v; break; }
+            if (it.id == id || sanitizeAttemptId(it.id) == key) { it.attempts = v; break; }
         }
     }
 }

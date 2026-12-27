@@ -139,9 +139,11 @@ int KeyStats::errPct() const {
 }
 
 int KeyStats::wpm() const {
-    if (hits == 0 || timeSec <= 0.05) return 0;
+    if (hits == 0 || !std::isfinite(timeSec) || timeSec <= 0.05) return 0;
     double ok = (hits > errors) ? (double)(hits - errors) : 0.0;
-    return std::clamp((int)std::lround((ok / 5.0) / (timeSec / 60.0)), 0, 260);
+    double val = (ok / 5.0) / (timeSec / 60.0);
+    if (!std::isfinite(val)) return 0;
+    return std::clamp((int)std::lround(std::clamp(val, 0.0, 260.0)), 0, 260);
 }
 
 void KeyGrid::initForLayout(int lang, int shift) {
@@ -320,6 +322,8 @@ void loadPersistent() {
         if (std::sscanf(line.c_str(), "%d %d %d %d %llu %llu %lf", &l, &s, &r, &c, &hits, &errs, &ts) == 7) {
             if (l >= 0 && l < 2 && s >= 0 && s < 2 && r >= 0 && r < NUM_ROWS &&
                 c >= 0 && c < (int)g_persistent[l][s].rows[r].size()) {
+                if (!std::isfinite(ts) || ts < 0.0 || ts >= 1e9) ts = 0.0;
+                errs = std::min(errs, hits);
                 g_persistent[l][s].rows[r][(size_t)c] = KeyStats{(uint64_t)hits, (uint64_t)errs, ts};
             }
         }
@@ -397,7 +401,9 @@ void recordLearnKeyStats(bool hindi,
     int l = hindi ? 1 : 0;
     int totalHits = 0;
     for (const auto& kv : keyUse) totalHits += std::max(0, kv.second);
-    double perHitTime = (totalHits > 0 && elapsedSec > 0.1) ? std::clamp(elapsedSec / totalHits, 0.08, 2.5) : 0.35;
+    double perHitTime = (totalHits > 0 && std::isfinite(elapsedSec) && elapsedSec > 0.1)
+                            ? std::clamp(elapsedSec / totalHits, 0.08, 2.5)
+                            : 0.35;
 
     for (const auto& kv : keyUse) {
         int u = kv.second;
@@ -406,17 +412,23 @@ void recordLearnKeyStats(bool hindi,
         int e = (ie != keyErr.end()) ? std::clamp(ie->second, 0, u) : 0;
         int r = -1, c = -1;
         if (lowerStr(kv.first) == "shift") {
-            KeyStats& dst = g_persistent[l][1].rows[3][0];
-            dst.hits += (uint64_t)u;
-            dst.errors += (uint64_t)e;
-            dst.timeSec += (double)u * perHitTime;
+            if (!g_persistent[l][1].rows[3].empty()) {
+                KeyStats& dst = g_persistent[l][1].rows[3][0];
+                dst.hits += (uint64_t)u;
+                dst.errors += (uint64_t)e;
+                dst.timeSec += (double)u * perHitTime;
+            }
             continue;
         }
-        if (locateBaseAscii(kv.first, false, r, c)) {
-            KeyStats& dst = g_persistent[l][0].rows[r][(size_t)c];
-            dst.hits    += (uint64_t)u;
-            dst.errors  += (uint64_t)e;
-            dst.timeSec += (double)u * perHitTime;
+        HindiKeymap::KeyInfo ki = HindiKeymap::englishKeyInfo(kv.first);
+        int shIdx = ki.shiftNeeded ? 1 : 0;
+        if (locateBaseAscii(ki.baseKey, ki.shiftNeeded, r, c)) {
+            if (r >= 0 && r < NUM_ROWS && c >= 0 && c < (int)g_persistent[l][shIdx].rows[r].size()) {
+                KeyStats& dst = g_persistent[l][shIdx].rows[r][(size_t)c];
+                dst.hits    += (uint64_t)u;
+                dst.errors  += (uint64_t)e;
+                dst.timeSec += (double)u * perHitTime;
+            }
         }
     }
     savePersistent();

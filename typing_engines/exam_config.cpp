@@ -1,4 +1,5 @@
 #include "exam_config.hpp"
+#include "app_prefs.hpp"
 #include "ar_typing_bank.hpp"
 #include "exam_logos.hpp"
 #include "learn_fonts.hpp"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <list>
 #include <map>
 #include <optional>
 #include <regex>
@@ -89,14 +91,14 @@ struct R4 {
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 float fringeW() { return 1.0f / std::max(0.75f, g_dens); }
 
-std::vector<SDL_FPoint> perim(float x, float y, float w, float h, R4 r) {
+void perimInto(float x, float y, float w, float h, R4 r, std::vector<SDL_FPoint>& p) {
     float m = std::max(0.f, std::min(w, h) * 0.5f);
     r.tl = clampf(r.tl, 0.f, m);
     r.tr = clampf(r.tr, 0.f, m);
     r.br = clampf(r.br, 0.f, m);
     r.bl = clampf(r.bl, 0.f, m);
     const int SEG = 10;
-    std::vector<SDL_FPoint> p;
+    p.clear();
     p.reserve(4 * (SEG + 1));
     auto arc = [&](float cx, float cy, float rad, float a0) {
         for (int i = 0; i <= SEG; i++) {
@@ -108,7 +110,6 @@ std::vector<SDL_FPoint> perim(float x, float y, float w, float h, R4 r) {
     arc(x + w - r.tr, y + r.tr,     r.tr, 270.f);
     arc(x + w - r.br, y + h - r.br, r.br, 0.f);
     arc(x + r.bl,     y + h - r.bl, r.bl, 90.f);
-    return p;
 }
 
 float polyArea(const std::vector<SDL_FPoint>& p) {
@@ -120,10 +121,10 @@ float polyArea(const std::vector<SDL_FPoint>& p) {
     return (float)(a * 0.5);
 }
 
-std::vector<SDL_FPoint> offsetPoly(const std::vector<SDL_FPoint>& p, float d) {
+void offsetPolyInto(const std::vector<SDL_FPoint>& p, float d, std::vector<SDL_FPoint>& o) {
     int n = (int)p.size();
     float sgn = polyArea(p) >= 0 ? 1.f : -1.f;
-    std::vector<SDL_FPoint> o(n);
+    o.resize(n);
     auto dist = [&](int a, int b) { return std::hypot(p[a].x - p[b].x, p[a].y - p[b].y); };
     for (int i = 0; i < n; i++) {
         int a = i, b = i;
@@ -137,7 +138,6 @@ std::vector<SDL_FPoint> offsetPoly(const std::vector<SDL_FPoint>& p, float d) {
         if (l > 1e-6f) { nx /= l; ny /= l; }
         o[i] = {p[i].x + sgn * nx * d, p[i].y + sgn * ny * d};
     }
-    return o;
 }
 
 void emit(std::vector<SDL_Vertex>& v, std::vector<int>& idx) {
@@ -153,12 +153,13 @@ void fillPolyFn(const std::vector<SDL_FPoint>& p, const ColorFn& cf, bool aa = t
     cen.x /= n; cen.y /= n;
     static std::vector<SDL_Vertex> v;
     static std::vector<int> idx;
+    static std::vector<SDL_FPoint> o;
     v.clear(); idx.clear();
     v.push_back({cen, fc(cf(cen.x, cen.y)), {0, 0}});
     for (auto& q : p) v.push_back({q, fc(cf(q.x, q.y)), {0, 0}});
     for (int i = 0; i < n; i++) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % n); }
     if (aa) {
-        auto o = offsetPoly(p, fringeW());
+        offsetPolyInto(p, fringeW(), o);
         for (int i = 0; i < n; i++) {
             SDL_Color c = cf(p[i].x, p[i].y);
             c.a = 0;
@@ -178,11 +179,15 @@ void fillPoly(const std::vector<SDL_FPoint>& p, SDL_Color c) {
 }
 void fillRRect(float x, float y, float w, float h, R4 r, SDL_Color c) {
     if (c.a == 0 || w <= 0.f || h <= 0.f) return;
-    fillPoly(perim(x, y, w, h, r), c);
+    static std::vector<SDL_FPoint> p;
+    perimInto(x, y, w, h, r, p);
+    fillPoly(p, c);
 }
 void fillRRectG(float x, float y, float w, float h, R4 r, const ColorFn& cf) {
     if (w <= 0.f || h <= 0.f) return;
-    fillPolyFn(perim(x, y, w, h, r), cf);
+    static std::vector<SDL_FPoint> p;
+    perimInto(x, y, w, h, r, p);
+    fillPolyFn(p, cf);
 }
 
 void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
@@ -202,14 +207,17 @@ void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, S
 
 void ringRRect(float x, float y, float w, float h, R4 r, float bw, SDL_Color c) {
     if (c.a == 0 || w <= 2.f * bw || h <= 2.f * bw) return;
-    auto o = perim(x, y, w, h, r);
+    static std::vector<SDL_FPoint> o, in, tmp;
+    perimInto(x, y, w, h, r, o);
     R4 ri(std::max(0.f, r.tl - bw), std::max(0.f, r.tr - bw), std::max(0.f, r.br - bw), std::max(0.f, r.bl - bw));
-    auto in = perim(x + bw, y + bw, w - 2.f * bw, h - 2.f * bw, ri);
+    perimInto(x + bw, y + bw, w - 2.f * bw, h - 2.f * bw, ri, in);
     SDL_Color c0 = c;
     c0.a = 0;
     strip(o, in, c, c);
-    strip(o, offsetPoly(o, fringeW()), c, c0);
-    strip(in, offsetPoly(in, -fringeW()), c, c0);
+    offsetPolyInto(o, fringeW(), tmp);
+    strip(o, tmp, c, c0);
+    offsetPolyInto(in, -fringeW(), tmp);
+    strip(in, tmp, c, c0);
 }
 
 void fillRect(float x, float y, float w, float h, SDL_Color c) {
@@ -231,22 +239,25 @@ void fillRectG(float x, float y, float w, float h, const ColorFn& cf) {
 // Hollow outer drop-shadow halo along rounded card perimeter (no full-rect/interior fill!)
 void softShadow(float x, float y, float w, float h, R4 r, float blur, float alpha, float dy) {
     if (alpha <= 0.002f || w <= 0.f || h <= 0.f) return;
-    auto pIn = perim(x, y + dy, w, h, r);
-    auto p0  = offsetPoly(pIn, 0.25f * blur);
-    auto p1  = offsetPoly(pIn, 0.58f * blur);
-    auto p2  = offsetPoly(pIn, blur);
+    static std::vector<SDL_FPoint> pIn, pM, p0, p1, p2;
+    perimInto(x, y + dy, w, h, r, pIn);
+    offsetPolyInto(pIn, -0.35f, pM);
+    offsetPolyInto(pIn, 0.25f * blur, p0);
+    offsetPolyInto(pIn, 0.58f * blur, p1);
+    offsetPolyInto(pIn, blur, p2);
     SDL_Color cZero = rgba(10, 14, 24, 0.f);
     SDL_Color c0    = rgba(10, 14, 24, alpha * 0.85f);
     SDL_Color c1    = rgba(10, 14, 24, alpha * 0.35f);
-    strip(offsetPoly(pIn, -0.35f), p0, cZero, c0);
+    strip(pM, p0, cZero, c0);
     strip(p0, p1, c0, c1);
     strip(p1, p2, c1, cZero);
 }
 
 void radialGlow(float cx, float cy, float r, SDL_Color c) {
     const int N = 40;
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
+    static std::vector<SDL_Vertex> v;
+    static std::vector<int> idx;
+    v.clear(); idx.clear();
     v.reserve(N + 1);
     idx.reserve(N * 3);
     SDL_Color e = c;
@@ -410,19 +421,65 @@ void drawIcon(int k, float x, float y, float s) {
 // -----------------------------------------------------------------------------
 // Crisp Bundled Inter Text Cache (LearnTypingFonts::FB64)
 // -----------------------------------------------------------------------------
-struct Tex { SDL_Texture* t = nullptr; float w = 0, h = 0; uint64_t used = 0; };
+struct Tex {
+    SDL_Texture* t = nullptr;
+    float w = 0, h = 0;
+    size_t bytes = 0;
+    std::list<std::string>::iterator lruIt;
+};
+
+struct WEntry {
+    float w = 0.f;
+    std::list<std::string>::iterator lruIt;
+};
+
+struct FontEntry {
+    TTF_Font* f = nullptr;
+    std::list<int>::iterator lruIt;
+};
+
+struct ToggleWrapCache {
+    float gw = -1.f;
+    float dens = -1.f;
+    std::string label;
+    std::string sub;
+    std::vector<std::string> lLines;
+    std::vector<std::string> sLines;
+    float lh = 0.f;
+    float sh = 0.f;
+};
+
+void appendIntKey(std::string& out, int v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "%d", v);
+    if (n > 0) out.append(buf, (size_t)n);
+}
+
+void popLastUtf8(std::string& t) {
+    while (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0x80) t.pop_back();
+    if (!t.empty()) t.pop_back();
+}
 
 enum Wt { WT_REG = 0, WT_MED = 1, WT_SEMI = 2, WT_BOLD = 3 };
 
 struct FontStore {
-    bool decoded[4] = {};
-    std::vector<unsigned char> bytes[4];
-    std::map<int, TTF_Font*> fonts;
-    std::map<int, TTF_Font*> devaFonts;
+    std::unordered_map<int, FontEntry> fonts;
+    std::list<int> fontLru;
+    std::unordered_map<int, FontEntry> devaFonts;
+    std::list<int> devaFontLru;
     std::unordered_map<std::string, Tex> texCache;
-    std::unordered_map<std::string, float> wCache;
+    std::list<std::string> texLru;
+    size_t texBytes = 0;
+    std::unordered_map<std::string, WEntry> wCache;
+    std::list<std::string> wLru;
+    std::unordered_map<std::string, ToggleWrapCache> toggleCache;
     uint64_t frame = 1;
     SDL_Renderer* boundRen = nullptr;
+    static constexpr size_t kMaxFonts = 96;
+    static constexpr size_t kMaxDevaFonts = 48;
+    static constexpr size_t kMaxWCache = 2048;
+    static constexpr size_t kMaxTexCache = 1200;
+    static constexpr size_t kMaxTexBytes = 16u * 1024u * 1024u;
 };
 
 FontStore& fstore() {
@@ -431,48 +488,35 @@ FontStore& fstore() {
 }
 
 const std::vector<unsigned char>& fontBytes(int idx) {
+    return TTF_ScriptText::fb64Bytes(idx);
+}
+
+void trimTexCacheOnly() {
     FontStore& st = fstore();
-    if (st.decoded[idx]) return st.bytes[idx];
-    st.decoded[idx] = true;
-    static int T[256];
-    static bool tblInit = false;
-    if (!tblInit) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        tblInit = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    std::vector<unsigned char>& out = st.bytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back((unsigned char)((val >> bits) & 0xFF));
-            bits -= 8;
-        }
-    }
-    return out;
+    for (auto& kv : st.texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
+    st.texCache.clear();
+    st.texLru.clear();
+    st.texBytes = 0;
 }
 
 void clearTextCaches() {
     FontStore& st = fstore();
-    for (auto& kv : st.texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
-    st.texCache.clear();
+    trimTexCacheOnly();
     st.wCache.clear();
+    st.wLru.clear();
+    st.toggleCache.clear();
 }
 
 void dropAllAssets() {
     clearTextCaches();
     ExamLogos::clearCache();
     FontStore& st = fstore();
-    for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
+    for (auto& kv : st.fonts) if (kv.second.f) TTF_CloseFont(kv.second.f);
     st.fonts.clear();
-    for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
+    st.fontLru.clear();
+    for (auto& kv : st.devaFonts) if (kv.second.f) TTF_CloseFont(kv.second.f);
     st.devaFonts.clear();
+    st.devaFontLru.clear();
     st.boundRen = nullptr;
 }
 
@@ -482,11 +526,18 @@ TTF_Font* fontWt(float sz, int wt) {
     int key = px * 8 + wt;
     FontStore& st = fstore();
     auto it = st.fonts.find(key);
-    if (it != st.fonts.end()) return it->second;
-    if (st.fonts.size() > 96) {
-        clearTextCaches();
-        for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
-        st.fonts.clear();
+    if (it != st.fonts.end()) {
+        st.fontLru.splice(st.fontLru.begin(), st.fontLru, it->second.lruIt);
+        return it->second.f;
+    }
+    while (st.fonts.size() >= FontStore::kMaxFonts && !st.fontLru.empty()) {
+        int oldKey = st.fontLru.back();
+        st.fontLru.pop_back();
+        auto oit = st.fonts.find(oldKey);
+        if (oit != st.fonts.end()) {
+            if (oit->second.f) TTF_CloseFont(oit->second.f);
+            st.fonts.erase(oit);
+        }
     }
 
     TTF_Font* f = nullptr;
@@ -502,7 +553,8 @@ TTF_Font* fontWt(float sz, int wt) {
         if (!f) f = TTF_OpenFont("/system/fonts/DroidSans.ttf", (float)px);
     }
     if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
-    st.fonts[key] = f;
+    st.fontLru.push_front(key);
+    st.fonts.emplace(key, FontEntry{f, st.fontLru.begin()});
     return f;
 }
 
@@ -512,14 +564,22 @@ TTF_Font* devaFontWt(float sz, int wt) {
     int key = px * 2 + (bold ? 1 : 0);
     FontStore& st = fstore();
     auto it = st.devaFonts.find(key);
-    if (it != st.devaFonts.end()) return it->second;
-    if (st.devaFonts.size() > 48) {
-        clearTextCaches();
-        for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
-        st.devaFonts.clear();
+    if (it != st.devaFonts.end()) {
+        st.devaFontLru.splice(st.devaFontLru.begin(), st.devaFontLru, it->second.lruIt);
+        return it->second.f;
+    }
+    while (st.devaFonts.size() >= FontStore::kMaxDevaFonts && !st.devaFontLru.empty()) {
+        int oldKey = st.devaFontLru.back();
+        st.devaFontLru.pop_back();
+        auto oit = st.devaFonts.find(oldKey);
+        if (oit != st.devaFonts.end()) {
+            if (oit->second.f) TTF_CloseFont(oit->second.f);
+            st.devaFonts.erase(oit);
+        }
     }
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
-    st.devaFonts[key] = df;
+    st.devaFontLru.push_front(key);
+    st.devaFonts.emplace(key, FontEntry{df, st.devaFontLru.begin()});
     return df;
 }
 
@@ -532,19 +592,32 @@ float textW(const std::string& s, float sz, int wt = WT_REG, float ls = 0.f) {
     if (s.empty()) return 0.f;
     FontStore& st = fstore();
     int px = std::max(8, (int)std::lround(sz * g_dens));
-    std::string wk = std::to_string(px) + ":" + std::to_string(wt) + ":" + s;
+    thread_local std::string wk;
+    wk.clear();
+    wk.reserve(s.size() + 20);
+    appendIntKey(wk, px);
+    wk.push_back(':');
+    appendIntKey(wk, wt);
+    wk.push_back(':');
+    wk.append(s);
     auto wit = st.wCache.find(wk);
     float out = 0.f;
     if (wit != st.wCache.end()) {
-        out = wit->second / g_dens;
+        st.wLru.splice(st.wLru.begin(), st.wLru, wit->second.lruIt);
+        out = wit->second.w / g_dens;
     } else {
-        if (st.wCache.size() > 2048) st.wCache.clear();
+        while (st.wCache.size() >= FontStore::kMaxWCache && !st.wLru.empty()) {
+            st.wCache.erase(st.wLru.back());
+            st.wLru.pop_back();
+        }
         TTF_Font* f = fontWt(sz, wt);
         TTF_Font* df = devaFontWt(sz, wt);
         if (!f && !df) return s.size() * sz * 0.5f;
         int w = 0, h = 0;
         TTF_ScriptText::measureString(f, df, s.c_str(), s.size(), &w, &h);
-        st.wCache.emplace(std::move(wk), (float)w);
+        std::string storedKey = wk;
+        st.wLru.push_front(storedKey);
+        st.wCache.emplace(std::move(storedKey), WEntry{(float)w, st.wLru.begin()});
         out = (float)w / g_dens;
     }
     if (ls > 0.f && s.size() > 1) {
@@ -556,29 +629,30 @@ float textW(const std::string& s, float sz, int wt = WT_REG, float ls = 0.f) {
 }
 
 Tex makeTex(const std::string& s, float sz, int wt) {
+    Tex tx;
+    if (s.empty() || !g_ren) return tx;
     FontStore& st = fstore();
     if (st.boundRen != g_ren) {
         clearTextCaches();
         st.boundRen = g_ren;
     }
-    if (st.texCache.size() > 1200) {
-        for (auto it = st.texCache.begin(); it != st.texCache.end(); ) {
-            if (it->second.used + 180 < st.frame) {
-                if (it->second.t) SDL_DestroyTexture(it->second.t);
-                it = st.texCache.erase(it);
-            } else ++it;
-        }
-        if (st.texCache.size() > 1500) clearTextCaches();
-    }
     int px = std::max(8, (int)std::lround(sz * g_dens));
-    std::string k = std::to_string(px) + ":" + std::to_string(wt) + ":" + s;
+    thread_local std::string k;
+    k.clear();
+    k.reserve(s.size() + 20);
+    appendIntKey(k, px);
+    k.push_back(':');
+    appendIntKey(k, wt);
+    k.push_back(':');
+    k.append(s);
     auto it = st.texCache.find(k);
-    if (it != st.texCache.end()) { it->second.used = st.frame; return it->second; }
-    Tex tx;
-    tx.used = st.frame;
+    if (it != st.texCache.end()) {
+        st.texLru.splice(st.texLru.begin(), st.texLru, it->second.lruIt);
+        return it->second;
+    }
     TTF_Font* f = fontWt(sz, wt);
     TTF_Font* df = devaFontWt(sz, wt);
-    if ((f || df) && !s.empty() && g_ren) {
+    if (f || df) {
         SDL_Surface* sf = TTF_ScriptText::renderStringBlended(f, df, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
         if (sf) {
             tx.t = SDL_CreateTextureFromSurface(g_ren, sf);
@@ -587,11 +661,29 @@ Tex makeTex(const std::string& s, float sz, int wt) {
                 SDL_SetTextureScaleMode(tx.t, SDL_SCALEMODE_NEAREST);
                 tx.w = (float)sf->w / g_dens;
                 tx.h = (float)sf->h / g_dens;
+                tx.bytes = (size_t)std::max(0, sf->w) * (size_t)std::max(0, sf->h) * 4u;
             }
             SDL_DestroySurface(sf);
         }
     }
-    st.texCache[k] = tx;
+    if (!tx.t) return tx;
+    while ((st.texCache.size() >= FontStore::kMaxTexCache ||
+            (tx.bytes > 0 && st.texBytes + tx.bytes > FontStore::kMaxTexBytes)) &&
+           !st.texLru.empty()) {
+        const std::string& oldKey = st.texLru.back();
+        auto oit = st.texCache.find(oldKey);
+        if (oit != st.texCache.end()) {
+            if (oit->second.t) SDL_DestroyTexture(oit->second.t);
+            st.texBytes = (st.texBytes > oit->second.bytes) ? (st.texBytes - oit->second.bytes) : 0;
+            st.texCache.erase(oit);
+        }
+        st.texLru.pop_back();
+    }
+    std::string storedKey = k;
+    st.texLru.push_front(storedKey);
+    tx.lruIt = st.texLru.begin();
+    st.texBytes += tx.bytes;
+    st.texCache.emplace(std::move(storedKey), tx);
     return tx;
 }
 
@@ -614,31 +706,66 @@ void drawTextSp(const std::string& s, float x, float y, float sz, SDL_Color c, b
     drawTextWt(s, x, y, sz, c, bold ? WT_SEMI : WT_REG);
 }
 
-float textWrapped(const std::string& s, float x, float y, float sz, SDL_Color c, float maxW,
-                  float lh, int maxLines, int wt, bool draw) {
-    std::vector<std::string> lines;
-    std::string cur;
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t j = s.find(' ', i);
-        if (j == std::string::npos) j = s.size();
-        std::string w = s.substr(i, j - i);
-        std::string cand = cur.empty() ? w : (cur + " " + w);
-        if (!cur.empty() && textW(cand, sz, wt) > maxW) {
-            lines.push_back(cur);
-            cur = w;
-        } else {
-            cur = cand;
+void wrapTextLines(const std::string& s, float sz, float maxW, int maxLines, int wt, std::vector<std::string>& lines) {
+    lines.clear();
+    size_t pos = 0;
+    while (true) {
+        size_t nl = s.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? s.size() : nl;
+        std::string cur;
+        bool anyWord = false;
+        size_t i = pos;
+        while (i < end) {
+            while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) ++i;
+            if (i >= end) break;
+            size_t j = i;
+            while (j < end && s[j] != ' ' && s[j] != '\t' && s[j] != '\r') ++j;
+            anyWord = true;
+            std::string w = s.substr(i, j - i);
+            std::string cand = cur.empty() ? w : (cur + " " + w);
+            if (textW(cand, sz, wt) <= maxW) {
+                cur = std::move(cand);
+            } else {
+                if (!cur.empty()) { lines.push_back(std::move(cur)); cur.clear(); }
+                if (textW(w, sz, wt) <= maxW) {
+                    cur = std::move(w);
+                } else {
+                    std::string chunk;
+                    for (size_t k = 0; k < w.size();) {
+                        unsigned char uc = (unsigned char)w[k];
+                        size_t cl = (uc < 0x80) ? 1 : ((uc & 0xE0) == 0xC0) ? 2 : ((uc & 0xF0) == 0xE0) ? 3 : 4;
+                        if (k + cl > w.size()) cl = w.size() - k;
+                        std::string piece = w.substr(k, cl);
+                        if (!chunk.empty() && textW(chunk + piece, sz, wt) > maxW) {
+                            lines.push_back(std::move(chunk));
+                            chunk.clear();
+                        }
+                        chunk += piece;
+                        k += cl;
+                    }
+                    cur = std::move(chunk);
+                }
+            }
+            i = j;
         }
-        i = (j == s.size()) ? j : j + 1;
+        if (!cur.empty()) lines.push_back(std::move(cur));
+        else if (!anyWord && nl != std::string::npos) lines.push_back("");
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
     }
-    if (!cur.empty()) lines.push_back(cur);
-    if ((int)lines.size() > maxLines) {
+    if ((int)lines.size() > maxLines && maxLines > 0) {
         lines.resize(maxLines);
         std::string& L = lines.back();
-        while (!L.empty() && textW(L + "...", sz, wt) > maxW) L.pop_back();
+        while (!L.empty() && textW(L + "...", sz, wt) > maxW) popLastUtf8(L);
+        while (!L.empty() && L.back() == ' ') L.pop_back();
         L += "...";
     }
+}
+
+float textWrapped(const std::string& s, float x, float y, float sz, SDL_Color c, float maxW,
+                  float lh, int maxLines, int wt, bool draw) {
+    static std::vector<std::string> lines;
+    wrapTextLines(s, sz, maxW, maxLines, wt, lines);
     if (draw) {
         float th = textH(sz, wt >= WT_SEMI);
         for (size_t k = 0; k < lines.size(); k++) {
@@ -653,7 +780,7 @@ float textWrapped(const std::string& s, float x, float y, float sz, SDL_Color c,
 // -----------------------------------------------------------------------------
 float g_mx = -1e5f, g_my = -1e5f, g_downX = 0.f, g_downY = 0.f, g_clickX = 0.f, g_clickY = 0.f;
 bool  g_mouseDown = false, g_dragging = false, g_click = false, g_seenFinger = false;
-float g_dragDY = 0.f, g_scrollVel = 0.f, g_scrollActivity = 0.f;
+float g_dragDY = 0.f, g_scrollVel = 0.f, g_scrollActivity = 0.f, g_prevScroll = 0.f;
 bool  g_inActive = true;
 float g_inTop = 0.f, g_inBot = 1e6f;
 
@@ -1819,6 +1946,7 @@ struct InternalState {
 
 ExamConfig::State g_pubState;
 const std::vector<int> TIME_OPTIONS = {2, 5, 10, 15, 20, 25, 30, 60};
+bool g_suppressPrefsSave = false;
 
 void syncPublicAndParagraph() {
     ensureExamData();
@@ -1851,14 +1979,34 @@ void syncPublicAndParagraph() {
     g_pubState.keystrokeTarget = ks.value_or(0);
     g_pubState.speedNote = df.speed;
     g_pubState.backspaceNote = df.backspace;
+    const int nTiers = (int)sub.score.tiers.size();
+    st.category = nTiers > 0 ? std::clamp(st.category, 0, nTiers - 1) : 0;
     g_pubState.category = st.category;
-    g_pubState.categoryLabel = (!sub.score.tiers.empty() && st.category < (int)sub.score.tiers.size()) ? sub.score.tiers[st.category] : "";
+    g_pubState.categoryLabel = nTiers > 0 ? sub.score.tiers[st.category] : "";
     g_pubState.officialDurationMin = sub.rule.durationMin;
     g_pubState.officialBackspace = sub.rule.backspaceAllowed;
     g_pubState.penaltySummary = sub.score.chip;
 
     g_mem = {true, st.examIdx, st.subIdx, st.duration, st.language, st.difficulty,
              st.useBackspace, st.highlightRunning, st.highlightWrong, st.colorHighlight, st.category, st.settingsExpanded};
+    if (!g_suppressPrefsSave) {
+        AppPrefs::update([&](AppPrefs::State& p) {
+            p.examSaved = true;
+            p.examName = ex.name;
+            p.subExamName = sub.name;
+            p.examIdx = st.examIdx;
+            p.subIdx = st.subIdx;
+            p.examLanguage = st.language;
+            p.examDifficulty = st.difficulty;
+            p.examDuration = st.duration;
+            p.examUseBackspace = st.useBackspace;
+            p.examHighlightRunning = st.highlightRunning;
+            p.examHighlightWrong = st.highlightWrong;
+            p.examColorHighlight = st.colorHighlight;
+            p.examCategory = st.category;
+            p.examSettingsExpanded = st.settingsExpanded;
+        });
+    }
 
     TypingTestSetup::setExamSync(ex.name, sub.name, st.language, st.difficulty,
                                  st.duration, st.useBackspace, st.highlightRunning,
@@ -1868,6 +2016,7 @@ void syncPublicAndParagraph() {
 
 void initState() {
     ensureExamData();
+    const auto& pr = AppPrefs::get();
     if (g_mem.set) {
         st.examIdx = g_mem.examIdx;
         st.subIdx = g_mem.subIdx;
@@ -1879,6 +2028,29 @@ void initState() {
         st.highlightWrong = g_mem.highlightWrong;
         st.colorHighlight = g_mem.colorHighlight;
         st.category = g_mem.category;
+        st.settingsExpanded = g_mem.settingsExpanded;
+    } else if (pr.examSaved && !g_exams.empty()) {
+        int ei = pr.examName.empty() ? -1 : findExam(pr.examName);
+        if (ei < 0) ei = std::clamp(pr.examIdx, 0, (int)g_exams.size() - 1);
+        st.examIdx = ei;
+        const auto& subs = g_exams[ei].subExams;
+        int si = -1;
+        if (!pr.subExamName.empty()) {
+            for (int i = 0; i < (int)subs.size(); ++i) {
+                if (subs[i].name == pr.subExamName) { si = i; break; }
+            }
+        }
+        if (si < 0) si = std::clamp(pr.subIdx, 0, std::max(0, (int)subs.size() - 1));
+        st.subIdx = si;
+        st.duration = std::clamp(pr.examDuration, 1, 180);
+        st.language = (pr.examLanguage == "hi") ? "hi" : "en";
+        st.difficulty = (pr.examDifficulty == "ar") ? "ar" : (pr.examDifficulty == "standard" ? "standard" : "advanced");
+        st.useBackspace = pr.examUseBackspace;
+        st.highlightRunning = pr.examHighlightRunning;
+        st.highlightWrong = pr.examHighlightWrong;
+        st.colorHighlight = pr.examColorHighlight;
+        st.category = std::max(0, pr.examCategory);
+        st.settingsExpanded = pr.examSettingsExpanded;
     } else {
         int idx = findExam("SSC");
         st.examIdx = idx >= 0 ? idx : 0;
@@ -1891,12 +2063,14 @@ void initState() {
         st.colorHighlight = r.highlightCurrentWord;
         st.language = "en";
         st.difficulty = "advanced";
+        st.settingsExpanded = false;
     }
-    st.settingsExpanded = g_mem.set && g_mem.settingsExpanded;
     if (st.settingsExpanded) g_anim["expand"] = 1.f;
     if (st.difficulty == "ar") ArTypingBank::refreshIfNeeded();
     st.modalVisible = false;
+    g_suppressPrefsSave = !g_mem.set && !pr.examSaved;
     syncPublicAndParagraph();
+    g_suppressPrefsSave = false;
 }
 
 void selectSub(int ei, int si) {
@@ -1928,24 +2102,56 @@ void handleSelectSub(int si) {
 // -----------------------------------------------------------------------------
 constexpr float TRACK_W = 48.f, TRACK_H = 28.f, THUMB = 24.f;
 
+const ToggleWrapCache& getToggleWrap(const std::string& label, const std::string& sub, float gw) {
+    FontStore& fs = fstore();
+    auto& e = fs.toggleCache[label];
+    if (std::fabs(e.gw - gw) > 0.5f || std::fabs(e.dens - g_dens) > 0.001f || e.sub != sub || e.label != label) {
+        e.gw = gw;
+        e.dens = g_dens;
+        e.label = label;
+        e.sub = sub;
+        wrapTextLines(label, 13.5f, gw, 4, WT_MED, e.lLines);
+        e.lh = (float)std::max(1, (int)e.lLines.size()) * 18.f;
+        if (sub.empty()) {
+            e.sLines.clear();
+            e.sh = 0.f;
+        } else {
+            wrapTextLines(sub, 11.f, gw, 99, WT_REG, e.sLines);
+            e.sh = (float)std::max(1, (int)e.sLines.size()) * 15.f;
+        }
+    }
+    return e;
+}
+
 float toggleRowH(float w, const std::string& label, const std::string& sub, bool isLast) {
     float gw = w - TRACK_W - 14.f;
-    float gh = textWrapped(label, 0, 0, 13.5f, WHITE, gw, 18.f, 4, WT_MED, false);
-    if (!sub.empty()) gh += 3.f + textWrapped(sub, 0, 0, 11.f, WHITE, gw, 15.f, 99, WT_REG, false);
+    const auto& tw = getToggleWrap(label, sub, gw);
+    float gh = tw.lh + (sub.empty() ? 0.f : 3.f + tw.sh);
     return 22.f + std::max(gh, TRACK_H) + (isLast ? 0.f : 1.f);
 }
 
 float toggleRow(float x, float y, float w, const std::string& label, const std::string& sub, bool& value,
                 bool isLast) {
     float gw = w - TRACK_W - 14.f;
-    float lh = textWrapped(label, 0, 0, 13.5f, WHITE, gw, 18.f, 4, WT_MED, false);
-    float sh = sub.empty() ? 0.f : textWrapped(sub, 0, 0, 11.f, WHITE, gw, 15.f, 99, WT_REG, false);
-    float gh = lh + (sub.empty() ? 0.f : 3.f + sh);
+    const auto& tw = getToggleWrap(label, sub, gw);
+    float gh = tw.lh + (sub.empty() ? 0.f : 3.f + tw.sh);
     float rh = 22.f + std::max(gh, TRACK_H);
 
     float gy = y + 11.f + (rh - 22.f - gh) * 0.5f;
-    textWrapped(label, x, gy, 13.5f, hex("#162B3D"), gw, 18.f, 4, WT_MED, true);
-    if (!sub.empty()) textWrapped(sub, x, gy + lh + 3.f, 11.f, MUTED, gw, 15.f, 99, WT_REG, true);
+    {
+        float th = textH(13.5f, false);
+        SDL_Color lc = hex("#162B3D");
+        for (size_t k = 0; k < tw.lLines.size(); ++k) {
+            drawTextWt(tw.lLines[k], x, gy + (float)k * 18.f + (18.f - th) * 0.5f, 13.5f, lc, WT_MED);
+        }
+    }
+    if (!tw.sLines.empty()) {
+        float th = textH(11.f, false);
+        float sy0 = gy + tw.lh + 3.f;
+        for (size_t k = 0; k < tw.sLines.size(); ++k) {
+            drawTextWt(tw.sLines[k], x, sy0 + (float)k * 15.f + (15.f - th) * 0.5f, 11.f, MUTED, WT_REG);
+        }
+    }
 
     float tx = x + w - TRACK_W, ty = y + (rh - TRACK_H) * 0.5f;
     float t = animTo("tg:" + label, value ? 1.f : 0.f, 16.f);
@@ -2289,12 +2495,20 @@ void renderFrame() {
     // ---- 3. Exam Details Card (stat tiles + penalty callout + rule sections) ----
     {
         y += GAPC;
-        struct Tile { std::string label, big, unit, sub; SDL_Color tint; };
+        struct Tile {
+            std::string label, big, unit, sub;
+            SDL_Color tint;
+            float lfs = 9.8f;
+            std::string labelFit, bigFit, subL1, subL2;
+            float bigW = 0.f, unitW = 0.f;
+            bool subTwoLines = false, subOneSmall = false;
+        };
         struct Sec { int icon; std::string label; std::vector<std::string> items; SDL_Color bg; float h = 0.f; };
         struct ParsedDetailsCache {
             int exIdx = -1, subIdx = -1;
             std::string lang;
             float iw = -1.f;
+            float dens = -1.f;
             DescFields f;
             NaturePill np;
             std::vector<Tile> tiles;
@@ -2305,8 +2519,9 @@ void renderFrame() {
         };
         static ParsedDetailsCache dcache;
         const std::string footTxt = "Items marked reported / not published could not be confirmed from an official notice. Check the latest official advertisement before the exam.";
-        if (dcache.exIdx != st.examIdx || dcache.subIdx != st.subIdx || dcache.lang != st.language || std::fabs(dcache.iw - IW) > 0.5f) {
-            dcache.exIdx = st.examIdx; dcache.subIdx = st.subIdx; dcache.lang = st.language; dcache.iw = IW;
+        if (dcache.exIdx != st.examIdx || dcache.subIdx != st.subIdx || dcache.lang != st.language ||
+            std::fabs(dcache.iw - IW) > 0.5f || std::fabs(dcache.dens - g_dens) > 0.001f) {
+            dcache.exIdx = st.examIdx; dcache.subIdx = st.subIdx; dcache.lang = st.language; dcache.iw = IW; dcache.dens = g_dens;
             dcache.f = parseDescriptionFields(localizeDescription(sub.description, st.language));
             const DescFields& f = dcache.f;
             dcache.np = naturePill(f.nature);
@@ -2333,6 +2548,44 @@ void renderFrame() {
                     if (std::regex_search(f.highlight, m, re)) hlSub = trim(m[1].str());
                 }
                 dcache.tiles.push_back({"HIGHLIGHT", sub.rule.highlightCurrentWord ? "On" : "Off", "", hlSub, hex("#E9F5EC")});
+                const float tileGap0 = 5.f;
+                const float tileW0 = (IW - 4.f * tileGap0) / 5.f;
+                const float subMax0 = tileW0 - 6.f;
+                for (auto& tl : dcache.tiles) {
+                    tl.lfs = 9.8f;
+                    while (tl.lfs > 7.4f && textW(tl.label, tl.lfs, WT_SEMI) > tileW0 - 4.f) tl.lfs -= 0.3f;
+                    tl.labelFit = fitText(tl.label, tl.lfs, tileW0 - 4.f, WT_SEMI);
+                    tl.bigFit = fitText(tl.big, 16.f, tileW0 - 8.f, WT_BOLD);
+                    tl.bigW = textW(tl.bigFit, 16.f, WT_BOLD);
+                    tl.unitW = tl.unit.empty() ? 0.f : textW(tl.unit, 9.8f, WT_SEMI);
+                    if (tl.bigW + (tl.unitW > 0.f ? 3.f + tl.unitW : 0.f) > tileW0 - 6.f) tl.unitW = 0.f;
+                    if (!tl.sub.empty()) {
+                        if (textW(tl.sub, 10.f, WT_MED) <= subMax0) {
+                            tl.subL1 = tl.sub;
+                            tl.subTwoLines = false;
+                            tl.subOneSmall = false;
+                        } else {
+                            const float fs2 = 9.2f;
+                            std::vector<std::string> words;
+                            std::string cur;
+                            for (char c : tl.sub) {
+                                if (c == ' ') { if (!cur.empty()) { words.push_back(cur); cur.clear(); } }
+                                else cur.push_back(c);
+                            }
+                            if (!cur.empty()) words.push_back(cur);
+                            std::string l1, l2;
+                            for (const auto& w : words) {
+                                std::string cand = l1.empty() ? w : l1 + " " + w;
+                                if (l2.empty() && (l1.empty() || textW(cand, fs2, WT_MED) <= subMax0)) l1 = cand;
+                                else l2 = l2.empty() ? w : l2 + " " + w;
+                            }
+                            tl.subOneSmall = true;
+                            tl.subTwoLines = !l2.empty();
+                            tl.subL1 = l1.empty() ? std::string() : fitText(l1, fs2, subMax0, WT_MED);
+                            tl.subL2 = l2.empty() ? std::string() : fitText(l2, fs2, subMax0, WT_MED);
+                        }
+                    }
+                }
             }
             dcache.secs.clear();
             auto addSec = [&](int ic, const std::string& lbl, std::vector<std::string> items, const char* bg) {
@@ -2408,7 +2661,7 @@ void renderFrame() {
         float cy = sy + hH + 12.f;
         const float tx0 = CX + PADC;
 
-        // stat tiles in a single 5-column row
+        // stat tiles in a single 5-column row (uses pre-wrapped/fitted strings from dcache)
         for (int i = 0; i < tileCount; i++) {
             const Tile& tl = tiles[i];
             const int row = i / tileCols;
@@ -2419,49 +2672,23 @@ void renderFrame() {
             fillRRect(tx, ty, tileW, tileH, 12.f, tl.tint);
             ringRRect(tx, ty, tileW, tileH, 12.f, 1.f, rgba(18, 50, 74, 0.07f));
             float cxm = tx + tileW * 0.5f;
-            float lfs = 9.8f;
-            while (lfs > 7.4f && textW(tl.label, lfs, WT_SEMI) > tileW - 4.f) lfs -= 0.3f;
-            drawTextCxWt(fitText(tl.label, lfs, tileW - 4.f, WT_SEMI), cxm, ty + 6.f, lfs, INK2, WT_SEMI);
-            std::string big = fitText(tl.big, 16.f, tileW - 8.f, WT_BOLD);
-            float bw = textW(big, 16.f, WT_BOLD), uw = tl.unit.empty() ? 0.f : textW(tl.unit, 9.8f, WT_SEMI);
-            float total = bw + (uw > 0.f ? 3.f + uw : 0.f);
-            if (total > tileW - 6.f) { uw = 0.f; total = bw; }
+            drawTextCxWt(tl.labelFit, cxm, ty + 6.f, tl.lfs, INK2, WT_SEMI);
+            float total = tl.bigW + (tl.unitW > 0.f ? 3.f + tl.unitW : 0.f);
             float bx = cxm - total * 0.5f, by = ty + 6.f + textH(9.8f, true) + 2.f;
-            drawTextWt(big, bx, by, 16.f, INK, WT_BOLD);
-            if (uw > 0.f) drawTextWt(tl.unit, bx + bw + 3.f, by + textH(16.f, true) - textH(9.8f, true) - 2.f, 9.8f, INK2, WT_SEMI);
+            drawTextWt(tl.bigFit, bx, by, 16.f, INK, WT_BOLD);
+            if (tl.unitW > 0.f) drawTextWt(tl.unit, bx + tl.bigW + 3.f, by + textH(16.f, true) - textH(9.8f, true) - 2.f, 9.8f, INK2, WT_SEMI);
             if (!tl.sub.empty()) {
-                const float subMax = tileW - 6.f;
-                if (textW(tl.sub, 10.f, WT_MED) <= subMax) {
-                    drawTextCxWt(tl.sub, cxm, ty + tileH - 7.f - textH(10.f, false), 10.f, withA(INK2, 0.9f), WT_MED);
+                if (!tl.subOneSmall) {
+                    drawTextCxWt(tl.subL1, cxm, ty + tileH - 7.f - textH(10.f, false), 10.f, withA(INK2, 0.9f), WT_MED);
                 } else {
-                    // Wrap long sub-labels onto two lines cleanly instead of truncating with "..."
                     const float fs2 = 9.2f;
-                    std::vector<std::string> words;
-                    {
-                        std::string cur;
-                        for (char c : tl.sub) {
-                            if (c == ' ') { if (!cur.empty()) { words.push_back(cur); cur.clear(); } }
-                            else cur.push_back(c);
-                        }
-                        if (!cur.empty()) words.push_back(cur);
-                    }
-                    std::string l1, l2;
-                    for (const auto& w : words) {
-                        std::string cand = l1.empty() ? w : l1 + " " + w;
-                        if (l2.empty() && (l1.empty() || textW(cand, fs2, WT_MED) <= subMax)) {
-                            l1 = cand;
-                        } else {
-                            l2 = l2.empty() ? w : l2 + " " + w;
-                        }
-                    }
                     const float lh2 = textH(fs2, false);
                     const float y2 = ty + tileH - 5.f - lh2;
-                    if (l2.empty()) {
-                        // Whole sub-label fits on one line at fs2 (or is a single long word).
-                        if (!l1.empty()) drawTextCxWt(fitText(l1, fs2, subMax, WT_MED), cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
+                    if (!tl.subTwoLines) {
+                        if (!tl.subL1.empty()) drawTextCxWt(tl.subL1, cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
                     } else {
-                        if (!l1.empty()) drawTextCxWt(fitText(l1, fs2, subMax, WT_MED), cxm, y2 - lh2 - 1.f, fs2, withA(INK2, 0.9f), WT_MED);
-                        drawTextCxWt(fitText(l2, fs2, subMax, WT_MED), cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
+                        if (!tl.subL1.empty()) drawTextCxWt(tl.subL1, cxm, y2 - lh2 - 1.f, fs2, withA(INK2, 0.9f), WT_MED);
+                        drawTextCxWt(tl.subL2, cxm, y2, fs2, withA(INK2, 0.9f), WT_MED);
                     }
                 }
             }
@@ -2509,6 +2736,7 @@ void renderFrame() {
             st.settingsExpanded = true;
             g_mem.settingsExpanded = true;  // survives navigating to another page and back
             g_anim["expand"] = 0.f;
+            syncPublicAndParagraph();
         }
         y += h;
     }
@@ -2623,9 +2851,8 @@ void renderFrame() {
         st.scrollY = clampf(st.scrollY, 0.f, maxScroll);
         if (st.scrollY != before) g_scrollVel = 0.f;
 
-        static float prevScroll = 0.f;
-        if (std::fabs(st.scrollY - prevScroll) > 0.01f) g_scrollActivity = 1.f;
-        prevScroll = st.scrollY;
+        if (std::fabs(st.scrollY - g_prevScroll) > 0.01f) g_scrollActivity = 1.f;
+        g_prevScroll = st.scrollY;
         g_scrollActivity = std::max(0.f, g_scrollActivity - g_dt * 1.1f);
         if (maxScroll > 0.f && g_scrollActivity > 0.f) {
             float th = std::max(32.f, viewH * viewH / contentH);
@@ -2792,6 +3019,8 @@ void open(SDL_Window* win, SDL_Renderer* ren, int pw, int ph, const std::string&
     g_click = false;
     g_examTouchActive = false;
     g_scrollVel = 0.f;
+    g_scrollActivity = 0.f;
+    g_prevScroll = 0.f;
     st.scrollY = 0.f;
     st.modalScroll = 0.f;
     initState();
@@ -2806,6 +3035,7 @@ void close() {
     g_dragging = false;
     g_click = false;
     g_examTouchActive = false;
+    trimTexCacheOnly();
     if (TypingTestSetup::isOpen() && TypingTestSetup::state().source == "exam") {
         TypingTestSetup::close();
     }
@@ -2839,7 +3069,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (e.button.button == SDL_BUTTON_LEFT && inside) {
+            if (e.button.button == SDL_BUTTON_LEFT && inside && !g_examTouchActive) {
                 g_mouseDown = true; g_dragging = false; g_scrollVel = 0.f; g_dragDY = 0.f;
                 g_mx = g_downX = px; g_my = g_downY = py;
             }
@@ -2852,7 +3082,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (e.button.button == SDL_BUTTON_LEFT) {
+            if (e.button.button == SDL_BUTTON_LEFT && !g_examTouchActive) {
                 g_mx = px; g_my = py;
                 if (g_mouseDown && !g_dragging && inside) {
                     g_click = true; g_clickX = px; g_clickY = py;
@@ -2862,7 +3092,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             break;
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
-            if (g_examTouchActive && e.tfinger.fingerID != g_examFingerId) break;
+            if (!g_examTouchActive || e.tfinger.fingerID != g_examFingerId) break;
             g_examTouchActive = false;
             g_mx = px; g_my = py;
             if (e.type == SDL_EVENT_FINGER_UP && g_mouseDown && !g_dragging && inside) {
@@ -2872,6 +3102,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             g_mouseDown = false; g_dragging = false;
             break;
         case SDL_EVENT_MOUSE_MOTION: {
+            if (g_examTouchActive) break;
             float prevY = g_my;
             g_mx = px; g_my = py;
             if (g_mouseDown) {
@@ -2885,7 +3116,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             break;
         }
         case SDL_EVENT_FINGER_MOTION: {
-            if (g_examTouchActive && e.tfinger.fingerID != g_examFingerId) break;
+            if (!g_examTouchActive || e.tfinger.fingerID != g_examFingerId) break;
             float prevY = g_my;
             g_mx = px; g_my = py;
             if (g_mouseDown) {
@@ -2932,10 +3163,15 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int pw, int ph) {
         if (std::fabs(g_scrollVel) < 6.f) g_scrollVel = 0.f;
     }
 
+    float prevScaleX = 1.f, prevScaleY = 1.f;
+    SDL_GetRenderScale(g_ren, &prevScaleX, &prevScaleY);
+    const bool hadClip = SDL_RenderClipEnabled(g_ren);
+    SDL_Rect prevClip{};
+    if (hadClip) SDL_GetRenderClipRect(g_ren, &prevClip);
     SDL_SetRenderScale(g_ren, g_dens, g_dens);
     renderFrame();
-    SDL_SetRenderScale(g_ren, 1.f, 1.f);
-    SDL_SetRenderClipRect(g_ren, nullptr);
+    SDL_SetRenderScale(g_ren, prevScaleX, prevScaleY);
+    SDL_SetRenderClipRect(g_ren, hadClip ? &prevClip : nullptr);
 
     g_click = false;
     return g_open;
@@ -2950,6 +3186,7 @@ void setUserName(const std::string& name) {
     if (!name.empty()) g_playerName = name;
 }
 void setArModeForTest(bool expandSettings, const std::string& lang) {
+    g_suppressPrefsSave = true;
     if (lang == "hi") {
         ensureExamData();
         bool picked = false;
@@ -2974,6 +3211,7 @@ void setArModeForTest(bool expandSettings, const std::string& lang) {
     }
     ArTypingBank::refreshIfNeeded();
     syncPublicAndParagraph();
+    g_suppressPrefsSave = false;
 }
 
 }  // namespace Embed

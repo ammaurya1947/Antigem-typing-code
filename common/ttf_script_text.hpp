@@ -46,11 +46,13 @@ inline const std::vector<unsigned char>& fb64Bytes(int idx) {
     }
     const char* s = LearnTypingFonts::FB64[idx];
     std::vector<unsigned char>& out = cache[idx];
-    int val = 0, bits = -8;
+    if (!s || !*s) return out;
+    out.reserve((std::strlen(s) * 3u) / 4u + 4u);
+    uint32_t val = 0; int bits = -8;
     for (; *s; ++s) {
         int d = T[(unsigned char)*s];
         if (d < 0) continue;
-        val = (val << 6) | d;
+        val = (val << 6) | (uint32_t)d;
         bits += 6;
         if (bits >= 0) {
             out.push_back((unsigned char)((val >> bits) & 0xFF));
@@ -245,6 +247,8 @@ inline void splitRuns(TTF_Font* latFont, TTF_Font* devaFont, const char* s, size
     if (haveCur && runStart < n) {
         out.push_back({std::string(s + runStart, n - runStart), curDeva});
     }
+    if (toks.capacity() > 4096) std::vector<Tok>().swap(toks);
+    if (nextNonNeutralDeva.capacity() > 4096) std::vector<uint8_t>().swap(nextNonNeutralDeva);
 }
 
 inline void withBareMarkScript(TTF_Font* f, bool isDeva, const char* s, size_t n, bool& didOverride) {
@@ -358,7 +362,8 @@ inline SDL_Surface* renderStringBlended(TTF_Font* latFont, TTF_Font* devaFont, c
     std::vector<Piece> pieces;
     pieces.reserve(runs.size());
 
-    int totalW = 0, maxAsc = 0;
+    int64_t totalW64 = 0;
+    int maxAsc = 0;
     SDL_PixelFormat fmt = SDL_PIXELFORMAT_ARGB8888;
     bool haveFmt = false;
     for (const auto& r : runs) {
@@ -370,24 +375,25 @@ inline SDL_Surface* renderStringBlended(TTF_Font* latFont, TTF_Font* devaFont, c
         if (ov) TTF_SetFontScript(f, 0);
         int asc = TTF_GetFontAscent(f);
         if (sf) {
-            totalW += sf->w;
+            totalW64 += sf->w;
             maxAsc = std::max(maxAsc, asc);
             if (!haveFmt) { fmt = sf->format; haveFmt = true; }
         }
         pieces.push_back({sf, asc});
     }
 
-    int totH = 0;
+    int64_t totH64 = 0;
     for (const auto& p : pieces) {
         if (!p.sf) continue;
-        totH = std::max(totH, (maxAsc - p.asc) + p.sf->h);
+        totH64 = std::max(totH64, (int64_t)(maxAsc - p.asc) + (int64_t)p.sf->h);
     }
 
-    if (totalW <= 0 || totH <= 0) {
+    if (totalW64 <= 0 || totH64 <= 0 || totalW64 > 16384 || totH64 > 16384) {
         for (auto& p : pieces) if (p.sf) SDL_DestroySurface(p.sf);
         return nullptr;
     }
 
+    int totalW = (int)totalW64, totH = (int)totH64;
     SDL_Surface* dst = SDL_CreateSurface(totalW, totH, fmt);
     if (!dst) {
         for (auto& p : pieces) if (p.sf) SDL_DestroySurface(p.sf);

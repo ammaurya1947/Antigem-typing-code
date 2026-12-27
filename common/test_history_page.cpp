@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <list>
 #include <map>
 #include <string>
@@ -212,18 +213,22 @@ void fillPolyFn(const std::vector<SDL_FPoint>& p, const ColorPaint& cf, bool aa 
     emit(g_verts, g_idxs);
 }
 
-void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
+void appendStrip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
     int n = (int)a.size();
-    g_verts.clear();
-    g_idxs.clear();
+    int base = (int)g_verts.size();
     SDL_FColor fca = fc(ca), fcb = fc(cb);
     for (auto& q : a) g_verts.push_back({q, fca, {0, 0}});
     for (auto& q : b) g_verts.push_back({q, fcb, {0, 0}});
     for (int i = 0; i < n; i++) {
         int j = (i + 1) % n;
-        g_idxs.push_back(i); g_idxs.push_back(j); g_idxs.push_back(n + i);
-        g_idxs.push_back(j); g_idxs.push_back(n + j); g_idxs.push_back(n + i);
+        g_idxs.push_back(base + i); g_idxs.push_back(base + j); g_idxs.push_back(base + n + i);
+        g_idxs.push_back(base + j); g_idxs.push_back(base + n + j); g_idxs.push_back(base + n + i);
     }
+}
+void strip(const std::vector<SDL_FPoint>& a, const std::vector<SDL_FPoint>& b, SDL_Color ca, SDL_Color cb) {
+    g_verts.clear();
+    g_idxs.clear();
+    appendStrip(a, b, ca, cb);
     emit(g_verts, g_idxs);
 }
 
@@ -242,11 +247,14 @@ void ringRR(float x, float y, float w, float h, float r, float bw, SDL_Color c) 
     buildPerimRR(x, y, w, h, r, g_polyA);
     buildPerimRR(x + bw, y + bw, w - 2.f * bw, h - 2.f * bw, std::max(0.f, r - bw), g_polyB);
     SDL_Color c0 = c; c0.a = 0;
-    strip(g_polyA, g_polyB, c, c);
+    g_verts.clear();
+    g_idxs.clear();
+    appendStrip(g_polyA, g_polyB, c, c);
     buildOffsetPoly(g_polyA, 1.f, g_polyC);
-    strip(g_polyA, g_polyC, c, c0);
+    appendStrip(g_polyA, g_polyC, c, c0);
     buildOffsetPoly(g_polyB, -1.f, g_polyC);
-    strip(g_polyB, g_polyC, c, c0);
+    appendStrip(g_polyB, g_polyC, c, c0);
+    emit(g_verts, g_idxs);
 }
 void shadowRR(float x, float y, float w, float h, float r, float blur, float alpha, float dy) {
     if (alpha <= 0.002f || w <= 0.f || h <= 0.f) return;
@@ -256,9 +264,12 @@ void shadowRR(float x, float y, float w, float h, float r, float blur, float alp
     buildOffsetPoly(g_polyA, blur, g_polyD);
     SDL_Color cZ = rgba(0, 0, 0, 0.f), c0 = rgba(0, 0, 0, alpha * 0.85f), c1 = rgba(0, 0, 0, alpha * 0.32f);
     buildOffsetPoly(g_polyA, -0.35f, g_polyE);
-    strip(g_polyE, g_polyB, cZ, c0);
-    strip(g_polyB, g_polyC, c0, c1);
-    strip(g_polyC, g_polyD, c1, cZ);
+    g_verts.clear();
+    g_idxs.clear();
+    appendStrip(g_polyE, g_polyB, cZ, c0);
+    appendStrip(g_polyB, g_polyC, c0, c1);
+    appendStrip(g_polyC, g_polyD, c1, cZ);
+    emit(g_verts, g_idxs);
 }
 void fillCircle(float cx, float cy, float r, SDL_Color c) {
     if (c.a == 0 || r <= 0.f) return;
@@ -270,11 +281,14 @@ void ringCircle(float cx, float cy, float r, float bw, SDL_Color c) {
     buildPerimCircle(cx, cy, r, g_polyA);
     buildPerimCircle(cx, cy, std::max(0.5f, r - bw), g_polyB);
     SDL_Color c0 = c; c0.a = 0;
-    strip(g_polyA, g_polyB, c, c);
+    g_verts.clear();
+    g_idxs.clear();
+    appendStrip(g_polyA, g_polyB, c, c);
     buildOffsetPoly(g_polyA, 1.f, g_polyC);
-    strip(g_polyA, g_polyC, c, c0);
+    appendStrip(g_polyA, g_polyC, c, c0);
     buildOffsetPoly(g_polyB, -1.f, g_polyC);
-    strip(g_polyB, g_polyC, c, c0);
+    appendStrip(g_polyB, g_polyC, c, c0);
+    emit(g_verts, g_idxs);
 }
 void fillRect(float x, float y, float w, float h, SDL_Color c) {
     if (!g_ren || c.a == 0) return;
@@ -330,48 +344,33 @@ struct MeasEntry {
     std::list<std::string>::iterator lruIt;
 };
 struct FontStore {
-    bool decoded[4] = {};
-    std::vector<unsigned char> bytes[4];
     std::map<int, TTF_Font*> fonts;
+    std::list<int> fontLru;
+    std::unordered_map<int, std::list<int>::iterator> fontLruIt;
     std::map<int, TTF_Font*> devaFonts;
+    std::list<int> devaLru;
+    std::unordered_map<int, std::list<int>::iterator> devaLruIt;
     std::list<std::string> texLru;
     std::unordered_map<std::string, Tex> texCache;
     std::list<std::string> measLru;
     std::unordered_map<std::string, MeasEntry> measCache;
     SDL_Renderer* boundRen = nullptr;
-    float boundS = 0.f;
 };
 FontStore& fstore() { static FontStore f; return f; }
 
 const std::vector<unsigned char>& fontBytes(int idx) {
-    FontStore& st = fstore();
-    if (st.decoded[idx]) return st.bytes[idx];
-    st.decoded[idx] = true;
-    static int T[256]; static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        init = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    std::vector<unsigned char>& out = st.bytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
-    }
-    return out;
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 
-void clearTextCaches() {
+void clearTexCacheOnly() {
     FontStore& st = fstore();
     for (auto& kv : st.texCache) if (kv.second.t) SDL_DestroyTexture(kv.second.t);
     st.texCache.clear();
     st.texLru.clear();
+}
+void clearTextCaches() {
+    clearTexCacheOnly();
+    FontStore& st = fstore();
     st.measCache.clear();
     st.measLru.clear();
 }
@@ -379,11 +378,10 @@ void dropAssets() {
     clearTextCaches();
     FontStore& st = fstore();
     for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
-    st.fonts.clear();
+    st.fonts.clear(); st.fontLru.clear(); st.fontLruIt.clear();
     for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
-    st.devaFonts.clear();
+    st.devaFonts.clear(); st.devaLru.clear(); st.devaLruIt.clear();
     st.boundRen = nullptr;
-    st.boundS = 0.f;
 }
 
 TTF_Font* fontWt(float pxF, int wt) {
@@ -392,10 +390,10 @@ TTF_Font* fontWt(float pxF, int wt) {
     int key = px * 8 + wt;
     FontStore& st = fstore();
     auto it = st.fonts.find(key);
-    if (it != st.fonts.end()) return it->second;
-    if (st.fonts.size() >= 48) {
-        for (auto& kv : st.fonts) if (kv.second) TTF_CloseFont(kv.second);
-        st.fonts.clear();
+    if (it != st.fonts.end()) {
+        auto lit = st.fontLruIt.find(key);
+        if (lit != st.fontLruIt.end()) st.fontLru.splice(st.fontLru.end(), st.fontLru, lit->second);
+        return it->second;
     }
     TTF_Font* f = nullptr;
     const auto& data = fontBytes(wt);
@@ -407,8 +405,20 @@ TTF_Font* fontWt(float pxF, int wt) {
         const char* fb = (wt >= 2) ? "/system/fonts/Roboto-Bold.ttf" : "/system/fonts/Roboto-Regular.ttf";
         f = TTF_OpenFont(fb, (float)px);
     }
-    if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+    if (!f) return nullptr;
+    TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+    while (st.fonts.size() >= 48 && !st.fontLru.empty()) {
+        int oldKey = st.fontLru.front();
+        st.fontLru.pop_front();
+        st.fontLruIt.erase(oldKey);
+        auto oit = st.fonts.find(oldKey);
+        if (oit != st.fonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            st.fonts.erase(oit);
+        }
+    }
     st.fonts[key] = f;
+    st.fontLruIt[key] = st.fontLru.insert(st.fontLru.end(), key);
     return f;
 }
 
@@ -418,13 +428,25 @@ TTF_Font* devaFontWt(float pxF, int wt) {
     int key = px * 2 + (bold ? 1 : 0);
     FontStore& st = fstore();
     auto it = st.devaFonts.find(key);
-    if (it != st.devaFonts.end()) return it->second;
-    if (st.devaFonts.size() >= 24) {
-        for (auto& kv : st.devaFonts) if (kv.second) TTF_CloseFont(kv.second);
-        st.devaFonts.clear();
+    if (it != st.devaFonts.end()) {
+        auto lit = st.devaLruIt.find(key);
+        if (lit != st.devaLruIt.end()) st.devaLru.splice(st.devaLru.end(), st.devaLru, lit->second);
+        return it->second;
     }
     TTF_Font* df = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
+    if (!df) return nullptr;
+    while (st.devaFonts.size() >= 24 && !st.devaLru.empty()) {
+        int oldKey = st.devaLru.front();
+        st.devaLru.pop_front();
+        st.devaLruIt.erase(oldKey);
+        auto oit = st.devaFonts.find(oldKey);
+        if (oit != st.devaFonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            st.devaFonts.erase(oit);
+        }
+    }
     st.devaFonts[key] = df;
+    st.devaLruIt[key] = st.devaLru.insert(st.devaLru.end(), key);
     return df;
 }
 
@@ -471,25 +493,21 @@ float textH(float px, int wt = 0) {
 
 Tex makeTex(const std::string& s, float pxF, int wt) {
     FontStore& st = fstore();
-    if (st.boundRen != g_ren || std::fabs(st.boundS - g_s) > 1e-4f) {
+    if (st.boundRen != g_ren) {
         clearTextCaches();
         st.boundRen = g_ren;
-        st.boundS = g_s;
     }
     int px = std::max(8, (int)std::lround(pxF));
     std::string k = cacheKey(px, wt, s);
     auto it = st.texCache.find(k);
     if (it != st.texCache.end()) {
-        st.texLru.splice(st.texLru.end(), st.texLru, it->second.lruIt);
-        return it->second;
-    }
-    while (st.texCache.size() >= 1024 && !st.texLru.empty()) {
-        auto oldIt = st.texCache.find(st.texLru.front());
-        if (oldIt != st.texCache.end()) {
-            if (oldIt->second.t) SDL_DestroyTexture(oldIt->second.t);
-            st.texCache.erase(oldIt);
+        if (!it->second.t) {
+            st.texLru.erase(it->second.lruIt);
+            st.texCache.erase(it);
+        } else {
+            st.texLru.splice(st.texLru.end(), st.texLru, it->second.lruIt);
+            return it->second;
         }
-        st.texLru.pop_front();
     }
     Tex tx;
     TTF_Font* f = fontWt((float)px, wt);
@@ -506,6 +524,15 @@ Tex makeTex(const std::string& s, float pxF, int wt) {
             }
             SDL_DestroySurface(sf);
         }
+    }
+    if (!tx.t) return tx;
+    while (st.texCache.size() >= 1024 && !st.texLru.empty()) {
+        auto oldIt = st.texCache.find(st.texLru.front());
+        if (oldIt != st.texCache.end()) {
+            if (oldIt->second.t) SDL_DestroyTexture(oldIt->second.t);
+            st.texCache.erase(oldIt);
+        }
+        st.texLru.pop_front();
     }
     tx.lruIt = st.texLru.insert(st.texLru.end(), k);
     st.texCache.emplace(std::move(k), tx);
@@ -596,9 +623,9 @@ void renderFrame() {
         g_cachedAvgWpm = 0;
         g_cachedAvgAcc = 0;
         if (!g_cachedFiltered.empty()) {
-            int sw = 0, sa = 0;
+            int64_t sw = 0, sa = 0;
             for (const auto* r : g_cachedFiltered) {
-                sw += std::atoi(r->wpm.c_str());
+                sw += std::strtol(r->wpm.c_str(), nullptr, 10);
                 sa += r->acc;
             }
             g_cachedAvgWpm = (int)std::lround((double)sw / (double)g_cachedFiltered.size());
@@ -863,6 +890,7 @@ void close() {
     g_fingerActive = false;
     g_dragging = false;
     g_click = false;
+    clearTexCacheOnly();
 }
 
 bool isOpen() { return g_open; }
@@ -941,6 +969,7 @@ void onEvent(const SDL_Event& e, float lx, float ly, bool inside, int pw, int ph
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (g_fingerActive) break;
             if (e.button.button == SDL_BUTTON_LEFT) {
                 g_mx = lx; g_my = ly;
                 if (g_mouseDown && !g_dragging && inside) {

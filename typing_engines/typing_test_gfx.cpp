@@ -1,9 +1,12 @@
 #include "typing_test_gfx.hpp"
+#include "app_prefs.hpp"
 #include "ar_typing_bank.hpp"
 #include "learn_fonts.hpp"
+#include "ttf_script_text.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <list>
 #include <unordered_map>
 
@@ -16,6 +19,7 @@ struct TexEntry {
     SDL_Texture* tex = nullptr;
     float w = 0.f;
     float h = 0.f;
+    size_t bytes = 0;
     std::list<std::string>::iterator lruIt;
 };
 
@@ -25,21 +29,27 @@ struct WidthEntry {
 };
 
 struct FontStore {
-    bool decoded[11] = {};
-    std::vector<unsigned char> bytes[11];
     std::unordered_map<int, TTF_Font*> latinFonts;
     std::list<int> latinLru;
     std::unordered_map<int, TTF_Font*> devaFonts;
     std::list<int> devaLru;
     std::unordered_map<std::string, TexEntry> textCache;
     std::list<std::string> textLru;
+    size_t textBytes = 0;
     std::unordered_map<std::string, WidthEntry> widthCache;
     std::list<std::string> widthLru;
     SDL_Renderer* boundRen = nullptr;
     static const size_t kMaxTextCache = 512;
+    static const size_t kMaxTextBytes = 16u * 1024u * 1024u;
     static const size_t kMaxWidthCache = 1024;
     static const size_t kMaxFontsPerMap = 24;
 };
+
+void appendIntKey(std::string& out, int v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "%d", v);
+    if (n > 0) out.append(buf, (size_t)n);
+}
 
 FontStore& store() {
     static FontStore fs;
@@ -47,31 +57,7 @@ FontStore& store() {
 }
 
 const std::vector<unsigned char>& fontBytes(int idx) {
-    FontStore& st = store();
-    if (st.decoded[idx]) return st.bytes[idx];
-    st.decoded[idx] = true;
-    static int T[256];
-    static bool tblInit = false;
-    if (!tblInit) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        tblInit = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    std::vector<unsigned char>& out = st.bytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back((unsigned char)((val >> bits) & 0xFF));
-            bits -= 8;
-        }
-    }
-    return out;
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 
 TTF_Font* openMemFont(int fbIdx, float px) {
@@ -192,25 +178,26 @@ void splitScriptRuns(const std::string& s, std::vector<ScriptRun>& runs, TTF_Fon
 }
 
 TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt wt, int px) {
+    if (!cs.ren || s.empty()) return nullptr;
     FontStore& st = store();
     if (st.boundRen != cs.ren) {
         clearCaches();
         st.boundRen = cs.ren;
     }
-    std::string key = std::to_string(deva ? 1 : 0) + "|" + std::to_string((int)wt) + "|" + std::to_string(px) + "|" + s;
+    thread_local std::string key;
+    key.clear();
+    key.reserve(s.size() + 24);
+    key.push_back(deva ? '1' : '0');
+    key.push_back('|');
+    appendIntKey(key, (int)wt);
+    key.push_back('|');
+    appendIntKey(key, px);
+    key.push_back('|');
+    key.append(s);
     auto it = st.textCache.find(key);
     if (it != st.textCache.end()) {
         st.textLru.splice(st.textLru.begin(), st.textLru, it->second.lruIt);
         return it->second.tex ? &it->second : nullptr;
-    }
-    while (st.textCache.size() >= FontStore::kMaxTextCache && !st.textLru.empty()) {
-        const std::string& oldKey = st.textLru.back();
-        auto oit = st.textCache.find(oldKey);
-        if (oit != st.textCache.end()) {
-            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
-            st.textCache.erase(oit);
-        }
-        st.textLru.pop_back();
     }
 
     TexEntry ent;
@@ -221,16 +208,32 @@ TexEntry* getRunTex(const CanvasState& cs, const std::string& s, bool deva, Wt w
             if (ent.tex) {
                 SDL_SetTextureBlendMode(ent.tex, SDL_BLENDMODE_BLEND);
                 SDL_SetTextureScaleMode(ent.tex, SDL_SCALEMODE_NEAREST);
+                ent.bytes = (size_t)std::max(0, sf->w) * (size_t)std::max(0, sf->h) * 4u;
             }
             ent.w = (float)sf->w;
             ent.h = (float)sf->h;
             SDL_DestroySurface(sf);
         }
     }
-    st.textLru.push_front(key);
+    if (!ent.tex) return nullptr;
+    while ((st.textCache.size() >= FontStore::kMaxTextCache ||
+            (ent.bytes > 0 && st.textBytes + ent.bytes > FontStore::kMaxTextBytes)) &&
+           !st.textLru.empty()) {
+        const std::string& oldKey = st.textLru.back();
+        auto oit = st.textCache.find(oldKey);
+        if (oit != st.textCache.end()) {
+            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+            st.textBytes = (st.textBytes > oit->second.bytes) ? (st.textBytes - oit->second.bytes) : 0;
+            st.textCache.erase(oit);
+        }
+        st.textLru.pop_back();
+    }
+    std::string storedKey = key;
+    st.textLru.push_front(storedKey);
     ent.lruIt = st.textLru.begin();
-    auto ins = st.textCache.emplace(std::move(key), ent);
-    return ins.first->second.tex ? &ins.first->second : nullptr;
+    st.textBytes += ent.bytes;
+    auto ins = st.textCache.emplace(std::move(storedKey), ent);
+    return &ins.first->second;
 }
 
 struct PPoint {
@@ -312,7 +315,7 @@ void popGraphemeCluster(std::string& s) {
         if (!isDevaClusterCont(cp)) {
             if (s.size() >= 3) {
                 size_t p2 = s.size() - 3;
-                if (decodeCp(s.data() + p2, 3) == 0x094D) continue;
+                if ((unsigned char)s[p2] == 0xE0 && (unsigned char)s[p2 + 1] == 0xA5 && (unsigned char)s[p2 + 2] == 0x8D) continue;
             }
             break;
         }
@@ -356,7 +359,14 @@ float textWidth(const CanvasState& cs, const std::string& s, Wt wt, float dpSize
     if (s.empty()) return 0.f;
     FontStore& st = store();
     int px = fontPx(cs, dpSize);
-    std::string ckey = std::to_string((int)wt) + "|" + std::to_string(px) + "|" + s;
+    thread_local std::string ckey;
+    ckey.clear();
+    ckey.reserve(s.size() + 20);
+    appendIntKey(ckey, (int)wt);
+    ckey.push_back('|');
+    appendIntKey(ckey, px);
+    ckey.push_back('|');
+    ckey.append(s);
     auto cit = st.widthCache.find(ckey);
     if (cit != st.widthCache.end()) {
         st.widthLru.splice(st.widthLru.begin(), st.widthLru, cit->second.lruIt);
@@ -379,8 +389,9 @@ float textWidth(const CanvasState& cs, const std::string& s, Wt wt, float dpSize
             totalW += w;
         }
     }
-    st.widthLru.push_front(ckey);
-    st.widthCache.emplace(std::move(ckey), WidthEntry{totalW, st.widthLru.begin()});
+    std::string storedKey = ckey;
+    st.widthLru.push_front(storedKey);
+    st.widthCache.emplace(std::move(storedKey), WidthEntry{totalW, st.widthLru.begin()});
     return (float)totalW / cs.dpScale;
 }
 
@@ -447,7 +458,7 @@ std::vector<std::string> wrapText(const CanvasState& cs, const std::string& text
                 if (textWidth(cs, word, wt, dpSize) <= maxW) { line = word; continue; }
                 std::string chunk;
                 for (size_t k = 0; k < word.size();) {
-                    size_t n = utf8Len((unsigned char)word[k]);
+                    size_t n = std::min(utf8Len((unsigned char)word[k]), word.size() - k);
                     std::string piece = word.substr(k, n);
                     if (!chunk.empty() && textWidth(cs, chunk + piece, wt, dpSize) > maxW) {
                         out.push_back(std::move(chunk));
@@ -741,6 +752,16 @@ SDL_FRect intersectRect(const SDL_FRect& a, const SDL_FRect& b) {
     return SDL_FRect{x0, y0, std::max(0.f, x1 - x0), std::max(0.f, y1 - y0)};
 }
 
+void trimTextCache() {
+    FontStore& st = store();
+    for (auto& kv : st.textCache) {
+        if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+    }
+    st.textCache.clear();
+    st.textLru.clear();
+    st.textBytes = 0;
+}
+
 void clearCaches() {
     FontStore& st = store();
     // Textures are renderer-bound: destroy all when renderer changes.
@@ -749,6 +770,7 @@ void clearCaches() {
     }
     st.textCache.clear();
     st.textLru.clear();
+    st.textBytes = 0;
     st.widthCache.clear();
     st.widthLru.clear();
     st.boundRen = nullptr;
@@ -764,6 +786,25 @@ void open(SDL_Window* /*win*/, SDL_Renderer* /*ren*/, int /*midW*/, int /*midH*/
     auto& st = TypingTestGfx::shared();
     st.cfg.source = source.empty() ? "typing-test" : source;
     if (!playerName.empty()) st.cfg.playerName = playerName;
+    if (st.cfg.source != "exam") {
+        const auto& pr = AppPrefs::get();
+        st.cfg.language = (pr.ttLanguage == "hi") ? "hi" : "en";
+        st.cfg.difficulty = (pr.ttDifficulty == "advanced") ? "advanced" : "standard";
+        st.cfg.duration = std::clamp(pr.ttDuration, 1, 180);
+        st.cfg.useBackspace = pr.ttUseBackspace;
+        st.cfg.highlightRunning = pr.ttHighlightRunning;
+        st.cfg.highlightWrong = pr.ttHighlightWrong;
+        st.cfg.colorCorrect = pr.ttColorWords;
+        st.cfg.colorWrong = pr.ttColorWords;
+        st.cfg.testMode = (pr.ttTestMode == "raw") ? "raw" : "custom";
+        st.cfg.selectedParagraphId.clear();
+        st.cfg.selectedParagraphTopic.clear();
+    } else {
+        if (st.cfg.difficulty == "advance") st.cfg.difficulty = "advanced";
+        else if (st.cfg.difficulty == "ar" || (st.cfg.difficulty != "standard" && st.cfg.difficulty != "advanced")) {
+            st.cfg.difficulty = "standard";
+        }
+    }
     st.configOpen = true;
     st.examOpen = false;
     st.paragraphOpen = !st.singleColumnMode;
@@ -775,7 +816,9 @@ void openParagraphForExam(const std::string& playerName, const std::string& lang
     st.cfg.source = "exam";
     if (!playerName.empty()) st.cfg.playerName = playerName;
     if (lang == "en" || lang == "hi") st.cfg.language = lang;
-    if (diff == "standard" || diff == "advanced" || diff == "ar") st.cfg.difficulty = diff;
+    if (diff == "advance") st.cfg.difficulty = "advanced";
+    else if (diff == "standard" || diff == "advanced" || diff == "ar") st.cfg.difficulty = diff;
+    else if (st.cfg.difficulty == "advance") st.cfg.difficulty = "advanced";
     if (st.cfg.difficulty == "ar") ArTypingBank::refreshIfNeeded();
     st.cfg.selectedParagraphId.clear();
     st.cfg.selectedParagraphTopic.clear();
@@ -822,6 +865,7 @@ void close() {
     st.configOpen = false;
     st.examOpen = false;
     st.paragraphOpen = false;
+    TypingTestGfx::trimTextCache();
 }
 
 void setUserName(const std::string& name) {
@@ -916,7 +960,10 @@ void setSelection(const std::string& lang, const std::string& diff) {
 
 void setTestMode(const std::string& mode) {
     auto& st = TypingTestGfx::shared();
-    if (mode == "custom" || mode == "raw") st.cfg.testMode = mode;
+    if (mode == "custom" || mode == "raw") {
+        st.cfg.testMode = mode;
+        AppPrefs::update([&](AppPrefs::State& s) { s.ttTestMode = mode; });
+    }
 }
 
 const ConfigState& state() {

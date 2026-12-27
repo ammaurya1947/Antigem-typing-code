@@ -518,8 +518,6 @@ void clipOff() {
 //  Embedded Font System (Latin + Devanagari fallback via LearnTypingFonts)
 // ============================================================================
 enum FontKind { F_SANS = 0, F_SANS_B = 1, F_MONO = 2, F_MONO_B = 3 };
-static std::vector<unsigned char> gFontBytes[11];
-static bool gFontDecoded[11] = {};
 static std::unordered_map<int, TTF_Font*> gFonts;
 static std::list<int> gFontLru;
 static std::unordered_map<int, std::list<int>::iterator> gFontLruIt;
@@ -541,6 +539,7 @@ static std::unordered_map<uint64_t, TexEntry> gTex;
 static std::list<uint64_t> gTexOrder;           // O(1) LRU order for texture cache
 static std::unordered_map<uint64_t, MeasEntry> gMeasure;
 static std::list<uint64_t> gMeasureOrder;       // O(1) LRU order for measure cache
+static SDL_Renderer* gBoundRen = nullptr;
 static uint64_t gFrame = 0;
 static const uint64_t kTexLingerFrames = 120;
 static const size_t kMaxTexEntries = 1024;
@@ -549,27 +548,7 @@ static const size_t kMaxFonts = 64;
 static const size_t kMaxFbFonts = 32;
 
 const std::vector<unsigned char>& fontBytes(int idx) {
-    idx = std::clamp(idx, 0, 10);
-    if (gFontDecoded[idx]) return gFontBytes[idx];
-    gFontDecoded[idx] = true;
-    static int T[256]; static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 256; ++i) T[i] = -1;
-        const char* al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) T[(unsigned char)al[i]] = i;
-        init = true;
-    }
-    const char* s = LearnTypingFonts::FB64[idx];
-    std::vector<unsigned char>& out = gFontBytes[idx];
-    int val = 0, bits = -8;
-    for (; *s; ++s) {
-        int d = T[(unsigned char)*s];
-        if (d < 0) continue;
-        val = (val << 6) | d;
-        bits += 6;
-        if (bits >= 0) { out.push_back((unsigned char)((val >> bits) & 0xFF)); bits -= 8; }
-    }
-    return out;
+    return TTF_ScriptText::fb64Bytes(idx);
 }
 
 uint64_t hashStr(int kind, int px, const char* s, size_t n) {
@@ -590,6 +569,8 @@ TTF_Font* getDevaFallback(bool bold, int px) {
         if (lit != gFbFontLruIt.end()) gFbFontLru.splice(gFbFontLru.end(), gFbFontLru, lit->second);
         return it->second;
     }
+    TTF_Font* fb = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
+    if (!fb) return nullptr;
     while (gFbFonts.size() >= kMaxFbFonts && !gFbFontLru.empty()) {
         int oldKey = gFbFontLru.front();
         gFbFontLru.pop_front();
@@ -600,7 +581,6 @@ TTF_Font* getDevaFallback(bool bold, int px) {
             gFbFonts.erase(oit);
         }
     }
-    TTF_Font* fb = TTF_ScriptText::openDevaFont(bold, (float)px, TTF_HINTING_NORMAL);
     gFbFonts[fkey] = fb;
     gFbFontLruIt[fkey] = gFbFontLru.insert(gFbFontLru.end(), fkey);
     return fb;
@@ -613,16 +593,6 @@ TTF_Font* getFont(int kind, int px) {
         auto lit = gFontLruIt.find(key);
         if (lit != gFontLruIt.end()) gFontLru.splice(gFontLru.end(), gFontLru, lit->second);
         return it->second;
-    }
-    while (gFonts.size() >= kMaxFonts && !gFontLru.empty()) {
-        int oldKey = gFontLru.front();
-        gFontLru.pop_front();
-        gFontLruIt.erase(oldKey);
-        auto oit = gFonts.find(oldKey);
-        if (oit != gFonts.end()) {
-            if (oit->second) TTF_CloseFont(oit->second);
-            gFonts.erase(oit);
-        }
     }
     // Map kinds to embedded FB64 indices: 0->InterReg(0), 1->InterBold(3), 2->MonoReg(7), 3->MonoBold(8)
     static const int slotMap[4] = {0, 3, 7, 8};
@@ -637,8 +607,17 @@ TTF_Font* getFont(int kind, int px) {
         f = TTF_OpenFont(sysFb, (float)px);
         if (f && (kind == 1 || kind == 3)) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
     }
-    if (f) {
-        TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+    if (!f) return nullptr;
+    TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+    while (gFonts.size() >= kMaxFonts && !gFontLru.empty()) {
+        int oldKey = gFontLru.front();
+        gFontLru.pop_front();
+        gFontLruIt.erase(oldKey);
+        auto oit = gFonts.find(oldKey);
+        if (oit != gFonts.end()) {
+            if (oit->second) TTF_CloseFont(oit->second);
+            gFonts.erase(oit);
+        }
     }
     gFonts[key] = f;
     gFontLruIt[key] = gFontLru.insert(gFontLru.end(), key);
@@ -646,15 +625,7 @@ TTF_Font* getFont(int kind, int px) {
 }
 
 TexEntry* makeTex(uint64_t key, int kind, int px, const char* s) {
-    while (gTex.size() >= kMaxTexEntries && !gTexOrder.empty()) {
-        uint64_t oldKey = gTexOrder.front();
-        gTexOrder.pop_front();
-        auto oit = gTex.find(oldKey);
-        if (oit != gTex.end()) {
-            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
-            gTex.erase(oit);
-        }
-    }
+    if (!G.ren) return nullptr;
     TTF_Font* f = getFont(kind, px);
     TTF_Font* df = getDevaFallback(kind == 1 || kind == 3, px);
     TexEntry e;
@@ -669,19 +640,30 @@ TexEntry* makeTex(uint64_t key, int kind, int px, const char* s) {
             if (e.tex) SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_NEAREST);
         }
     }
-    e.failed = (e.tex == nullptr);
+    if (!e.tex) return nullptr;
+    while (gTex.size() >= kMaxTexEntries && !gTexOrder.empty()) {
+        uint64_t oldKey = gTexOrder.front();
+        gTexOrder.pop_front();
+        auto oit = gTex.find(oldKey);
+        if (oit != gTex.end()) {
+            if (oit->second.tex) SDL_DestroyTexture(oit->second.tex);
+            gTex.erase(oit);
+        }
+    }
+    e.failed = false;
     e.it = gTexOrder.insert(gTexOrder.end(), key);
     TexEntry& stored = (gTex[key] = e);
-    return stored.failed ? nullptr : &stored;
+    return &stored;
 }
 TexEntry* getTex(int kind, int px, const std::string& s) {
     if (s.empty()) return nullptr;
     uint64_t key = hashStr(kind, px, s.data(), s.size());
     auto it = gTex.find(key);
     if (it != gTex.end()) {
+        if (it->second.failed || !it->second.tex) return nullptr;
         it->second.used = gFrame;
         gTexOrder.splice(gTexOrder.end(), gTexOrder, it->second.it);
-        return it->second.failed ? nullptr : &it->second;
+        return &it->second;
     }
     return makeTex(key, kind, px, s.c_str());
 }
@@ -690,9 +672,10 @@ TexEntry* getGlyph(int kind, int px, char ch) {
     uint64_t key = hashStr(kind, px, b, 1);
     auto it = gTex.find(key);
     if (it != gTex.end()) {
+        if (it->second.failed || !it->second.tex) return nullptr;
         it->second.used = gFrame;
         gTexOrder.splice(gTexOrder.end(), gTexOrder, it->second.it);
-        return it->second.failed ? nullptr : &it->second;
+        return &it->second;
     }
     return makeTex(key, kind, px, b);
 }
@@ -707,6 +690,7 @@ void flushTextCaches(bool all) {
         gFbFonts.clear(); gFbFontLru.clear(); gFbFontLruIt.clear();
         gMeasure.clear();
         gMeasureOrder.clear();
+        gBoundRen = nullptr;
         return;
     }
     // O(evicted) front pop since gTexOrder is sorted oldest->newest by used frame.
@@ -899,6 +883,7 @@ struct PdfJob {
     std::vector<std::vector<uint8_t>> pages;
     App exportA;
     Gfx exportG;
+    Layout exportL;
     SDL_BlendMode savedBlend = SDL_BLENDMODE_BLEND;
     bool generating() const { return phase == PdfPhase::Generating || phase == PdfPhase::Writing; }
 };
@@ -2139,7 +2124,10 @@ void drawTele() {
         const auto& lg = KeymapHeatmap::legendItems();
         float lpx = 8.6f;
         float maxW = L.board.w;
-        std::vector<std::vector<size_t>> rows(1);
+        static std::vector<std::vector<size_t>> rows;
+        if (rows.empty()) rows.emplace_back();
+        rows.resize(1);
+        rows[0].clear();
         float rx = 0.f;
         for (size_t i = 0; i < lg.size(); ++i) {
             float iw = 11.f + tw(F_SANS_B, lpx, lg[i].label);
@@ -2289,7 +2277,8 @@ void drawChartTooltip() {
     int i = (int)std::lround(clampf(A.tipIdx, 0.f, (float)S.tlNet.size() - 1));
     float px, netV = idxLerp(A.tipIdx, false, &px);
     float py = chartYv(netV);
-    const auto& words = (i < (int)S.tlWords.size()) ? S.tlWords[i] : std::vector<TypingBackend::WordPair>{};
+    static const std::vector<TypingBackend::WordPair> kEmpty;
+    const auto& words = (i >= 0 && i < (int)S.tlWords.size()) ? S.tlWords[i] : kEmpty;
     std::string l1 = "Net WPM: " + std::to_string((int)std::lround(S.tlNet[i]));
     std::string l2 = "Raw WPM: " + std::to_string((int)std::lround(S.tlRaw[i]));
     std::string clean = S.tlErr[i] > 0 ? ("Key errors: " + std::to_string(S.tlErr[i])) : "Clean interval (0 mistakes)";
@@ -2383,7 +2372,8 @@ void drawOverlays() {
                 if (c >= 0 && c < (int)rowSpec.size()) {
                     R anchor{};
                     for (const auto& hk : L.keys) if (hk.r == r && hk.c == c) { anchor = hk.box; break; }
-                    const auto& ww = (r < KeymapHeatmap::NUM_ROWS && c < 20) ? S.keyWrongWords[sh][r][c] : std::vector<TypingBackend::WordPair>{};
+                    static const std::vector<TypingBackend::WordPair> kEmpty;
+                    const auto& ww = (r >= 0 && r < KeymapHeatmap::NUM_ROWS && c >= 0 && c < 20) ? S.keyWrongWords[sh][r][c] : kEmpty;
                     drawKeyPopover(anchor, rowSpec[(size_t)c], S.keyGrid[sh].at(r, c), ww);
                 }
             } else {
@@ -2552,8 +2542,8 @@ std::string findExecutable(const char* name) {
     return "";
 }
 
-void pdfObjNum(std::ofstream& f, std::vector<long>& offs, int num) {
-    offs.push_back((long)f.tellp());
+void pdfObjNum(std::ofstream& f, std::vector<int64_t>& offs, int num) {
+    offs.push_back((int64_t)f.tellp());
     f << num << " 0 obj\n";
 }
 
@@ -2561,10 +2551,12 @@ bool writeReviewPdf(const std::string& path, const std::vector<std::vector<uint8
                     int pw, int ph, std::string& err) {
     std::ofstream f(path, std::ios::binary);
     if (!f) { err = "cannot write file"; return false; }
-    auto put = [&](const std::string& s) { f.write(s.data(), (std::streamsize)s.size()); };
+    auto put = [&](const std::string& s) {
+        if (!f.fail()) f.write(s.data(), (std::streamsize)s.size());
+    };
     put("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
-    std::vector<long> offs;
+    std::vector<int64_t> offs;
     offs.reserve(2 + pages.size() * 3);
     pdfObjNum(f, offs, 1);
     put("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -2595,31 +2587,43 @@ bool writeReviewPdf(const std::string& path, const std::vector<std::vector<uint8
         put("<< /Type /XObject /Subtype /Image /Width " + std::to_string(pw) + " /Height " +
             std::to_string(ph) + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length " +
             std::to_string(z.size()) + " >>\nstream\n");
-        f.write((const char*)z.data(), (std::streamsize)z.size());
+        if (!f.fail()) f.write((const char*)z.data(), (std::streamsize)z.size());
         put("\nendstream\nendobj\n");
+        if (f.fail()) { err = "write failed"; return false; }
     }
 
-    long xrefPos = (long)f.tellp();
+    int64_t xrefPos = (int64_t)f.tellp();
+    if (xrefPos < 0) { err = "tellp failed"; return false; }
     int nObj = 2 + (int)pages.size() * 3;
     put("xref\n0 " + std::to_string(nObj + 1) + "\n0000000000 65535 f \n");
-    for (long pos : offs) {
+    for (int64_t pos : offs) {
+        if (pos < 0) { err = "tellp failed"; return false; }
         char line[40];
-        std::snprintf(line, sizeof line, "%010ld 00000 n \n", pos);
+        std::snprintf(line, sizeof line, "%010lld 00000 n \n", (long long)pos);
         put(line);
     }
     put("trailer\n<< /Size " + std::to_string(nObj + 1) + " /Root 1 0 R >>\nstartxref\n" +
         std::to_string(xrefPos) + "\n%%EOF\n");
     f.flush();
-    if (!f.good()) { err = "write failed"; return false; }
+    if (f.fail() || !f.good()) { err = "write failed"; return false; }
     return true;
 }
 
-bool compressPageImage(const std::vector<uint8_t>& rgba, int pw, int ph, std::vector<uint8_t>& out) {
-    std::vector<uint8_t> rgb((size_t)pw * ph * 3);
-    for (size_t k = 0, n = (size_t)pw * ph; k < n; k++) {
-        rgb[k * 3 + 0] = rgba[k * 4 + 0];
-        rgb[k * 3 + 1] = rgba[k * 4 + 1];
-        rgb[k * 3 + 2] = rgba[k * 4 + 2];
+bool compressPageImageSurface(const SDL_Surface* conv, std::vector<uint8_t>& out) {
+    if (!conv || !conv->pixels) return false;
+    const int pw = conv->w, ph = conv->h;
+    const int64_t nPix = (int64_t)pw * (int64_t)ph;
+    if (pw <= 0 || ph <= 0 || nPix <= 0 || nPix > (64LL << 20)) return false;
+    std::vector<uint8_t> rgb((size_t)nPix * 3);
+    const uint8_t* src = static_cast<const uint8_t*>(conv->pixels);
+    for (int y = 0; y < ph; ++y) {
+        const uint8_t* row = src + (size_t)y * (size_t)conv->pitch;
+        uint8_t* dst = rgb.data() + (size_t)y * (size_t)pw * 3;
+        for (int x = 0; x < pw; ++x) {
+            dst[x * 3 + 0] = row[x * 4 + 0];
+            dst[x * 3 + 1] = row[x * 4 + 1];
+            dst[x * 3 + 2] = row[x * 4 + 2];
+        }
     }
     uLongf bound = compressBound((uLong)rgb.size());
     out.resize(bound);
@@ -2700,11 +2704,19 @@ void failPdfJob(const std::string& err) {
 }
 
 void startPdfJob() {
-    if (P.generating()) return;
+    if (P.generating() || !G.ren) return;
     resetPdfJob();
-    float k = clampf(1240.f / std::max(240.f, L.W), 1.5f, 3.2f);
-    int pw = (int)std::lround(L.W * k);
-    int ph = (int)std::lround((double)pw * 297.0 / 210.0);
+    int maxTex = 4096;
+    if (SDL_PropertiesID props = SDL_GetRendererProperties(G.ren)) {
+        Sint64 mt = SDL_GetNumberProperty(props, SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 4096);
+        if (mt > 0) maxTex = (int)std::min<Sint64>(mt, 16384);
+    }
+    int maxWLimit = std::min(1654, maxTex);
+    float layoutW = std::max(240.f, L.W);
+    float kMax = std::min(3.2f, std::min((float)maxWLimit / layoutW, ((float)maxTex * 210.f / 297.f) / layoutW));
+    float k = std::min(kMax, std::max(0.25f, 1240.f / layoutW));
+    int pw = std::min(maxWLimit, (int)std::lround(layoutW * k));
+    int ph = std::min(maxTex, (int)std::lround((double)pw * 297.0 / 210.0));
     if (pw < 64 || ph < 64 || L.contentH <= 1.f) { failPdfJob("nothing to render"); return; }
     float pageHdp = (float)ph / k;
     int nPages = std::max(1, (int)std::ceil((L.contentH - 0.01f) / pageHdp));
@@ -2718,6 +2730,7 @@ void startPdfJob() {
 
     App savedA = A;
     Gfx savedG = G;
+    P.exportL = L;
     SDL_GetRenderDrawBlendMode(G.ren, &P.savedBlend);
     flushTextCaches(true);
     SDL_Texture* tex = SDL_CreateTexture(G.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, pw, ph);
@@ -2759,18 +2772,20 @@ void startPdfJob() {
 
 bool renderNextPdfPage() {
     if (P.phase != PdfPhase::Generating || P.nextPage >= P.nPages) return true;
-    if (!P.tex) { failPdfJob("render target missing"); return false; }
+    if (!P.tex || !G.ren) { failPdfJob("render target missing"); return false; }
 
     App uiA = A;
     Gfx uiG = G;
+    Layout uiL = L;
     SDL_Rect uiClip = gViewportClip;
     bool uiHasClip = gHasViewportClip;
     SDL_BlendMode uiBlend = SDL_BLENDMODE_BLEND;
     SDL_GetRenderDrawBlendMode(G.ren, &uiBlend);
+    SDL_Texture* prevTarget = SDL_GetRenderTarget(G.ren);
 
-    flushTextCaches(true);
     A = P.exportA;
     G = P.exportG;
+    L = P.exportL;
     gExporting = true;
     gExportPageH = P.pageHdp;
     gHasViewportClip = false;
@@ -2822,12 +2837,9 @@ bool renderNextPdfPage() {
             err = "unexpected page surface";
             ok = false;
         } else {
-            std::vector<uint8_t> rgba((size_t)P.pw * P.ph * 4);
-            const uint8_t* src = (const uint8_t*)conv->pixels;
-            for (int y = 0; y < P.ph; y++)
-                std::memcpy(rgba.data() + (size_t)y * P.pw * 4, src + (size_t)y * conv->pitch, (size_t)P.pw * 4);
+            bool compOk = compressPageImageSurface(conv, comp);
             SDL_DestroySurface(conv);
-            if (!compressPageImage(rgba, P.pw, P.ph, comp)) {
+            if (!compOk) {
                 err = "image compression failed";
                 ok = false;
             }
@@ -2835,9 +2847,9 @@ bool renderNextPdfPage() {
     }
     if (ok) P.pages.push_back(std::move(comp));
 
-    SDL_SetRenderTarget(G.ren, nullptr);
+    SDL_SetRenderTarget(G.ren, prevTarget);
     SDL_SetRenderClipRect(G.ren, nullptr);
-    A = uiA; G = uiG;
+    A = uiA; G = uiG; L = uiL;
     gExporting = false; gExportPageH = 0.f;
     gViewportClip = uiClip; gHasViewportClip = uiHasClip;
     SDL_SetRenderDrawBlendMode(G.ren, uiBlend);
@@ -2857,7 +2869,11 @@ void finishPdfJob() {
     char stamp[64];
     std::time_t now = std::time(nullptr);
     std::tm lt{};
-    localtime_r(&now, &lt);
+#if defined(_WIN32)
+    if (localtime_s(&lt, &now) != 0) lt = std::tm{};
+#else
+    if (localtime_r(&now, &lt) == nullptr) lt = std::tm{};
+#endif
     std::strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", &lt);
     int wpm = (int)std::lround(S.netWpm);
     std::string path = dir + "/typing_review_" + std::to_string(wpm) + "wpm_" + stamp + ".pdf";
@@ -2904,6 +2920,12 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh,
         S.tlRaw = {S.rawWpm, S.rawWpm};
         S.tlErr = {0, S.keysError};
         S.tlWords.resize(2);
+    } else {
+        const size_t n = S.tlNet.size();
+        S.tlLabels.resize(n);
+        S.tlRaw.resize(n, 0.f);
+        S.tlErr.resize(n, 0);
+        S.tlWords.resize(n);
     }
 
     A.flipT.assign(S.paragraph.size(), 0.f);
@@ -3035,6 +3057,10 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
 
 bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     if (!A.open || !ren) return false;
+    if (gBoundRen != ren) {
+        flushTextCaches(true);
+        gBoundRen = ren;
+    }
     G.ren = ren;
     gFrame++;
     dt = std::clamp(dt, 0.0005f, 0.05f);
@@ -3188,6 +3214,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
     A.conf.erase(std::remove_if(A.conf.begin(), A.conf.end(), [](const Conf& c) { return c.alpha <= 0; }), A.conf.end());
     for (auto& s : A.sparks) { s.vx *= std::exp(-2.8f * dt); s.vy *= std::exp(-2.8f * dt); s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt; }
+    A.sparks.erase(std::remove_if(A.sparks.begin(), A.sparks.end(), [](const Spark& s) { return s.life <= 0.f; }), A.sparks.end());
 
     // Render cleanly with clip separating scrollable dashboard and fixed bottom footer buttons
     SDL_SetRenderTarget(G.ren, nullptr);
@@ -3237,7 +3264,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 }
 
 void resetAssets() {
-    if (!A.open) return;
+    resetPdfJob();
     flushTextCaches(true);
     A.layoutDirty = true;
 }

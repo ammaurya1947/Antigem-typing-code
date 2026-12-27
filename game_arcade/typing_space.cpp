@@ -2,6 +2,7 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
@@ -215,6 +216,11 @@ struct TexLru {
         order.clear();
         map.clear();
     }
+
+    void drop() {
+        order.clear();
+        map.clear();
+    }
 };
 
 static TexLru<int> g_round(MAX_ROUND_CACHE);
@@ -223,6 +229,11 @@ static TexLru<uint64_t> g_ring(MAX_RING_CACHE);
 static void clearRoundCache() {
     g_round.clear();
     g_ring.clear();
+}
+
+static void dropRoundCache() {
+    g_round.drop();
+    g_ring.drop();
 }
 
 static SDL_Texture* roundTexture(int r) {
@@ -248,8 +259,10 @@ static SDL_Texture* roundTexture(int r) {
 
     SDL_Texture* tex = SDL_CreateTextureFromSurface(g_rd, surf);
     SDL_DestroySurface(surf);
-    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    g_round.put(r, tex);
+    if (tex) {
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        g_round.put(r, tex);
+    }
     return tex;
 }
 
@@ -280,8 +293,10 @@ static SDL_Texture* ringTexture(int r, int bw) {
 
     SDL_Texture* tex = SDL_CreateTextureFromSurface(g_rd, surf);
     SDL_DestroySurface(surf);
-    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    g_ring.put(key, tex);
+    if (tex) {
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        g_ring.put(key, tex);
+    }
     return tex;
 }
 
@@ -859,7 +874,7 @@ static void drawSprite(int id, float cx, float cy, float wU, float hU, Color tin
     if (!t) return;
 
     SDL_SetTextureColorMod(t, tint.r, tint.g, tint.b);
-    SDL_SetTextureAlphaMod(t, static_cast<Uint8>(std::lround(tint.a * clamp01(alpha))));
+    SDL_SetTextureAlphaMod(t, static_cast<Uint8>(std::lround(tint.a * clamp01(alpha) * g_uiAlpha)));
 
     int px = world ? WX(cx) : UX(cx);
     int py = world ? WY(cy) : UY(cy);
@@ -991,6 +1006,12 @@ public:
             a = FontAtlas{};
         }
         builtBig = false;
+    }
+
+    void drop() {
+        for (FontAtlas& a : fa_) a = FontAtlas{};
+        builtBig = false;
+        builtScale = -1.0f;
     }
 
     int height(FontSlot f) const { return fa_[f].height; }
@@ -1135,6 +1156,7 @@ struct Settings {
 static const int MAX_START_LEVEL = 10;
 
 static Settings g_set;
+static std::atomic<bool> g_soundOn{true};
 static SDL_Texture* g_bg = nullptr;
 static int g_bgW = 0, g_bgH = 0;
 
@@ -1252,18 +1274,18 @@ static void loadSave() {
         if (std::sscanf(line.c_str(), "%63s %d", key, &val) != 2) continue;
 
         std::string k = key;
-        if (k == "sound") g_set.sound = val != 0;
+        if (k == "sound") { g_set.sound = val != 0; g_soundOn.store(g_set.sound, std::memory_order_relaxed); }
         else if (k == "startlevel") g_set.startLevel = std::max(1, std::min(MAX_START_LEVEL, val));
         else if (k == "autoinc") g_set.autoIncrease = val != 0;
-        else if (k == "games") g_stats.gamesPlayed = val;
-        else if (k == "words") g_stats.wordsTyped = val;
-        else if (k == "chars") g_stats.charsTyped = val;
-        else if (k == "correct") g_stats.totalCorrect = val;
-        else if (k == "wrong") g_stats.totalWrong = val;
-        else if (k == "bestwpm") g_stats.bestWpm = val;
-        else if (k == "score0") g_stats.highScore[0] = val;
-        else if (k == "combo") g_stats.highCombo = val;
-        else if (k == "destroyed") g_stats.enemiesDestroyed = val;
+        else if (k == "games") g_stats.gamesPlayed = std::max(0, val);
+        else if (k == "words") g_stats.wordsTyped = std::max(0, val);
+        else if (k == "chars") g_stats.charsTyped = std::max(0, val);
+        else if (k == "correct") g_stats.totalCorrect = std::max(0, val);
+        else if (k == "wrong") g_stats.totalWrong = std::max(0, val);
+        else if (k == "bestwpm") g_stats.bestWpm = std::max(0, val);
+        else if (k == "score0") g_stats.highScore[0] = std::max(0, val);
+        else if (k == "combo") g_stats.highCombo = std::max(0, val);
+        else if (k == "destroyed") g_stats.enemiesDestroyed = std::max(0, val);
         else if (k == "level") g_stats.highLevel = std::max(1, val);
     }
 }
@@ -1312,6 +1334,13 @@ static uint32_t g_noise = 22222u;
 static const int ECHO_LEN = 9000;
 static float g_echoBuf[ECHO_LEN] = {};
 static int g_echoPos = 0;
+
+static void resetAudioState() {
+    for (Voice& v : g_voices) v = Voice{};
+    std::memset(g_echoBuf, 0, sizeof(g_echoBuf));
+    g_echoPos = 0;
+    g_mus = Music{};
+}
 
 static void addVoiceRaw(int kind, float f0, float f1, float dur, float vol, float delay, float attack, float vib) {
     for (Voice& v : g_voices) {
@@ -1368,7 +1397,7 @@ static void renderAudio(Sint16* out, int n) {
 
     for (int i = 0; i < n; ++i) {
         // music sequencer
-        if (g_mus.on && g_set.sound) {
+        if (g_mus.on && g_soundOn.load(std::memory_order_relaxed)) {
             const int st = std::max(0, std::min(2, g_mus.style));
             float stepLen = 60.0f / (st == 0 ? 98.0f : (st == 1 ? 108.0f : 118.0f)) * 0.5f;
             stepLen /= (1.0f + 0.18f * g_mus.intensity);
@@ -1483,7 +1512,7 @@ static void initAudio() {
 
 static void tone(int kind, float f0, float f1, float dur, float vol, float delay = 0.0f,
                  float attack = 0.004f, float vib = 0.0f) {
-    if (!g_audio || !g_set.sound) return;
+    if (!g_audio || !g_soundOn.load(std::memory_order_relaxed)) return;
 
     SDL_LockAudioStream(g_audio);
     addVoiceRaw(kind, f0, f1, dur, vol, delay, attack, vib);
@@ -2647,6 +2676,7 @@ static void updateEnemyMotion(Enemy& e, float sp, float dt) {
     float margin = e.size * 0.5f + 16.0f;
     float laneX0 = margin, laneX1 = V.ww - margin;
     ScreenNorm::laneBounds(V.ww, margin, laneX0, laneX1);
+    e.baseX = clampf(e.baseX, laneX0, laneX1);
 
     switch (e.type) {
     case ET_GUNSHIP: {
@@ -2660,7 +2690,9 @@ static void updateEnemyMotion(Enemy& e, float sp, float dt) {
         e.state = 1;
         e.x = clampf(e.baseX + std::sin(e.age * 0.7f + e.phase) * 110.0f, laneX0, laneX1);
         e.y = hoverY + std::sin(e.age * 1.6f) * 7.0f;
+        float prevAux = e.aux;
         e.aux -= dt;
+        if (prevAux >= 0.75f && e.aux < 0.75f) sfxCharge();
 
         if (e.aux < 0.75f && e.aux > 0.0f) {                 // charging glow warns before the shot
             float k = 1.0f - e.aux / 0.75f;
@@ -2688,8 +2720,6 @@ static void updateEnemyMotion(Enemy& e, float sp, float dt) {
             }
             sfxEnemyShot();
             spawnRing(e.x, e.y + e.size * 0.45f, 90.0f, 0.3f, rgb(255, 90, 90));
-        } else if (e.aux > 3.3f) {
-            sfxCharge();
         }
         break;
     }
@@ -3121,10 +3151,11 @@ static void drawCloseButton() {
     float base = 0.7853982f + hv * 1.5707963f;
     Color c = mix(rgb(255, 150, 152), WHITE, clamp01(hv * 0.6f + pr * 0.5f));
 
+    float oy = V.yOff + g_uiOffY;
     for (int k = 0; k < 2; ++k) {
         float a = base + k * 1.5707963f;
         float dx = std::cos(a) * s, dy = std::sin(a) * s;
-        lineP((cx - dx) * S, (cy - dy) * S + g_uiOffY, (cx + dx) * S, (cy + dy) * S + g_uiOffY, 2.7f * S, c);
+        lineP((cx - dx) * S, (cy - dy) * S + oy, (cx + dx) * S, (cy + dy) * S + oy, 2.7f * S, c);
     }
 }
 
@@ -3146,7 +3177,7 @@ static void drawMuteButton() {
     float cx = x + w * 0.5f - 4.0f, cy = y + h * 0.5f;
     Color ic = g_set.sound ? mix(rgb(170, 192, 222), WHITE, hv) : rgb(112, 126, 150);
     const float u = 0.8f;
-    float oy = g_uiOffY;
+    float oy = V.yOff + g_uiOffY;
 
     fill(SDL_Rect{static_cast<int>((cx - 9.0f * u) * S), static_cast<int>((cy - 4.5f * u) * S) + static_cast<int>(oy), PS(5.0f * u), PS(9.0f * u)}, ic);
     float cone[8] = {(cx - 5.0f * u) * S, (cy - 4.5f * u) * S + oy, (cx + 2.5f * u) * S, (cy - 10.0f * u) * S + oy,
@@ -3859,17 +3890,37 @@ static bool tapSelect(int px, int py) {
 // screen scale and then reused by run(), so starting the game from the hub is instant.
 static bool g_hubReady = false;
 static bool g_assetsBaked = false;
+static SDL_Renderer* g_boundRd = nullptr;
 static int g_hubW = 0, g_hubH = 0;
 static float g_hubSn = 1.0f;
-void hubInvalidate() {
+
+static void resetGpuAssetState(bool destroyTex) {
+    if (destroyTex) {
+        clearRoundCache();
+        g_text.clear();
+        freeAssets();
+        if (g_bg) SDL_DestroyTexture(g_bg);
+    } else {
+        dropRoundCache();
+        g_text.drop();
+        for (SDL_Texture*& t : g_sprite) t = nullptr;
+        g_glow = nullptr;
+    }
+    g_bg = nullptr;
     g_hubReady = false;
     g_assetsBaked = false;
     g_bgW = g_bgH = 0;
     g_text.builtScale = -1.0f;
     g_text.builtBig = false;
+    g_boundRd = nullptr;
+}
+void hubInvalidate() {
+    resetGpuAssetState(g_boundRd != nullptr);
 }
 void hubPrepare(SDL_Renderer* rdr, int nW, int nH) {
+    if (g_boundRd && g_boundRd != rdr) resetGpuAssetState(false);
     g_rd = rdr;
+    g_boundRd = rdr;
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
     g_ptrX = g_ptrY = -1;
     float Sn = nH / WORLD_H;
@@ -3906,6 +3957,10 @@ void hubRender(int iw, int ih, float Sp, int steps) {
 
 static bool e_quit = false;
 static bool e_assetsDirty = false;
+static bool e_hasFinger = false;
+static SDL_FingerID e_fingerId = 0;
+static int e_lastKeyCh = 0;
+static Uint64 e_lastKeyTs = 0;
 static float e_dtSmooth = 1.0f / 60.0f;
 static int e_lastTheme = -1;
 static int e_lastScr = -1;
@@ -3923,7 +3978,7 @@ static void eActivate(int id) {
     case B_LVL_DN:  eChangeLevel(-1); break;
     case B_LVL_UP:  eChangeLevel(+1); break;
     case B_AUTO:    g_set.autoIncrease = !g_set.autoIncrease; writeSave(); sfxUi(); break;
-    case B_SOUND:   g_set.sound = !g_set.sound; writeSave(); sfxUi(); break;
+    case B_SOUND:   g_set.sound = !g_set.sound; g_soundOn.store(g_set.sound, std::memory_order_relaxed); writeSave(); sfxUi(); break;
     case B_CLOSE:   e_quit = true; break;
     case B_RESUME:  sfxUi(); resumeGame(); break;
     case B_RESTART: sfxUi(); commitStats(); startGame(); break;
@@ -3933,19 +3988,26 @@ static void eActivate(int id) {
     }
 }
 void enterEmbed(SDL_Renderer* rd, int pw, int ph) {
+    if (g_boundRd && g_boundRd != rd) resetGpuAssetState(false);
     g_rd = rd;
+    g_boundRd = rd;
     SDL_SetRenderDrawBlendMode(g_rd, SDL_BLENDMODE_BLEND);
     loadSave();
+    resetAudioState();
     initAudio();
     initStars();
     resetGame();
     if (!g_assetsBaked) { bakeAssets(); g_assetsBaked = true; }
     e_quit = false;
     e_assetsDirty = false;
+    e_hasFinger = false;
+    e_lastKeyCh = 0;
+    e_lastKeyTs = 0;
     e_dtSmooth = 1.0f / 60.0f;
     e_lastTheme = (g_bg && g_hubReady && g_bgW == V.W && g_bgH == V.H) ? 0 : -1;
     e_lastScr = -1;
     e_lastHid = B_NONE;
+    g_btns.clear();
     g_pressed = B_NONE;
     g_ptrX = g_ptrY = -1;
     auto sm = ScreenNorm::compute(pw, ph);
@@ -3959,6 +4021,11 @@ void leaveEmbed() {
     toMenu();
     writeSave();
     if (g_audio) { SDL_DestroyAudioStream(g_audio); g_audio = nullptr; }
+    resetAudioState();
+    g_btns.clear();
+    g_pressed = B_NONE;
+    e_hasFinger = false;
+    e_lastKeyCh = 0;
     g_rd = nullptr;
 }
 void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
@@ -3973,6 +4040,21 @@ void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
     case SDL_EVENT_RENDER_DEVICE_RESET:
     case SDL_EVENT_RENDER_TARGETS_RESET:
         e_assetsDirty = true;
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        if (g_screen == SC_PLAY && G.intro <= 0.0f && e.text.text) {
+            for (const unsigned char* p = reinterpret_cast<const unsigned char*>(e.text.text); *p; ++p) {
+                char c = static_cast<char>(std::tolower(*p));
+                if (c >= 'a' && c <= 'z') {
+                    if (c == e_lastKeyCh && e.text.timestamp >= e_lastKeyTs &&
+                        (e.text.timestamp - e_lastKeyTs) < 50000000ULL) {
+                        e_lastKeyCh = 0;
+                        continue;
+                    }
+                    onChar(c);
+                }
+            }
+        }
         break;
     case SDL_EVENT_KEY_DOWN: {
         SDL_Keycode k = e.key.key;
@@ -3993,43 +4075,61 @@ void onEventEmbed(const SDL_Event& e, int lx, int ly, bool inside) {
         } else if (g_screen == SC_PLAY && !mod) {
             if (k == SDLK_BACKSPACE) onBackspace();
             else if (k == SDLK_TAB) cycleTarget();
-            else if (k >= SDLK_A && k <= SDLK_Z && !e.key.repeat)
-                onChar(static_cast<char>('a' + (k - SDLK_A)));
+            else if (k >= SDLK_A && k <= SDLK_Z && !e.key.repeat) {
+                char ch = static_cast<char>('a' + (k - SDLK_A));
+                e_lastKeyCh = ch;
+                e_lastKeyTs = e.key.timestamp;
+                onChar(ch);
+            }
         }
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        if (inside) { g_ptrX = lx; g_ptrY = ly; }
+        else { g_ptrX = g_ptrY = -1; }
+        break;
     case SDL_EVENT_FINGER_MOTION:
-        if (inside) { g_ptrX = lx; g_ptrY = ay; }
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
+        if (inside) { g_ptrX = lx; g_ptrY = ly; }
         else { g_ptrX = g_ptrY = -1; }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT && inside) {
-            g_pressed = hitBtn(lx, ay);
+            g_pressed = hitBtn(lx, ly);
             if (g_screen == SC_PLAY && g_pressed == B_NONE) tapSelect(lx, ay);
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (e.button.button == SDL_BUTTON_LEFT) {
-            int id = inside ? hitBtn(lx, ay) : B_NONE;
+            int id = inside ? hitBtn(lx, ly) : B_NONE;
             if (id != B_NONE && id == g_pressed) eActivate(id);
             g_pressed = B_NONE;
         }
         break;
     case SDL_EVENT_FINGER_DOWN:
-        if (inside) {
-            g_ptrX = lx; g_ptrY = ay;
-            g_pressed = hitBtn(lx, ay);
-            if (g_screen == SC_PLAY && g_pressed == B_NONE) tapSelect(lx, ay);
-        }
+        if (!inside || e_hasFinger) break;
+        e_hasFinger = true;
+        e_fingerId = e.tfinger.fingerID;
+        g_ptrX = lx; g_ptrY = ly;
+        g_pressed = hitBtn(lx, ly);
+        if (g_screen == SC_PLAY && g_pressed == B_NONE) tapSelect(lx, ay);
         break;
     case SDL_EVENT_FINGER_UP:
+        if (!e_hasFinger || e.tfinger.fingerID != e_fingerId) break;
+        e_hasFinger = false;
         if (inside) {
-            int id = hitBtn(lx, ay);
+            int id = hitBtn(lx, ly);
             if (id != B_NONE && id == g_pressed) eActivate(id);
         }
         g_pressed = B_NONE;
         g_ptrX = g_ptrY = -1;
+        break;
+    case SDL_EVENT_FINGER_CANCELED:
+        if (e_hasFinger && e.tfinger.fingerID == e_fingerId) {
+            e_hasFinger = false;
+            g_pressed = B_NONE;
+            g_ptrX = g_ptrY = -1;
+        }
         break;
     default: break;
     }
@@ -4041,19 +4141,21 @@ bool stepAndDrawEmbed(float rawDt, int pw, int ph) {
     auto sm = ScreenNorm::compute(pw, ph);
     V.W = std::max(1, pw); V.H = std::max(1, ph);
     V.S = sm.scale; V.ww = sm.worldW; V.yOff = sm.yOffset;
-    if (std::fabs(V.S - g_text.builtScale) > 0.002f) {
+    bool needTextRebuild = std::fabs(V.S - g_text.builtScale) > 0.002f;
+    if (e_assetsDirty) {
+        e_assetsDirty = false;
+        resetGpuAssetState(g_boundRd != nullptr);
+        g_boundRd = g_rd;
+        bakeAssets();
+        g_assetsBaked = true;
+        g_text.build(V.S, true);
+        e_lastTheme = -1;
+    } else if (needTextRebuild) {
         clearRoundCache();
         g_text.build(V.S, true);
         e_lastTheme = -1;
     } else if (!g_text.builtBig) {
         g_text.ensureBig();
-    }
-    if (e_assetsDirty) {
-        e_assetsDirty = false;
-        clearRoundCache();
-        g_text.build(V.S, true);
-        bakeAssets();
-        e_lastTheme = -1;
     }
     if (e_lastTheme != 0 || !g_bg || g_bgW != V.W || g_bgH != V.H) {
         bakeBackground();

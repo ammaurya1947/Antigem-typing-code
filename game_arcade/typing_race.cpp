@@ -30,8 +30,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
-#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -365,17 +365,26 @@ static bool decodeRaceStart(const std::vector<uint8_t>& d, RaceStartInfo& o) {
     return r.ok && !o.text.empty();
 }
 struct RaceStateInfo { uint64_t serverMs = 0, forcedEndMs = 0; int n = 0; RacerSnap s[4]; };
+static std::string cleanPlayerName(const std::string& n) {
+    std::string o;
+    for (unsigned char c : n) if (c >= 32 && c <= 126 && c != '|' && c != '=') o += (char)c;
+    while (!o.empty() && o.front() == ' ') o.erase(o.begin());
+    while (!o.empty() && o.back() == ' ') o.pop_back();
+    if (o.size() > 14) o.resize(14);
+    return o;
+}
+
 static bool decodeRaceState(const std::vector<uint8_t>& d, RaceStateInfo& o) {
     Reader r(d); o.serverMs = r.u64(); o.forcedEndMs = r.u64(); o.n = r.u8();
     if (o.n > 4) return false;
-    for (int i = 0; i < o.n; i++) o.s[i] = getSnap(r);
+    for (int i = 0; i < o.n; i++) { o.s[i] = getSnap(r); if (o.s[i].slot >= 4) return false; }
     return r.ok;
 }
 struct RaceEndInfo { int n = 0; RacerSnap s[4]; uint8_t winner = 255, best = 255; uint16_t textLen = 0; };
 static bool decodeRaceEnd(const std::vector<uint8_t>& d, RaceEndInfo& o) {
     Reader r(d); o.winner = r.u8(); o.best = r.u8(); o.textLen = r.u16(); o.n = r.u8();
     if (o.n > 4) return false;
-    for (int i = 0; i < o.n; i++) o.s[i] = getSnap(r);
+    for (int i = 0; i < o.n; i++) { o.s[i] = getSnap(r); if (o.s[i].slot >= 4) return false; }
     return r.ok;
 }
 
@@ -438,10 +447,11 @@ static bool wsParse(std::vector<uint8_t>& buf, FrameBuffer& in, std::vector<uint
     size_t pos = 0;
     for (;;) {
         if (buf.size() - pos < 2) break;
-        uint8_t b0 = buf[pos], b1 = buf[pos + 1]; size_t len = b1 & 127, hdr = 2; bool masked = (b1 & 0x80) != 0;
-        if (len == 126) { if (buf.size() - pos < 4) break; len = (buf[pos + 2] << 8) | buf[pos + 3]; hdr = 4; }
-        else if (len == 127) { if (buf.size() - pos < 10) break; len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | buf[pos + 2 + i]; hdr = 10; }
-        if (len > 65536) return false;
+        uint8_t b0 = buf[pos], b1 = buf[pos + 1]; uint64_t len64 = b1 & 127; size_t hdr = 2; bool masked = (b1 & 0x80) != 0;
+        if (len64 == 126) { if (buf.size() - pos < 4) break; len64 = ((uint64_t)buf[pos + 2] << 8) | buf[pos + 3]; hdr = 4; }
+        else if (len64 == 127) { if (buf.size() - pos < 10) break; len64 = 0; for (int i = 0; i < 8; i++) len64 = (len64 << 8) | buf[pos + 2 + i]; hdr = 10; }
+        if (len64 > 65536) return false;
+        size_t len = (size_t)len64;
         size_t need = hdr + (masked ? 4 : 0) + len; if (buf.size() - pos < need) break;
         const uint8_t* key = &buf[pos + hdr]; uint8_t* pl = &buf[pos + hdr + (masked ? 4 : 0)];
         if (masked) for (size_t i = 0; i < len; i++) pl[i] ^= key[i & 3];
@@ -470,19 +480,51 @@ public:
     }
     void run(std::atomic<bool>& stop) {
         double lastTick = 0, lastStats = 0;
+#ifndef _WIN32
+        std::vector<pollfd> pfds;
+        std::vector<size_t> pIdx;
+#endif
         while (!stop) {
-            fd_set rd, wr; FD_ZERO(&rd); FD_ZERO(&wr); int maxfd = (int)listen_; FD_SET(listen_, &rd);
-            for (auto& c : conns_) { FD_SET(c->fd, &rd); if (!c->out.empty()) FD_SET(c->fd, &wr); maxfd = std::max(maxfd, (int)c->fd); }
+#ifdef _WIN32
+            fd_set rd, wr; FD_ZERO(&rd); FD_ZERO(&wr); int maxfd = (int)listen_;
+            bool listenOk = listen_ != SOCK_BAD;
+            if (listenOk) FD_SET(listen_, &rd);
+            for (auto& c : conns_) {
+                if (c->dead || c->fd == SOCK_BAD) continue;
+                FD_SET(c->fd, &rd); if (!c->out.empty()) FD_SET(c->fd, &wr); maxfd = std::max(maxfd, (int)c->fd);
+            }
             timeval tv; tv.tv_sec = 0; tv.tv_usec = 15000;
             select(maxfd + 1, &rd, &wr, nullptr, &tv);
             double t = nowSec();
-            if (FD_ISSET(listen_, &rd)) acceptAll(t);
+            if (listenOk && FD_ISSET(listen_, &rd)) acceptAll(t);
             for (auto& c : conns_) {
-                if (c->dead) continue;
+                if (c->dead || c->fd == SOCK_BAD) continue;
                 if (FD_ISSET(c->fd, &rd)) readConn(*c, t);
                 if (!c->dead && !c->out.empty()) writeConn(*c);
                 if (c->closeAfter && c->out.empty()) c->dead = true;
             }
+#else
+            pfds.clear(); pIdx.clear();
+            pfds.push_back(pollfd{listen_, POLLIN, 0});
+            for (size_t i = 0; i < conns_.size(); ++i) {
+                auto& c = conns_[i];
+                if (c->dead || c->fd == SOCK_BAD) continue;
+                short ev = POLLIN;
+                if (!c->out.empty()) ev |= POLLOUT;
+                pfds.push_back(pollfd{c->fd, ev, 0});
+                pIdx.push_back(i);
+            }
+            ::poll(pfds.data(), (nfds_t)pfds.size(), 15);
+            double t = nowSec();
+            if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) acceptAll(t);
+            for (size_t k = 0; k < pIdx.size(); ++k) {
+                auto& c = conns_[pIdx[k]];
+                if (c->dead) continue;
+                if (pfds[k + 1].revents & (POLLIN | POLLERR | POLLHUP)) readConn(*c, t);
+                if (!c->dead && !c->out.empty()) writeConn(*c);
+                if (c->closeAfter && c->out.empty()) c->dead = true;
+            }
+#endif
             if (t - lastTick >= 0.05) { lastTick = t; updateRooms(t); }
             if (t - lastStats >= 5.0) { lastStats = t; int online = 0, racing = 0; for (auto& kv : sessions_) if (kv.second.conn) online++; for (auto& kv : rooms_) if (kv.second.state == 1) racing += kv.second.count();
                 Writer w; w.u16((uint16_t)online); w.u16((uint16_t)racing); for (auto& c : conns_) if (!c->dead && c->session) sendTo(c.get(), S_STATS, w); }
@@ -595,25 +637,34 @@ private:
     }
     void sendErr(Conn& c, const std::string& m) { Writer w; w.str(m); sendTo(&c, S_ERROR, w); }
     void kick(Conn& c, const std::string& m) { Writer w; w.str(m); sendTo(&c, S_KICK, w); c.dead = true; }
-    void broadcast(Room& r, uint8_t type, const Writer& w) { for (int i = 0; i < 4; i++) if (r.sid[i]) sendTo(sessions_[r.sid[i]].conn, type, w); }
+    void broadcast(Room& r, uint8_t type, const Writer& w) {
+        for (int i = 0; i < 4; i++) if (r.sid[i]) {
+            auto it = sessions_.find(r.sid[i]);
+            if (it != sessions_.end()) sendTo(it->second.conn, type, w);
+        }
+    }
     Room* roomOf(Session& s) { if (s.room.empty()) return nullptr; auto it = rooms_.find(s.room); return it == rooms_.end() ? nullptr : &it->second; }
 
     void sendRoom(Room& r) {
         for (int i = 0; i < 4; i++) {
             if (!r.sid[i]) continue;
-            Session& me = sessions_[r.sid[i]]; if (!me.conn) continue;
+            auto meIt = sessions_.find(r.sid[i]); if (meIt == sessions_.end() || !meIt->second.conn) continue;
+            Session& me = meIt->second;
             Writer w; w.str(r.code); w.u8(r.state); w.u8((uint8_t)r.host); w.u8(r.difficulty); w.u8(r.length); w.u8(r.isPublic); w.u16(r.limit); w.u8((uint8_t)i);
             for (int k = 0; k < 4; k++) {
                 if (!r.sid[k]) { w.u8(0); continue; }
-                Session& o = sessions_[r.sid[k]];
+                auto oIt = sessions_.find(r.sid[k]);
+                if (oIt == sessions_.end()) { w.u8(0); continue; }
+                Session& o = oIt->second;
                 w.u8(1); w.str(o.name); w.u8(r.car[k]); w.u8(r.color[k]); w.u8(r.ready[k]); w.u8(o.conn ? 1 : 0); w.u16((uint16_t)(r.lastWpm[k] * 10));
             }
             sendTo(me.conn, S_ROOM, w);
         }
     }
     void sendRaceStart(Room& r, int slot) {
-        if (!r.sid[slot]) return;
-        Session& me = sessions_[r.sid[slot]]; if (!me.conn) return;
+        if (slot < 0 || slot >= 4 || !r.sid[slot]) return;
+        auto meIt = sessions_.find(r.sid[slot]); if (meIt == sessions_.end() || !meIt->second.conn) return;
+        Session& me = meIt->second;
         uint8_t mask = 0; for (int i = 0; i < 4; i++) if (r.core.r[i].active) mask |= 1 << i;
         Writer w; w.u64((uint64_t)(r.core.startAt * 1000.0)); w.u16((uint16_t)r.core.timeLimit); w.u8(r.core.r[slot].active ? (uint8_t)slot : 255); w.u8(mask);
         for (int i = 0; i < 4; i++) if (mask & (1 << i)) { w.str(r.core.r[i].name); w.u8(r.core.r[i].car); w.u8(r.core.r[i].color); }
@@ -621,10 +672,7 @@ private:
         sendTo(me.conn, S_RACE_START, w);
     }
     static std::string cleanName(const std::string& n, uint32_t id) {
-        std::string o; for (char c : n) if (c >= 32 && c <= 126) o += c;
-        while (!o.empty() && o.front() == ' ') o.erase(o.begin());
-        while (!o.empty() && o.back() == ' ') o.pop_back();
-        if (o.size() > 14) o.resize(14);
+        std::string o = cleanPlayerName(n);
         return o.empty() ? "Racer" + std::to_string(id) : o;
     }
     std::string newCode() {
@@ -678,13 +726,17 @@ private:
             sendTo(&c, S_WELCOME, w); { int online = 0, racing = 0; for (auto& kv : sessions_) if (kv.second.conn) online++; for (auto& kv : rooms_) if (kv.second.state == 1) racing += kv.second.count(); Writer sw; sw.u16((uint16_t)online); sw.u16((uint16_t)racing); sendTo(&c, S_STATS, sw); }
             log("%s %s (%s)", s->name.c_str(), resumed ? "reconnected" : "connected", c.ip.c_str());
             if (resumed) if (Room* r = roomOf(*s)) {
-                if (r->state == 1) r->core.r[s->slot].connected = r->core.r[s->slot].active ? true : r->core.r[s->slot].connected;
-                sendRoom(*r); if (r->state == 1) sendRaceStart(*r, s->slot);
+                if (s->slot >= 0 && s->slot < 4) {
+                    if (r->state == 1) r->core.r[s->slot].connected = r->core.r[s->slot].active ? true : r->core.r[s->slot].connected;
+                    sendRoom(*r); if (r->state == 1) sendRaceStart(*r, s->slot);
+                }
             }
             return;
         }
         if (!c.session) { kick(c, "HELLO required"); return; }
-        Session& s = sessions_[c.session];
+        auto sIt = sessions_.find(c.session);
+        if (sIt == sessions_.end()) { kick(c, "Invalid session"); return; }
+        Session& s = sIt->second;
         Room* r = roomOf(s);
         auto bad = [&]() { if (++c.strikes > 8) kick(c, "Too many invalid messages"); };
         switch (type) {
@@ -714,16 +766,16 @@ private:
         case C_LEAVE: removeFromRoom(s); break;
         case C_READY: {
             uint8_t v = rd.u8(); if (!rd.ok) return bad();
-            if (!r || r->state != 0) { return; } r->ready[s.slot] = v != 0; sendRoom(*r); break;
+            if (!r || r->state != 0 || s.slot < 0 || s.slot >= 4) { return; } r->ready[s.slot] = v != 0; sendRoom(*r); break;
         }
         case C_CAR: {
             uint8_t car = rd.u8(), col = rd.u8(); if (!rd.ok || car > 63) return bad();
-            if (!r || r->state != 0) { return; } r->car[s.slot] = car; r->color[s.slot] = col; sendRoom(*r); break;
+            if (!r || r->state != 0 || s.slot < 0 || s.slot >= 4) { return; } r->car[s.slot] = car; r->color[s.slot] = col; sendRoom(*r); break;
         }
         case C_START: {
             if (!r || r->state != 0) return;
             if (s.slot != r->host) return sendErr(c, "Only the host can start");
-            int nready = 0; for (int i = 0; i < 4; i++) if (r->sid[i] && r->ready[i] && sessions_[r->sid[i]].conn) nready++;
+            int nready = 0; for (int i = 0; i < 4; i++) if (r->sid[i] && r->ready[i]) { auto it = sessions_.find(r->sid[i]); if (it != sessions_.end() && it->second.conn) nready++; }
             if (nready == 0) return sendErr(c, "At least one player must be ready");
             startRace(*r); break;
         }
@@ -743,11 +795,15 @@ private:
     }
 
     void startRace(Room& r) {
-        int nready = 0; for (int i = 0; i < 4; i++) if (r.sid[i] && r.ready[i] && sessions_[r.sid[i]].conn) nready++;
+        int nready = 0;
+        for (int i = 0; i < 4; i++) if (r.sid[i] && r.ready[i]) { auto it = sessions_.find(r.sid[i]); if (it != sessions_.end() && it->second.conn) nready++; }
         int lenIdx = r.limit <= 90 ? 1 : 2; std::string text = genParagraph(r.difficulty, lenIdx, rng_);
         r.core.reset(text, nowSec() + COUNTDOWN_SEC, (double)r.limit);
-        for (int i = 0; i < 4; i++) if (r.sid[i] && r.ready[i] && sessions_[r.sid[i]].conn) {
-            RacerCore& p = r.core.r[i]; p.active = true; p.connected = true; p.name = sessions_[r.sid[i]].name; p.car = r.car[i]; p.color = r.color[i];
+        for (int i = 0; i < 4; i++) if (r.sid[i] && r.ready[i]) {
+            auto it = sessions_.find(r.sid[i]);
+            if (it != sessions_.end() && it->second.conn) {
+                RacerCore& p = r.core.r[i]; p.active = true; p.connected = true; p.name = it->second.name; p.car = r.car[i]; p.color = r.color[i];
+            }
         }
         r.state = 1; r.lastBroadcast = 0; log("room %s race start: %d racers, %zu chars, %us", r.code.c_str(), nready, text.size(), (unsigned)r.limit);
         for (int i = 0; i < 4; i++) sendRaceStart(r, i);
@@ -771,17 +827,26 @@ private:
         sendRoom(r);
     }
     void updateRooms(double t) {
-        std::vector<std::string> dead;
+        std::vector<uint32_t> expired;
+        for (auto& kv : rooms_) {
+            const std::string code = kv.first;
+            Room& r = kv.second;
+            // drop players whose reconnect grace expired (collect first so rooms_ is never mutated during iteration)
+            for (int i = 0; i < 4; i++) if (r.sid[i]) {
+                auto it = sessions_.find(r.sid[i]);
+                if (it == sessions_.end()) { r.sid[i] = 0; continue; }
+                Session& s = it->second;
+                if (!s.conn && t - s.disconnectedAt > 15.0) { log("%s timed out of room %s", s.name.c_str(), code.c_str()); expired.push_back(s.id); }
+            }
+        }
+        for (uint32_t sid : expired) {
+            auto it = sessions_.find(sid);
+            if (it != sessions_.end() && !it->second.conn && !it->second.room.empty()) removeFromRoom(it->second);
+        }
         for (auto& kv : rooms_) {
             Room& r = kv.second;
-            // drop players whose reconnect grace expired
-            for (int i = 0; i < 4; i++) if (r.sid[i]) {
-                Session& s = sessions_[r.sid[i]];
-                if (!s.conn && t - s.disconnectedAt > 15.0) { log("%s timed out of room %s", s.name.c_str(), r.code.c_str()); removeFromRoom(s); break; }
-            }
-            if (rooms_.find(kv.first) == rooms_.end()) break;
             if (r.state == 0 && r.isPublic) {  // matchmaking rooms start by themselves
-                int n = 0; for (int i = 0; i < 4; i++) if (r.sid[i] && sessions_[r.sid[i]].conn) n++;
+                int n = 0; for (int i = 0; i < 4; i++) if (r.sid[i]) { auto it = sessions_.find(r.sid[i]); if (it != sessions_.end() && it->second.conn) n++; }
                 if (n == 4) { if (r.fullAt == 0) r.fullAt = t; } else r.fullAt = 0;
                 if ((r.fullAt > 0 && t - r.fullAt > 2.0) || (n >= 2 && t - r.lastChange > 18.0)) { for (int i = 0; i < 4; i++) r.ready[i] = r.sid[i] != 0; r.fullAt = 0; startRace(r); }
             }
@@ -827,19 +892,27 @@ static Endpoint parseEndpoint(std::string h, int defPort) {
 
 struct TlsApi {
     SDL_SharedObject* lib = nullptr; bool ok = false, tried = false; void* ctx = nullptr;
-    const void* (*method)() = nullptr; void* (*ctxNew)(const void*) = nullptr; long (*ctxCtrl)(void*, int, long, void*) = nullptr; void (*setVerify)(void*, int, void*) = nullptr;
+    const void* (*method)() = nullptr; void* (*ctxNew)(const void*) = nullptr; void (*ctxFree)(void*) = nullptr;
+    long (*ctxCtrl)(void*, int, long, void*) = nullptr; void (*setVerify)(void*, int, void*) = nullptr;
     void* (*sslNew)(void*) = nullptr; void (*sslFree)(void*) = nullptr; int (*setFd)(void*, int) = nullptr; long (*ctrl)(void*, int, long, void*) = nullptr; int (*connect)(void*) = nullptr;
     int (*read)(void*, void*, int) = nullptr; int (*write)(void*, const void*, int) = nullptr; int (*getErr)(const void*, int) = nullptr; int (*shut)(void*) = nullptr;
+    ~TlsApi() { shutdown(); }
+    void shutdown() {
+        if (ctx && ctxFree) { ctxFree(ctx); ctx = nullptr; }
+        if (lib) { SDL_UnloadObject(lib); lib = nullptr; }
+        ok = false; tried = false;
+    }
     bool init() {
         if (tried) return ok; tried = true; if (getenv("TM_NO_OPENSSL")) return false;
         static const char* names[] = {"libssl.so.3", "libssl.so.1.1", "libssl.so", "libssl-3-x64.dll", "libssl-3.dll", "libssl-1_1-x64.dll", "libssl-1_1.dll", "libssl.3.dylib", "libssl.dylib", "/usr/lib/libssl.dylib", nullptr};
         for (int i = 0; names[i] && !lib; i++) lib = SDL_LoadObject(names[i]);
         if (!lib) return false;
-#define TM_SYM(var, name) var = reinterpret_cast<decltype(var)>(SDL_LoadFunction(lib, name)); if (!var) return false;
-        TM_SYM(method, "TLS_client_method") TM_SYM(ctxNew, "SSL_CTX_new") TM_SYM(ctxCtrl, "SSL_CTX_ctrl") TM_SYM(setVerify, "SSL_CTX_set_verify") TM_SYM(sslNew, "SSL_new") TM_SYM(sslFree, "SSL_free")
+        auto fail = [&]() { shutdown(); tried = true; return false; };
+#define TM_SYM(var, name) var = reinterpret_cast<decltype(var)>(SDL_LoadFunction(lib, name)); if (!var) return fail();
+        TM_SYM(method, "TLS_client_method") TM_SYM(ctxNew, "SSL_CTX_new") TM_SYM(ctxFree, "SSL_CTX_free") TM_SYM(ctxCtrl, "SSL_CTX_ctrl") TM_SYM(setVerify, "SSL_CTX_set_verify") TM_SYM(sslNew, "SSL_new") TM_SYM(sslFree, "SSL_free")
         TM_SYM(setFd, "SSL_set_fd") TM_SYM(ctrl, "SSL_ctrl") TM_SYM(connect, "SSL_connect") TM_SYM(read, "SSL_read") TM_SYM(write, "SSL_write") TM_SYM(getErr, "SSL_get_error") TM_SYM(shut, "SSL_shutdown")
 #undef TM_SYM
-        ctx = ctxNew(method()); if (!ctx) return false;
+        ctx = ctxNew(method()); if (!ctx) return fail();
         ctxCtrl(ctx, 33, 3, nullptr);  // SSL_CTX_set_mode(PARTIAL_WRITE | ACCEPT_MOVING_WRITE_BUFFER)
         setVerify(ctx, 0, nullptr);    // encrypted transport; certificate chain is NOT verified (see README)
         ok = true; return true;
@@ -921,7 +994,7 @@ struct Gcm {
 };
 // ---- X25519 (TweetNaCl-style)
 typedef int64_t gf[16];
-static void car(gf o) { for (int i = 0; i < 16; i++) { o[i] += (1LL << 16); int64_t c = o[i] >> 16; o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15); o[i] -= c << 16; } }
+static void car(gf o) { for (int i = 0; i < 16; i++) { o[i] += (1LL << 16); int64_t c = o[i] >> 16; o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15); o[i] -= (int64_t)((uint64_t)c << 16); } }
 static void sel(gf p, gf q, int b) { int64_t c = ~((int64_t)b - 1); for (int i = 0; i < 16; i++) { int64_t t = c & (p[i] ^ q[i]); p[i] ^= t; q[i] ^= t; } }
 static void pack(uint8_t* o, const gf n) {
     gf m, t; for (int i = 0; i < 16; i++) t[i] = n[i]; car(t); car(t); car(t);
@@ -955,22 +1028,24 @@ public:
         { std::vector<uint8_t> g; u16(g, 4); u16(g, 0x001d); u16(g, 0x0017); addExt(0x000a, g); }  // x25519 preferred; P-256 listed so ECDSA(P-256) certs are accepted by strict servers { std::vector<uint8_t> pf = {1, 0}; addExt(0x000b, pf); }
         { std::vector<uint8_t> sa; u16(sa, 10); for (int s : {0x0804, 0x0403, 0x0401, 0x0805, 0x0503}) u16(sa, s); addExt(0x000d, sa); } { std::vector<uint8_t> ri = {0}; addExt(0xff01, ri); }
         u16(body, (int)ext.size()); body.insert(body.end(), ext.begin(), ext.end());
-        u8(ch, 1); u8(ch, (int)(body.size() >> 16)); u16(ch, (int)(body.size() & 0xFFFF)); ch.insert(ch.end(), body.begin(), body.end()); hs_ = ch; sendRecord(fd, 22, ch.data(), ch.size(), false);
+        u8(ch, 1); u8(ch, (int)(body.size() >> 16)); u16(ch, (int)(body.size() & 0xFFFF)); ch.insert(ch.end(), body.begin(), body.end()); hs_ = ch; sendRecord(fd, 22, ch.data(), ch.size(), false, true, &want); if (failed_) { err = "handshake send failed"; return false; }
         std::vector<uint8_t> sr, ske, hsBuf; bool gotHello = false, gotDone = false; double end = nowSec() + 25;
         while (!gotDone) {
             uint8_t type; std::vector<uint8_t> pl; int r = recvRecord(fd, type, pl, end, &want); if (r <= 0) { err = r == 0 ? "handshake timeout" : "connection closed during handshake"; return false; }
-            if (type == 21) { err = "TLS alert " + std::to_string(pl.size() > 1 ? pl[1] : 0) + " from server"; return false; } if (type != 22) continue; hsBuf.insert(hsBuf.end(), pl.begin(), pl.end());
-            while (hsBuf.size() >= 4) { size_t len = ((size_t)hsBuf[1] << 16) | ((size_t)hsBuf[2] << 8) | hsBuf[3]; if (hsBuf.size() < 4 + len) break; std::vector<uint8_t> m(hsBuf.begin(), hsBuf.begin() + 4 + len); hsBuf.erase(hsBuf.begin(), hsBuf.begin() + 4 + len); hs_.insert(hs_.end(), m.begin(), m.end());
+            if (type == 21) { err = "TLS alert " + std::to_string(pl.size() > 1 ? pl[1] : 0) + " from server"; return false; } if (type != 22) continue;
+            if (hsBuf.size() + pl.size() > 65536) { err = "handshake buffer limit exceeded"; return false; }
+            hsBuf.insert(hsBuf.end(), pl.begin(), pl.end());
+            while (hsBuf.size() >= 4) { size_t len = ((size_t)hsBuf[1] << 16) | ((size_t)hsBuf[2] << 8) | hsBuf[3]; if (len > 65536) { err = "handshake message too large"; return false; } if (hsBuf.size() < 4 + len) break; std::vector<uint8_t> m(hsBuf.begin(), hsBuf.begin() + 4 + len); hsBuf.erase(hsBuf.begin(), hsBuf.begin() + 4 + len); if (hs_.size() + m.size() > 65536) { err = "handshake transcript limit exceeded"; return false; } hs_.insert(hs_.end(), m.begin(), m.end());
                 if (m[0] == 2) { if (m.size() < 40 || m[4] != 3 || m[5] != 3) { err = "server did not choose TLS 1.2"; return false; } sr.assign(m.begin() + 6, m.begin() + 38); size_t p = 38 + 1 + m[38]; if (p + 2 > m.size()) { err = "bad ServerHello"; return false; } int cs = (m[p] << 8) | m[p + 1]; if (cs != 0xc02b && cs != 0xc02f) { err = "unsupported cipher suite"; return false; } gotHello = true; }
                 else if (m[0] == 12) ske.assign(m.begin() + 4, m.end()); else if (m[0] == 14) gotDone = true; }
         }
         if (!gotHello || ske.size() < 4 || ske[0] != 3 || ske[1] != 0 || ske[2] != 0x1d || ske[3] != 32 || ske.size() < 36) { err = "server did not use x25519"; return false; }
         uint8_t shared[32]; mtls::x25519(shared, priv, ske.data() + 4);
-        std::vector<uint8_t> cke; u8(cke, 16); u8(cke, 0); u16(cke, 33); u8(cke, 32); cke.insert(cke.end(), pub, pub + 32); hs_.insert(hs_.end(), cke.begin(), cke.end()); sendRecord(fd, 22, cke.data(), cke.size(), false);
+        std::vector<uint8_t> cke; u8(cke, 16); u8(cke, 0); u16(cke, 33); u8(cke, 32); cke.insert(cke.end(), pub, pub + 32); hs_.insert(hs_.end(), cke.begin(), cke.end()); sendRecord(fd, 22, cke.data(), cke.size(), false, true, &want); if (failed_) { err = "handshake send failed"; return false; }
         std::vector<uint8_t> pre(shared, shared + 32), seed(cr, cr + 32); seed.insert(seed.end(), sr.begin(), sr.end()); std::vector<uint8_t> master = mtls::prf(pre, "master secret", seed, 48);
         std::vector<uint8_t> seed2(sr); seed2.insert(seed2.end(), cr, cr + 32); std::vector<uint8_t> kb = mtls::prf(master, "key expansion", seed2, 40); wg_.init(kb.data()); rg_.init(kb.data() + 16); memcpy(wsalt_, kb.data() + 32, 4); memcpy(rsalt_, kb.data() + 36, 4);
-        uint8_t ccs = 1; sendRecord(fd, 20, &ccs, 1, false); wenc_ = true; wseq_ = 0;
-        uint8_t hh[32]; mtls::sha256(hs_.data(), hs_.size(), hh); std::vector<uint8_t> fin = mtls::prf(master, "client finished", std::vector<uint8_t>(hh, hh + 32), 12); std::vector<uint8_t> fm = {20, 0, 0, 12}; fm.insert(fm.end(), fin.begin(), fin.end()); sendRecord(fd, 22, fm.data(), fm.size(), true);
+        uint8_t ccs = 1; sendRecord(fd, 20, &ccs, 1, false, true, &want); if (failed_) { err = "handshake send failed"; return false; } wenc_ = true; wseq_ = 0;
+        uint8_t hh[32]; mtls::sha256(hs_.data(), hs_.size(), hh); std::vector<uint8_t> fin = mtls::prf(master, "client finished", std::vector<uint8_t>(hh, hh + 32), 12); std::vector<uint8_t> fm = {20, 0, 0, 12}; fm.insert(fm.end(), fin.begin(), fin.end()); sendRecord(fd, 22, fm.data(), fm.size(), true, true, &want); if (failed_) { err = "handshake send failed"; return false; }
         for (;;) {  // server ChangeCipherSpec + encrypted Finished
             uint8_t type; std::vector<uint8_t> pl; int r = recvRecord(fd, type, pl, end, &want); if (r <= 0) { err = r == 0 ? "handshake timeout" : "connection closed during handshake"; return false; }
             if (type == 21) { err = "TLS alert " + std::to_string(pl.size() > 1 ? pl[1] : 0) + " from server"; return false; } if (type == 20) { renc_ = true; rseq_ = 0; continue; } if (type == 22 && renc_) break;
@@ -981,16 +1056,48 @@ public:
         for (int iter = 0; iter < 8 && plain_.empty(); iter++) { uint8_t type; std::vector<uint8_t> pl; int r = recvRecord(fd, type, pl, 0, nullptr); if (r < 0) return -1; if (r == 0) break; if (type == 21) return -1; if (type == 23) plain_.insert(plain_.end(), pl.begin(), pl.end()); }
         if (plain_.empty()) return 0; int k = (int)std::min<size_t>((size_t)n, plain_.size()); memcpy(b, plain_.data(), k); plain_.erase(plain_.begin(), plain_.begin() + k); return k;
     }
-    int write(sock_t fd, const uint8_t* b, int n) { for (int o = 0; o < n; o += 4096) sendRecord(fd, 23, b + o, std::min(4096, n - o), true, false); flush(fd); return n; }
-    void flush(sock_t fd) { while (!out_.empty()) { int k = (int)::send(fd, (const char*)out_.data(), (int)std::min<size_t>(out_.size(), 8192), MSG_NOSIGNAL); if (k > 0) out_.erase(out_.begin(), out_.begin() + k); else break; } }
+    int write(sock_t fd, const uint8_t* b, int n) {
+        if (failed_ || out_.size() + (size_t)n + 1024 > 256 * 1024) return -1;
+        for (int o = 0; o < n; o += 4096) {
+            sendRecord(fd, 23, b + o, std::min(4096, n - o), true, false);
+            if (failed_) return -1;
+        }
+        return flush(fd) < 0 ? -1 : n;
+    }
+    int flush(sock_t fd) {
+        if (failed_) return -1;
+        while (!out_.empty()) {
+            int k = (int)::send(fd, (const char*)out_.data(), (int)std::min<size_t>(out_.size(), 8192), MSG_NOSIGNAL);
+            if (k > 0) out_.erase(out_.begin(), out_.begin() + k);
+            else if (k < 0 && errWouldBlock(sockErr())) break;
+            else { failed_ = true; return -1; }
+        }
+        return 0;
+    }
 
 private:
-    mtls::Gcm wg_, rg_; uint8_t wsalt_[4], rsalt_[4]; bool wenc_ = false, renc_ = false; uint64_t wseq_ = 0, rseq_ = 0; std::vector<uint8_t> hs_, in_, out_, plain_;
-    void sendRecord(sock_t fd, uint8_t type, const uint8_t* d, size_t n, bool enc, bool doFlush = true) {
+    mtls::Gcm wg_, rg_; uint8_t wsalt_[4], rsalt_[4]; bool wenc_ = false, renc_ = false, failed_ = false; uint64_t wseq_ = 0, rseq_ = 0; std::vector<uint8_t> hs_, in_, out_, plain_;
+    void sendRecord(sock_t fd, uint8_t type, const uint8_t* d, size_t n, bool enc, bool doFlush = true, const std::atomic<bool>* want = nullptr) {
+        if (failed_) return;
         std::vector<uint8_t> rec; if (!enc) { rec = {type, 3, 3, (uint8_t)(n >> 8), (uint8_t)n}; rec.insert(rec.end(), d, d + n); }
         else { uint8_t nonce[12], aad[13], tag[16]; memcpy(nonce, wsalt_, 4); for (int i = 0; i < 8; i++) nonce[4 + i] = (wseq_ >> (56 - i * 8)) & 255; for (int i = 0; i < 8; i++) aad[i] = (wseq_ >> (56 - i * 8)) & 255; aad[8] = type; aad[9] = 3; aad[10] = 3; aad[11] = (uint8_t)(n >> 8); aad[12] = (uint8_t)n;
             std::vector<uint8_t> ct(n); wg_.seal(nonce, aad, 13, d, n, ct.data(), tag); size_t tl = 8 + n + 16; rec = {type, 3, 3, (uint8_t)(tl >> 8), (uint8_t)tl}; rec.insert(rec.end(), nonce + 4, nonce + 12); rec.insert(rec.end(), ct.begin(), ct.end()); rec.insert(rec.end(), tag, tag + 16); wseq_++; }
-        out_.insert(out_.end(), rec.begin(), rec.end()); if (doFlush) { double end = nowSec() + 10; while (!out_.empty() && nowSec() < end) { flush(fd); if (!out_.empty()) { fd_set w; FD_ZERO(&w); FD_SET(fd, &w); timeval tv{0, 50000}; select((int)fd + 1, nullptr, &w, nullptr, &tv); } } }
+        if (out_.size() + rec.size() > 256 * 1024) { failed_ = true; return; }
+        out_.insert(out_.end(), rec.begin(), rec.end());
+        if (doFlush) {
+            double end = nowSec() + 10;
+            while (!out_.empty() && nowSec() < end && (!want || *want)) {
+                if (flush(fd) < 0) return;
+                if (!out_.empty()) {
+#ifdef _WIN32
+                    fd_set w; FD_ZERO(&w); FD_SET(fd, &w); timeval tv{0, 50000}; select((int)fd + 1, nullptr, &w, nullptr, &tv);
+#else
+                    pollfd pfd{fd, POLLOUT, 0}; ::poll(&pfd, 1, 50);
+#endif
+                }
+            }
+            if (!out_.empty() && want && !*want) failed_ = true;
+        }
     }
     // returns 1 = record, 0 = nothing yet (non-blocking) / timeout, -1 = closed or bad
     int recvRecord(sock_t fd, uint8_t& type, std::vector<uint8_t>& pl, double deadline, const std::atomic<bool>* want) {
@@ -1002,7 +1109,12 @@ private:
                     pl.assign(pn, 0); if (!rg_.open(nonce, aad, 13, body.data() + 8, pn, body.data() + 8 + pn, pl.data())) return -1; rseq_++; return 1; } }
             uint8_t buf[4096]; int r = (int)recv(fd, (char*)buf, sizeof(buf), 0);
             if (r > 0) { in_.insert(in_.end(), buf, buf + r); continue; } if (r == 0) return -1; if (!errWouldBlock(sockErr())) return -1;
-            if (deadline <= 0) return 0; if (nowSec() > deadline || (want && !*want)) return 0; fd_set rs; FD_ZERO(&rs); FD_SET(fd, &rs); timeval tv{0, 100000}; select((int)fd + 1, &rs, nullptr, nullptr, &tv);
+            if (deadline <= 0) return 0; if (nowSec() > deadline || (want && !*want)) return 0;
+#ifdef _WIN32
+            fd_set rs; FD_ZERO(&rs); FD_SET(fd, &rs); timeval tv{0, 100000}; select((int)fd + 1, &rs, nullptr, nullptr, &tv);
+#else
+            pollfd pfd{fd, POLLIN, 0}; ::poll(&pfd, 1, 100);
+#endif
         }
     }
 };
@@ -1037,7 +1149,15 @@ private:
 
     void push(uint8_t type, const std::string& s = "") { std::lock_guard<std::mutex> l(m_); NetEvent e; e.type = type; e.data.assign(s.begin(), s.end()); evq_.push_back(std::move(e)); }
     void setStatus(const std::string& s) { std::lock_guard<std::mutex> l(m_); status_ = s; }
-    static void waitFd(sock_t fd, bool wr, int ms) { fd_set s; FD_ZERO(&s); FD_SET(fd, &s); timeval tv{0, ms * 1000}; if (wr) select((int)fd + 1, nullptr, &s, nullptr, &tv); else select((int)fd + 1, &s, nullptr, nullptr, &tv); }
+    static void waitFd(sock_t fd, bool wr, int ms) {
+#ifdef _WIN32
+        fd_set s; FD_ZERO(&s); FD_SET(fd, &s); timeval tv{0, ms * 1000};
+        if (wr) select((int)fd + 1, nullptr, &s, nullptr, &tv); else select((int)fd + 1, &s, nullptr, nullptr, &tv);
+#else
+        pollfd pfd{fd, (short)(wr ? POLLOUT : POLLIN), 0};
+        ::poll(&pfd, 1, ms);
+#endif
+    }
 
     int lowRecv(Link& l, uint8_t* b, int n) {
         if (l.mini) return l.mini->read(l.fd, b, n);
@@ -1055,18 +1175,54 @@ private:
         if (l.fd != SOCK_BAD) { ::shutdown(l.fd, 2); sockClose(l.fd); l.fd = SOCK_BAD; }
         l.ws = false; l.wsIn.clear(); l.wire.clear();
     }
+    struct AsyncDnsReq {
+        std::atomic<bool> done{false};
+        int rc = -1;
+        addrinfo* res = nullptr;
+        ~AsyncDnsReq() { if (res) freeaddrinfo(res); }
+    };
     sock_t tcpConnect(const std::string& host, int port, double timeout, std::string& err) {
-        addrinfo hints; memset(&hints, 0, sizeof(hints)); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; addrinfo* res = nullptr;
-        if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) { err = "Cannot resolve " + host; netFail_ = true; return SOCK_BAD; }
+        if (!want_ || !running_) { err = "Canceled"; return SOCK_BAD; }
+        static std::atomic<int> gActiveDnsLookups{0};
+        if (gActiveDnsLookups.load(std::memory_order_acquire) >= 4) { err = "Cannot resolve " + host; netFail_ = true; return SOCK_BAD; }
+        addrinfo hints; memset(&hints, 0, sizeof(hints)); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+        auto req = std::make_shared<AsyncDnsReq>();
+        gActiveDnsLookups.fetch_add(1, std::memory_order_relaxed);
+        std::string hostCopy = host, portCopy = std::to_string(port);
+        std::thread([req, hostCopy, portCopy, hints]() {
+            addrinfo* r = nullptr;
+            int rc = getaddrinfo(hostCopy.c_str(), portCopy.c_str(), &hints, &r);
+            req->res = r;
+            req->rc = rc;
+            req->done.store(true, std::memory_order_release);
+            gActiveDnsLookups.fetch_sub(1, std::memory_order_relaxed);
+        }).detach();
+        double dnsEnd = nowSec() + timeout;
+        while (!req->done.load(std::memory_order_acquire)) {
+            if (!want_ || !running_ || nowSec() > dnsEnd) {
+                err = want_ ? ("Cannot resolve " + host) : "Canceled";
+                if (want_) netFail_ = true;
+                return SOCK_BAD;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (req->rc != 0 || !req->res) { err = "Cannot resolve " + host; netFail_ = true; return SOCK_BAD; }
+        addrinfo* res = req->res;
+        req->res = nullptr;
         sock_t s = SOCK_BAD;
-        for (addrinfo* a = res; a && s == SOCK_BAD; a = a->ai_next) {
+        for (addrinfo* a = res; a && s == SOCK_BAD && want_ && running_; a = a->ai_next) {
             sock_t t = socket(a->ai_family, a->ai_socktype, a->ai_protocol); if (t == SOCK_BAD) continue;
             sockNonBlock(t); int rc = connect(t, a->ai_addr, (int)a->ai_addrlen); bool ok = rc == 0;
             if (!ok && errWouldBlock(sockErr())) {
                 double end = nowSec() + timeout;
-                while (nowSec() < end && want_) {
-                    fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(t, &wr); FD_SET(t, &ex); timeval tv{0, 100000};
+                while (nowSec() < end && want_ && running_) {
+#ifdef _WIN32
+                    fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(t, &wr); FD_SET(t, &ex); timeval tv{0, 20000};
                     if (select((int)t + 1, nullptr, &wr, &ex, &tv) > 0) { int e = 0; socklen_t el = sizeof(e); getsockopt(t, SOL_SOCKET, SO_ERROR, (char*)&e, &el); ok = (e == 0 && FD_ISSET(t, &wr)); break; }
+#else
+                    pollfd pfd{t, POLLOUT, 0};
+                    if (::poll(&pfd, 1, 20) > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) { int e = 0; socklen_t el = sizeof(e); getsockopt(t, SOL_SOCKET, SO_ERROR, (char*)&e, &el); ok = (e == 0 && (pfd.revents & POLLOUT)); break; }
+#endif
                 }
             }
             if (ok) s = t; else sockClose(t);
@@ -1085,10 +1241,15 @@ private:
             std::string miniErr = "disabled";
             if (!getenv("TM_NO_MINITLS")) {  // built-in TLS 1.2 first (works everywhere, incl. Android)
                 l.mini = new MiniTls(); if (l.mini->handshake(l.fd, ep.host, want_, miniErr)) goto tlsDone;
-                delete l.mini; l.mini = nullptr; sockClose(l.fd); l.fd = tcpConnect(ep.host, ep.port, 15.0, err); if (l.fd == SOCK_BAD) return false;
+                delete l.mini; l.mini = nullptr; sockClose(l.fd); l.fd = SOCK_BAD;
+                if (!want_) { err = "Canceled"; return false; }
+                l.fd = tcpConnect(ep.host, ep.port, 15.0, err); if (l.fd == SOCK_BAD) return false;
             }
+            if (!want_) { closeLink(l); err = "Canceled"; return false; }
             if (!tls_.init()) { err = "TLS failed (" + miniErr + ")"; closeLink(l); return false; }
-            l.ssl = tls_.sslNew(tls_.ctx); tls_.setFd(l.ssl, (int)l.fd); tls_.ctrl(l.ssl, 55, 0, (void*)ep.host.c_str());  // SNI
+            l.ssl = tls_.sslNew(tls_.ctx);
+            if (!l.ssl) { err = "TLS session failed"; closeLink(l); return false; }
+            tls_.setFd(l.ssl, (int)l.fd); tls_.ctrl(l.ssl, 55, 0, (void*)ep.host.c_str());  // SNI
             double end = nowSec() + 20;
             for (;;) {
                 int r = tls_.connect(l.ssl); if (r == 1) break;
@@ -1120,12 +1281,12 @@ private:
                 if (l.fd != SOCK_BAD) {  // flush final messages (e.g. LEAVE), then close
                     { std::lock_guard<std::mutex> g(m_); out.insert(out.end(), outq_.begin(), outq_.end()); outq_.clear(); }
                     if (l.ws && !out.empty()) { wsFrame(l.wire, out.data(), out.size(), 2, true, rng_); out.clear(); } else if (!out.empty()) { l.wire.insert(l.wire.end(), out.begin(), out.end()); out.clear(); }
-                    for (int i = 0; i < 20 && !l.wire.empty(); i++) { int n = lowSend(l, l.wire.data(), (int)l.wire.size()); if (n > 0) l.wire.erase(l.wire.begin(), l.wire.begin() + n); else std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+                    for (int i = 0; i < 20 && !l.wire.empty() && running_; i++) { int n = lowSend(l, l.wire.data(), (int)l.wire.size()); if (n > 0) l.wire.erase(l.wire.begin(), l.wire.begin() + n); else std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
                     closeLink(l);
                 }
                 if (state_ != NS_FAILED) state_ = NS_IDLE;
                 ever = false; attempts = 0; out.clear();
-                std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue;  // plain sleep: condition_variable::wait_for needs API 30+ on Android
+                std::this_thread::sleep_for(std::chrono::milliseconds(15)); continue;  // plain sleep: condition_variable::wait_for needs API 30+ on Android
             }
             if (l.fd == SOCK_BAD) {
                 double t = nowSec(); if (t < nextTry) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
@@ -1147,7 +1308,13 @@ private:
             if (t - lastPing > 1.0) { Writer p; p.u64(nowMs()); appendFrame(out, C_PING, p); lastPing = t; }
             if (!out.empty()) { if (l.ws) wsFrame(l.wire, out.data(), out.size(), 2, true, rng_); else l.wire.insert(l.wire.end(), out.begin(), out.end()); out.clear(); }
             if (l.ssl || l.mini) std::this_thread::sleep_for(std::chrono::milliseconds(6));
-            else { fd_set rd, wr; FD_ZERO(&rd); FD_ZERO(&wr); FD_SET(l.fd, &rd); if (!l.wire.empty()) FD_SET(l.fd, &wr); timeval tv{0, 12000}; select((int)l.fd + 1, &rd, &wr, nullptr, &tv); }
+            else {
+#ifdef _WIN32
+                fd_set rd, wr; FD_ZERO(&rd); FD_ZERO(&wr); FD_SET(l.fd, &rd); if (!l.wire.empty()) FD_SET(l.fd, &wr); timeval tv{0, 12000}; select((int)l.fd + 1, &rd, &wr, nullptr, &tv);
+#else
+                pollfd pfd{l.fd, (short)(POLLIN | (l.wire.empty() ? 0 : POLLOUT)), 0}; ::poll(&pfd, 1, 12);
+#endif
+            }
             bool lost = false; uint8_t buf[4096];
             for (int i = 0; i < 8 && !lost; i++) {
                 int r = lowRecv(l, buf, sizeof(buf)); if (r < 0) { lost = true; break; } if (r == 0) break;
@@ -1158,7 +1325,7 @@ private:
             uint8_t type; std::vector<uint8_t> pl;
             while (in.next(type, pl)) { std::lock_guard<std::mutex> g(m_); NetEvent e; e.type = type; e.data = std::move(pl); evq_.push_back(std::move(e)); }
             if (in.bad) lost = true;
-            if (l.mini) l.mini->flush(l.fd);
+            if (l.mini && l.mini->flush(l.fd) < 0) lost = true;
             if (!lost && !l.wire.empty()) { int n = lowSend(l, l.wire.data(), (int)std::min<size_t>(l.wire.size(), 8192)); if (n > 0) l.wire.erase(l.wire.begin(), l.wire.begin() + n); else if (n < 0) lost = true; }
             if (!lost && nowSec() - lastRecv > 8.0) lost = true;
             if (lost) { closeLink(l); push(EV_DISCONNECTED); nextTry = nowSec() + 1.0; attempts = 0; if (want_) { state_ = NS_RECONNECTING; setStatus("reconnecting"); } }
@@ -1218,14 +1385,17 @@ static float sdRRect(float px, float py, float cx, float cy, float hx, float hy,
 struct PxF { float r = 0, g = 0, b = 0, a = 0; };
 class Canvas {
 public:
-    int w, h; std::vector<PxF> d;
-    Canvas(int W, int H) : w(W), h(H), d((size_t)W * H) {}
+    int w, h; std::vector<PxF> d; const std::atomic<bool>* cancel = nullptr;
+    Canvas(int W, int H, const std::atomic<bool>* c = nullptr) : w(W), h(H), d((size_t)W * H), cancel(c) {}
     template <class F> void paint(float fx0, float fy0, float fx1, float fy1, F f) {  // f(x, y, PxF& straightColorWithCoverageAlpha) -> bool
         int x0 = std::max(0, (int)std::floor(fx0)), y0 = std::max(0, (int)std::floor(fy0)), x1 = std::min(w, (int)std::ceil(fx1)), y1 = std::min(h, (int)std::ceil(fy1));
-        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
-            PxF s; if (!f(x + 0.5f, y + 0.5f, s) || s.a <= 0.002f) continue;
-            PxF& o = d[(size_t)y * w + x]; float a = clampv(s.a, 0.f, 1.f);
-            o.r = s.r * a + o.r * (1 - a); o.g = s.g * a + o.g * (1 - a); o.b = s.b * a + o.b * (1 - a); o.a = a + o.a * (1 - a);
+        for (int y = y0; y < y1; y++) {
+            if (cancel && (y & 7) == 0 && cancel->load(std::memory_order_relaxed)) return;
+            for (int x = x0; x < x1; x++) {
+                PxF s; if (!f(x + 0.5f, y + 0.5f, s) || s.a <= 0.002f) continue;
+                PxF& o = d[(size_t)y * w + x]; float a = clampv(s.a, 0.f, 1.f);
+                o.r = s.r * a + o.r * (1 - a); o.g = s.g * a + o.g * (1 - a); o.b = s.b * a + o.b * (1 - a); o.a = a + o.a * (1 - a);
+            }
         }
     }
     void blur(int r, int passes = 2) {
@@ -1295,8 +1465,10 @@ public:
 #endif
     std::string fontName = "bitmap";
 
-    bool init(SDL_Renderer* r, const std::string& fontOverride) {
-        rd = r; vb.reserve(8192); ib.reserve(12288); SDL_SetRenderDrawBlendMode(rd, SDL_BLENDMODE_BLEND);
+    void buildBaseTextures() {
+        for (SDL_Texture* t : {font, disc, softAdd, softBlend}) if (t) SDL_DestroyTexture(t);
+        font = disc = softAdd = softBlend = nullptr;
+        if (!rd) return;
         // bitmap fallback atlas (always built; tiny)
         SDL_Surface* s = SDL_CreateSurface(96, 48, SDL_PIXELFORMAT_RGBA32);
         if (s) {
@@ -1308,6 +1480,16 @@ public:
         cd.paint(0, 0, 128, 128, [](float x, float y, PxF& o) { float d = std::sqrt((x - 64) * (x - 64) + (y - 64) * (y - 64)); o = PxF{1, 1, 1, covOf(62.5f - d)}; return true; });
         cs.paint(0, 0, 128, 128, [](float x, float y, PxF& o) { float d = std::sqrt((x - 64) * (x - 64) + (y - 64) * (y - 64)) / 64.f; float a = std::pow(std::max(0.f, 1 - d), 2.3f); o = PxF{1, 1, 1, a}; return true; });
         disc = cd.toTexture(rd); softBlend = cs.toTexture(rd); softAdd = cs.toTexture(rd, SDL_BLENDMODE_ADD);
+    }
+    void rebuildAssets() {
+        purge();
+        buildBaseTextures();
+    }
+    bool init(SDL_Renderer* r, const std::string& fontOverride) {
+        rd = r; vb.reserve(8192); ib.reserve(12288);
+        if (!rd) return false;
+        SDL_SetRenderDrawBlendMode(rd, SDL_BLENDMODE_BLEND);
+        buildBaseTextures();
 #ifdef TM_HAVE_TTF
         if (true) {
             std::vector<std::string> c; if (!fontOverride.empty()) c.push_back(fontOverride);
@@ -1332,7 +1514,7 @@ public:
     }
     void endFrame(double now) {
         flush(); clock = now;
-        static constexpr size_t kMaxMasks = 1500, kTargetMasks = 1200;
+        static constexpr size_t kMaxMasks = 256, kTargetMasks = 192;
         if (masks.size() > kMaxMasks) {
             while (masks.size() > kTargetMasks && !maskLru.empty()) {
                 uint64_t oldKey = maskLru.back(); maskLru.pop_back();
@@ -1341,7 +1523,7 @@ public:
             }
         }
 #ifdef TM_HAVE_TTF
-        static constexpr size_t kMaxTCache = 900, kTargetTCache = 700;
+        static constexpr size_t kMaxTCache = 384, kTargetTCache = 288;
         if (tcache.size() > kMaxTCache) {
             while (tcache.size() > kTargetTCache && !tcacheLru.empty()) {
                 const TKey* oldK = tcacheLru.back(); tcacheLru.pop_back();
@@ -1465,17 +1647,27 @@ public:
         auto it = fonts.find(px);
         if (it != fonts.end()) { fontLru.splice(fontLru.begin(), fontLru, it->second.lru); return it->second.f; }
         TTF_Font* f = fontData ? TTF_OpenFontIO(SDL_IOFromConstMem(fontData, fontSize), true, (float)px) : TTF_OpenFont(fontPath.c_str(), (float)px);
-        if (f) TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
+        if (!f) return nullptr;
+        TTF_SetFontHinting(f, TTF_HINTING_NORMAL);
         fontLru.push_front(px);
         fonts[px] = FontEnt{f, fontLru.begin()};
         return f;
     }
     TEnt* ent(const char* s, int n, int px) {
+        if (px > 160) px = 160;
         tmpTKey_.px = px; tmpTKey_.text.assign(s, (size_t)n);
         auto it = tcache.find(tmpTKey_);
         if (it != tcache.end()) { it->second.last = clock; tcacheLru.splice(tcacheLru.begin(), tcacheLru, it->second.lru); return &it->second; }
-        TEnt e; e.last = clock; TTF_Font* f = fontFor(px);
-        if (f) { SDL_Surface* sf = TTF_RenderText_Blended(f, s, (size_t)n, SDL_Color{255, 255, 255, 255}); if (sf) { e.t = SDL_CreateTextureFromSurface(rd, sf); e.w = (float)sf->w; e.h = (float)sf->h; SDL_DestroySurface(sf); if (e.t) SDL_SetTextureScaleMode(e.t, SDL_SCALEMODE_LINEAR); } }
+        TTF_Font* f = fontFor(px);
+        if (!f) return nullptr;
+        SDL_Surface* sf = TTF_RenderText_Blended(f, s, (size_t)n, SDL_Color{255, 255, 255, 255});
+        if (!sf) return nullptr;
+        SDL_Texture* tex = SDL_CreateTextureFromSurface(rd, sf);
+        float w = (float)sf->w, h = (float)sf->h;
+        SDL_DestroySurface(sf);
+        if (!tex) return nullptr;
+        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+        TEnt e; e.t = tex; e.w = w; e.h = h; e.last = clock;
         TKey key{px, std::string(s, (size_t)n)};
         auto res = tcache.emplace(std::move(key), e);
         if (res.second) { tcacheLru.push_front(&res.first->first); res.first->second.lru = tcacheLru.begin(); }
@@ -1500,10 +1692,35 @@ public:
     void textn(float x, float y, const char* s, int n, float sc, Col c) {
         if (n <= 0 || c.a == 0) return;
 #ifdef TM_HAVE_TTF
-        if (hasTTF) { TEnt* e = ent(s, n, pxFor(sc)); if (!e->t) return; float w = e->w / S, h = e->h / S; texUV(e->t, x, y + (8 * sc - h) * 0.5f, w, h, 0, 0, 1, 1, c); return; }
+        if (hasTTF) {
+            int origPx = pxFor(sc), usePx = std::min(origPx, 160);
+            TEnt* e = ent(s, n, usePx); if (!e || !e->t) return;
+            float k = (float)origPx / (float)usePx;
+            float w = (e->w / S) * k, h = (e->h / S) * k;
+            texUV(e->t, x, y + (8 * sc - h) * 0.5f, w, h, 0, 0, 1, 1, c);
+            return;
+        }
 #endif
         if (!font) return;
         for (int i = 0; i < n; i++, x += 6 * sc) { unsigned char ch = (unsigned char)s[i]; if (ch <= 32 || ch > 126) continue; int g = ch - 32; float u0 = (float)((g % 16) * 6) / 96.f, v0 = (float)((g / 16) * 8) / 48.f; texUV(font, x, y, 6 * sc, 8 * sc, u0, v0, u0 + 6.f / 96.f, v0 + 8.f / 48.f, c); }
+    }
+    void textScaled(float x, float y, const char* s, int basePx, float sc, Col c, int align = 0, bool shadowOn = false) {
+        int n = (int)strlen(s); if (!n || c.a == 0) return;
+#ifdef TM_HAVE_TTF
+        if (hasTTF) {
+            int usePx = std::max(7, std::min(basePx, 160));
+            TEnt* e = ent(s, n, usePx); if (!e || !e->t) return;
+            float baseSc = (float)usePx / (10.2f * S);
+            float k = sc / baseSc;
+            float w = (e->w / S) * k, h = (e->h / S) * k;
+            if (align == 1) x -= w * 0.5f; else if (align == 2) x -= w;
+            float dy = y + (8 * sc - h) * 0.5f;
+            if (shadowOn) texUV(e->t, x + std::max(1.f, sc * 0.7f), dy + std::max(1.f, sc * 0.9f), w, h, 0, 0, 1, 1, rgba(0, 0, 0, (int)(c.a * 0.6f)));
+            texUV(e->t, x, dy, w, h, 0, 0, 1, 1, c);
+            return;
+        }
+#endif
+        text(x, y, s, sc, c, align, shadowOn);
     }
     // align: 0 left, 1 center, 2 right
     void text(float x, float y, const char* s, float sc, Col c, int align = 0, bool shadowOn = false) {
@@ -1538,7 +1755,11 @@ public:
     }
     void shutdown() {
         active_.store(false, std::memory_order_release);
-        if (stream_) { SDL_DestroyAudioStream(stream_); stream_ = nullptr; }
+        if (stream_) {
+            SDL_PauseAudioStreamDevice(stream_);
+            SDL_DestroyAudioStream(stream_);
+            stream_ = nullptr;
+        }
         qHead_.store(0, std::memory_order_relaxed); qTail_.store(0, std::memory_order_relaxed);
     }
     void play(int s) {
@@ -1551,7 +1772,7 @@ public:
     }
 private:
     static constexpr size_t kQCap = 64;
-    struct V { bool on = false, drum = false; int wave = 0, shape = 0; float f = 0, mul = 1, vol = 0, t = 0, dur = 1, atk = 0.003f, phase = 0, a0 = 1, a1 = 1, lps = 0, delay = 0, pan = 0, pan1 = 0, send = 0.2f; };
+    struct V { bool on = false, drum = false, constPan = true; int wave = 0, shape = 0; float f = 0, mul = 1, vol = 0, t = 0, dur = 1, atk = 0.003f, phase = 0, a0 = 1, a1 = 1, lps = 0, delay = 0, pan = 0, pan1 = 0, gl = 0.70710678f, gr = 0.70710678f, send = 0.2f; };
     SDL_AudioStream* stream_ = nullptr; std::atomic<bool> active_{false};
     alignas(64) std::atomic<size_t> qHead_{0};
     alignas(64) std::atomic<size_t> qTail_{0};
@@ -1609,14 +1830,23 @@ private:
     // ---- reverb: 8 damped combs + 4 allpasses per channel, ~10 ms pre-delay, L/R tunings offset for width
     struct Comb { std::vector<float> b; int i = 0; float lp = 0; void init(int n) { b.assign(n, 0.f); i = 0; lp = 0; } float proc(float in, float fb, float damp) { float o = b[i]; lp = o * (1.f - damp) + lp * damp; b[i] = in + lp * fb; if (++i >= (int)b.size()) i = 0; return o; } };
     struct AP { std::vector<float> b; int i = 0; void init(int n) { b.assign(n, 0.f); i = 0; } float proc(float in) { float bo = b[i]; float o = -in + bo; b[i] = in + bo * 0.5f; if (++i >= (int)b.size()) i = 0; return o; } };
-    Comb cL_[8], cR_[8]; AP aL_[4], aR_[4]; std::vector<float> pre_; int preI_ = 0; bool revInit_ = false;
+    Comb cL_[8], cR_[8]; AP aL_[4], aR_[4]; std::vector<float> pre_; int preI_ = 0; int revTail_ = 0; bool revInit_ = false;
     void initReverb() {
         static const int ct[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617}, at[4] = {556, 441, 341, 225};
         for (int k = 0; k < 8; k++) { cL_[k].init(ct[k]); cR_[k].init(ct[k] + 23); } for (int k = 0; k < 4; k++) { aL_[k].init(at[k]); aR_[k].init(at[k] + 23); } pre_.assign(441, 0.f); preI_ = 0; revInit_ = true;
     }
     float rnd() { rng_ = rng_ * 1664525u + 1013904223u; return ((rng_ >> 8) & 0xFFFF) / 65535.f; }
     static float midi(int n) { return 440.f * std::pow(2.f, (n - 69) / 12.f); }
-    V& P(V& v, float pan, float send = -1.f, float pan1 = 99.f) { v.pan = pan; v.pan1 = pan1 > 90.f ? pan : pan1; if (send >= 0.f) v.send = send; return v; }
+    V& P(V& v, float pan, float send = -1.f, float pan1 = 99.f) {
+        pan = clampv(pan, -1.f, 1.f);
+        v.pan = pan;
+        v.pan1 = pan1 > 90.f ? pan : clampv(pan1, -1.f, 1.f);
+        v.constPan = (v.pan == v.pan1);
+        v.gl = std::sqrt(0.5f * (1.f - pan));
+        v.gr = std::sqrt(0.5f * (1.f + pan));
+        if (send >= 0.f) v.send = send;
+        return v;
+    }
     V& trigN(V* pool, int n, int wave, float f0, float f1, float dur, float vol, float atk, float lp0, float lp1, float delay, int shape) {
         for (int i = 0; i < n; i++) if (!pool[i].on) {
             V& v = pool[i]; v = V(); v.on = true; v.wave = wave; v.f = f0; v.dur = dur; v.vol = vol; v.atk = std::max(atk, 0.0003f); v.delay = delay; v.shape = shape;
@@ -1650,10 +1880,10 @@ private:
         env *= v.shape == 1 ? (p < 0.7f ? 1.f : (1 - p) / 0.3f) : v.shape == 2 ? (1 - p) * (1 - p) * (1 - p) : (1 - p) * (1 - p);
         v.t += 1.f / 44100.f; return x * env * v.vol;
     }
-    void musicStep(int step) {
+    void musicStep(int step, int mode) {
         static const int chords[4][3] = {{57, 60, 64}, {53, 57, 60}, {60, 64, 67}, {55, 59, 62}}; static const int roots[4] = {45, 41, 48, 43};
         static const int arp[16] = {0, 1, 2, 1, 0, 1, 2, 1, 2, 1, 0, 1, 2, 1, 0, 2};
-        int bar = (step / 16) % 4, st = step % 16; const bool race = musicMode == 1; const float bpm = race ? 126.f : 100.f, barLen = 16 * 60.f / bpm / 4.f; float side = (st & 1) ? 0.5f : -0.5f;
+        int bar = (step / 16) % 4, st = step % 16; const bool race = mode == 1; const float bpm = race ? 126.f : 100.f, barLen = 16 * 60.f / bpm / 4.f; float side = (st & 1) ? 0.5f : -0.5f;
         if (st == 0) for (int k = 0; k < 3; k++) { float f = midi(chords[bar][k]);  // detuned saw pad, one voice hard-left one hard-right per note
             P(trig(mus_, 3, f * 0.997f, f * 0.997f, barLen, 0.040f, 0.25f, 700, 1500, 0, 1), -0.45f, 0.35f); P(trig(mus_, 3, f * 1.003f, f * 1.003f, barLen, 0.036f, 0.25f, 700, 1500, 0, 1), 0.45f, 0.35f); }
         if (race) {
@@ -1674,6 +1904,11 @@ private:
     }
     static void SDLCALL cb(void* ud, SDL_AudioStream* s, int additional, int) {
         AudioEngine* a = (AudioEngine*)ud; float buf[2048]; int need = additional / (int)(2 * sizeof(float));
+        if (!a->active_.load(std::memory_order_acquire)) {
+            std::memset(buf, 0, sizeof(buf));
+            while (need > 0) { int n = std::min(need, 1024); SDL_PutAudioStreamData(s, buf, n * 2 * (int)sizeof(float)); need -= n; }
+            return;
+        }
         while (need > 0) { int n = std::min(need, 1024); a->fill(buf, n); SDL_PutAudioStreamData(s, buf, n * 2 * (int)sizeof(float)); need -= n; }
     }
     void fill(float* out, int n) {  // n stereo frames, interleaved L R (lock-free audio thread)
@@ -1683,12 +1918,22 @@ private:
         if (!revInit_) initReverb();
         const int mode = musicMode.load(std::memory_order_relaxed); const bool race = mode == 1; if (mode != lastMode_) { lastMode_ = mode; msamp_ = 0; lastStep_ = -1; }  // new tempo -> restart the phrase on the downbeat
         const double stepLen = 44100.0 * 60.0 / (race ? 126.0 : 100.0) / 4.0; const float svol = so ? sv : 0.f, mgain = mv * 0.9f;
+        bool anySfx = false; for (const auto& v : sfx_) if (v.on) { anySfx = true; break; }
+        if (!anySfx && !(mo && mv > 0.001f) && engG_ <= 0.001f && (!so || engIn <= 0.005f) && nitS_ <= 0.001f && revTail_ <= 0) {
+            std::memset(out, 0, (size_t)n * 2u * sizeof(float));
+            return;
+        }
         for (int i = 0; i < n; i++) {
             float sL = 0, sR = 0, sS = 0, mL = 0, mR = 0, mS = 0, dL = 0, dR = 0, dS = 0;
-            for (auto& v : sfx_) if (v.on) { float s = voice(v); float pn = clampv(v.pan + (v.pan1 - v.pan) * clampv(v.t / v.dur, 0.f, 1.f), -1.f, 1.f); sL += s * std::sqrt(0.5f * (1.f - pn)); sR += s * std::sqrt(0.5f * (1.f + pn)); sS += s * v.send; }
+            for (auto& v : sfx_) if (v.on) {
+                float s = voice(v);
+                float gl = v.gl, gr = v.gr;
+                if (!v.constPan) { float pn = clampv(v.pan + (v.pan1 - v.pan) * clampv(v.t / v.dur, 0.f, 1.f), -1.f, 1.f); gl = std::sqrt(0.5f * (1.f - pn)); gr = std::sqrt(0.5f * (1.f + pn)); }
+                sL += s * gl; sR += s * gr; sS += s * v.send;
+            }
             if (mo && mv > 0.001f) {
-                msamp_ += 1; int step = (int)(msamp_ / stepLen); if (step != lastStep_) { lastStep_ = step; musicStep(step); }
-                for (auto& v : mus_) if (v.on) { float s = voice(v); float gl = std::sqrt(0.5f * (1.f - v.pan)), gr = std::sqrt(0.5f * (1.f + v.pan)); if (v.drum) { dL += s * gl; dR += s * gr; dS += s * v.send; } else { mL += s * gl; mR += s * gr; mS += s * v.send; } }
+                msamp_ += 1; int step = (int)(msamp_ / stepLen); if (step != lastStep_) { lastStep_ = step; musicStep(step, mode); }
+                for (auto& v : mus_) if (v.on) { float s = voice(v); if (v.drum) { dL += s * v.gl; dR += s * v.gr; dS += s * v.send; } else { mL += s * v.gl; mR += s * v.gr; mS += s * v.send; } }
                 duck_ += (1.f - duck_) * 0.0007f;  // sidechain: pads/bass/arp pump around the kick, drums stay punchy
             }
             // ---- engine: gear-based rpm (climbs through 5 gears, drops on each shift), firing harmonics, intake noise, turbo whine on nitro
@@ -1705,10 +1950,15 @@ private:
             }
             float revIn = sS * svol + (mS * duck_ + dS) * mgain + eS * svol;
             float dryL = sL * svol + (mL * duck_ + dL) * mgain + e * svol, dryR = sR * svol + (mR * duck_ + dR) * mgain + e * svol;
-            // ---- reverb
-            float pin = pre_[preI_]; pre_[preI_] = revIn; if (++preI_ >= (int)pre_.size()) preI_ = 0; float rin = pin * 0.02f, wL = 0, wR = 0;
-            for (int k = 0; k < 8; k++) { wL += cL_[k].proc(rin, 0.82f, 0.32f); wR += cR_[k].proc(rin, 0.82f, 0.32f); }
-            for (int k = 0; k < 4; k++) { wL = aL_[k].proc(wL); wR = aR_[k].proc(wR); }
+            if (std::fabs(revIn) > 1e-6f || std::fabs(dryL) > 1e-6f || std::fabs(dryR) > 1e-6f) revTail_ = 44100;
+            else if (revTail_ > 0) --revTail_;
+            // ---- reverb (bypassed once reverb tail decays after silence/mute)
+            float wL = 0, wR = 0;
+            if (revTail_ > 0) {
+                float pin = pre_[preI_]; pre_[preI_] = revIn; if (++preI_ >= (int)pre_.size()) preI_ = 0; float rin = pin * 0.02f;
+                for (int k = 0; k < 8; k++) { wL += cL_[k].proc(rin, 0.82f, 0.32f); wR += cR_[k].proc(rin, 0.82f, 0.32f); }
+                for (int k = 0; k < 4; k++) { wL = aL_[k].proc(wL); wR = aR_[k].proc(wR); }
+            }
             float L = dryL + wL * 2.4f, R = dryR + wR * 2.4f;
             // ---- master: fast-attack / slow-release limiter, then a gentle tanh safety
             float pk = std::max(std::fabs(L), std::fabs(R)); limEnv_ = pk > limEnv_ ? pk : limEnv_ + (pk - limEnv_) * 0.00012f; float tg = limEnv_ > 0.8f ? 0.8f / limEnv_ : 1.f; limG_ += (tg - limG_) * (tg < limG_ ? 0.25f : 0.0004f);
@@ -1790,7 +2040,7 @@ struct CarArt { SDL_Texture *body = nullptr, *det = nullptr; int w = 0, h = 0; f
 static constexpr float CAR_SS = 2.f;
 static float sdSeg(float px, float py, float x0, float y0, float x1, float y1) { float dx = x1 - x0, dy = y1 - y0, t = clampv(((px - x0) * dx + (py - y0) * dy) / std::max(1e-4f, dx * dx + dy * dy), 0.f, 1.f); float qx = x0 + dx * t - px, qy = y0 + dy * t - py; return std::sqrt(qx * qx + qy * qy); }
 
-static void genCar(const CarSpec& d, CarArt& art, Canvas& outB, Canvas& outD) {
+static void genCar(const CarSpec& d, CarArt& art, Canvas& outB, Canvas& outD, const std::atomic<bool>* cancel = nullptr) {
     const int N = 512; art.prof.assign(N, 0);
     for (int i = 0; i < N; i++) {
         float u = i / (N - 1.f), v = d.p[0][1];
@@ -1800,7 +2050,7 @@ static void genCar(const CarSpec& d, CarArt& art, Canvas& outB, Canvas& outD) {
     }
     for (int pass = 0; pass < 10; pass++) { std::vector<float> t = art.prof; for (int i = 1; i < N - 1; i++) t[i] = 0.25f * art.prof[i - 1] + 0.5f * art.prof[i] + 0.25f * art.prof[i + 1]; art.prof = t; }
     const float C = CAR_SS, L = d.L * C, Wd = d.W * C; int cw = (int)((d.L + 40) * C), ch = (int)((d.W + 36) * C);
-    Canvas B(cw, ch), D(cw, ch); float cx = cw * 0.5f, cy = ch * 0.5f, xr = cx - L * 0.5f; art.w = cw; art.h = ch; art.cx = cx; art.cy = cy;
+    Canvas B(cw, ch, cancel), D(cw, ch, cancel); float cx = cw * 0.5f, cy = ch * 0.5f, xr = cx - L * 0.5f; art.w = cw; art.h = ch; art.cx = cx; art.cy = cy;
     auto hwAt = [&](float u) { u = clampv(u, 0.f, 1.f); float h = art.prof[(int)(u * (N - 1))] * Wd * 0.5f; float cap = std::min(std::sqrt(clampv(u / 0.04f, 0.f, 1.f)), std::sqrt(clampv((1 - u) / 0.085f, 0.f, 1.f))); return h * cap; };
     B.paint(xr - 2, cy - Wd * 0.62f, xr + L + 2, cy + Wd * 0.62f, [&](float px, float py, PxF& o) {
         float u = (px - xr) / L; if (u < 0 || u > 1) return false; float hw = hwAt(u), dy = std::fabs(py - cy), cov = covOf(hw - dy); if (cov <= 0) return false;
@@ -1882,6 +2132,7 @@ static void genCar(const CarSpec& d, CarArt& art, Canvas& outB, Canvas& outD) {
 struct ArtResult { int kind = 0, idx = 0, aw = 0, ah = 0, bw = 0, bh = 0; Canvas a{1, 1}, b{1, 1}; std::vector<uint8_t> pa, pb; CarArt meta; };
 class Art {  // builds sprites on a worker thread; the main thread only uploads finished textures (no frame hitches)
 public:
+    ~Art() { shutdown(); }
     SDL_Renderer* rd = nullptr; CarArt cars[NCARS]; SDL_Texture* sand = nullptr; SDL_Texture* water = nullptr;
     void init(SDL_Renderer* r) {
         shutdown();
@@ -1901,6 +2152,7 @@ public:
     void shutdown() {
         quit_ = true;
         if (th_.joinable()) th_.join();
+        { std::lock_guard<std::mutex> l(m_); jobs_.clear(); results_.clear(); }
         clearTextures();
     }
     void prioritize(int i) { i = clampv(i, 0, NCARS - 1); std::lock_guard<std::mutex> l(m_); if (cars[i].body) return; for (auto it = jobs_.begin(); it != jobs_.end(); ++it) if (*it == i) { jobs_.erase(it); jobs_.push_front(i); return; } }
@@ -1918,20 +2170,22 @@ private:
             int job = -1; { std::lock_guard<std::mutex> l(m_); if (results_.size() < 3 && !jobs_.empty()) { job = jobs_.front(); jobs_.pop_front(); } }
             if (job < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(8)); continue; }
             auto r = std::make_unique<ArtResult>(); r->idx = job;
-            if (job < NCARS) { r->kind = 0; genCar(kCars[job], r->meta, r->a, r->b); } else if (job == 100) { r->kind = 1; genSand(r->a); } else { r->kind = 2; genWater(r->a); }
+            if (job < NCARS) { r->kind = 0; genCar(kCars[job], r->meta, r->a, r->b, &quit_); } else if (job == 100) { r->kind = 1; genSand(r->a, &quit_); } else { r->kind = 2; genWater(r->a, &quit_); }
+            if (quit_) break;
             r->aw = r->a.w; r->ah = r->a.h; r->pa = r->a.bytes(); r->a = Canvas(1, 1); if (r->kind == 0) { r->bw = r->b.w; r->bh = r->b.h; r->pb = r->b.bytes(); r->b = Canvas(1, 1); }
+            if (quit_) break;
             std::lock_guard<std::mutex> l(m_); results_.push_back(std::move(r));
         }
     }
-    static void genSand(Canvas& c) {  // 1024x256, tileable horizontally
-        c = Canvas(1024, 256); uint32_t sd = 9;
+    static void genSand(Canvas& c, const std::atomic<bool>* cancel = nullptr) {  // 1024x256, tileable horizontally
+        c = Canvas(1024, 256, cancel); uint32_t sd = 9;
         auto vn = [&](float x, float y, int px, int py, uint32_t seed) { int ix = (int)std::floor(x), iy = (int)std::floor(y); float fx = x - ix, fy = y - iy; auto hv = [&](int a, int b) { return (hash32((uint32_t)(((a % px) + px) % px) * 73856093u ^ (uint32_t)(((b % py) + py) % py) * 19349663u ^ seed) & 0xFFFF) / 65535.f; };
             float sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy); return hv(ix, iy) * (1 - sx) * (1 - sy) + hv(ix + 1, iy) * sx * (1 - sy) + hv(ix, iy + 1) * (1 - sx) * sy + hv(ix + 1, iy + 1) * sx * sy; };
         c.paint(0, 0, 1024, 256, [&](float x, float y, PxF& o) { float n = 0.5f * vn(x / 64, y / 64, 16, 4, 1) + 0.3f * vn(x / 16, y / 16, 64, 16, 2) + 0.2f * vn(x / 4, y / 4, 256, 64, 3); float rip = std::sin((y + 14 * vn(x / 48, y / 48, 1024 / 48 + 1, 6, 4)) * 0.35f) * 0.5f + 0.5f; float gr = frand01(sd) * 0.06f;
             float l = 0.86f + 0.22f * n + 0.03f * rip + gr - 0.03f; o = PxF{0.93f * l, 0.82f * l, 0.6f * l, 1}; return true; });
     }
-    static void genWater(Canvas& c) {  // 1024x128
-        c = Canvas(1024, 128); auto hv = [&](int a, int b, int px, int py, uint32_t seed) { return (hash32((uint32_t)(((a % px) + px) % px) * 73856093u ^ (uint32_t)(((b % py) + py) % py) * 19349663u ^ seed) & 0xFFFF) / 65535.f; };
+    static void genWater(Canvas& c, const std::atomic<bool>* cancel = nullptr) {  // 1024x128
+        c = Canvas(1024, 128, cancel); auto hv = [&](int a, int b, int px, int py, uint32_t seed) { return (hash32((uint32_t)(((a % px) + px) % px) * 73856093u ^ (uint32_t)(((b % py) + py) % py) * 19349663u ^ seed) & 0xFFFF) / 65535.f; };
         auto vn = [&](float x, float y, int px, int py, uint32_t seed) { int ix = (int)std::floor(x), iy = (int)std::floor(y); float fx = x - ix, fy = y - iy; float sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
             return hv(ix, iy, px, py, seed) * (1 - sx) * (1 - sy) + hv(ix + 1, iy, px, py, seed) * sx * (1 - sy) + hv(ix, iy + 1, px, py, seed) * (1 - sx) * sy + hv(ix + 1, iy + 1, px, py, seed) * sx * sy; };
         c.paint(0, 0, 1024, 128, [&](float x, float y, PxF& o) { float n = vn(x / 32, y / 32, 32, 4, 7), n2 = vn(x / 16 + 3, y / 16, 64, 8, 9); float r = 1 - std::fabs(2 * (0.6f * n + 0.4f * n2) - 1); o = PxF{1, 1, 1, std::pow(r, 7.f) * 0.9f}; return true; });
@@ -2119,22 +2373,42 @@ static const int kTimes[4] = {60, 90, 120, 180};
 
 struct HistEntry { int place = 0, players = 1, car = 0, online = 0; float wpm = 0, acc = 0; long long ts = 0; };
 struct GameSettings {
-    bool soundOn = true; int car = 0, color = 0, nitro = 0, racesDone = 0, wins = 0; float bestWpm = 0; std::string name = "Racer", path; std::vector<HistEntry> hist;
+    bool soundOn = true; int car = 0, color = 0, nitro = 0, racesDone = 0, wins = 0; float bestWpm = 0; std::string name = "Maestro", path; std::vector<HistEntry> hist;
     void load() {
         char* p = SDL_GetPrefPath("TypingMaestro", "Race2"); path = p ? std::string(p) + "profile.cfg" : "tmrace_profile.cfg"; if (p) SDL_free(p);
         FILE* f = fopen(path.c_str(), "r"); if (!f) return; char line[300];
         while (fgets(line, sizeof(line), f)) {
             std::string s(line); while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back(); size_t eq = s.find('='); if (eq == std::string::npos) continue; std::string k = s.substr(0, eq), v = s.substr(eq + 1);
             if (k == "sound") soundOn = v == "1"; else if (k == "car") car = clampv(atoi(v.c_str()), 0, NCARS - 1); else if (k == "color") color = clampv(atoi(v.c_str()), 0, NCOLORS - 1); else if (k == "nitro") nitro = clampv(atoi(v.c_str()), 0, NNITRO - 1);
-            else if (k == "races") racesDone = std::max(0, atoi(v.c_str())); else if (k == "wins") wins = std::max(0, atoi(v.c_str())); else if (k == "best") bestWpm = (float)atof(v.c_str()); else if (k == "name" && !v.empty()) name = v.substr(0, 14);
-            else if (k == "h") { HistEntry e; if (sscanf(v.c_str(), "%d|%d|%f|%f|%d|%d|%lld", &e.place, &e.players, &e.wpm, &e.acc, &e.car, &e.online, &e.ts) == 7) hist.push_back(e); }
+            else if (k == "races") racesDone = std::max(0, atoi(v.c_str())); else if (k == "wins") wins = std::max(0, atoi(v.c_str())); else if (k == "best") { float bw = (float)atof(v.c_str()); bestWpm = std::isfinite(bw) && bw >= 0.f ? bw : 0.f; } else if (k == "name" && !v.empty()) { std::string cn = cleanPlayerName(v); if (!cn.empty()) name = cn; }
+            else if (k == "h") {
+                HistEntry e;
+                if (hist.size() < 40 && sscanf(v.c_str(), "%d|%d|%f|%f|%d|%d|%lld", &e.place, &e.players, &e.wpm, &e.acc, &e.car, &e.online, &e.ts) == 7) {
+                    e.place = clampv(e.place, 0, 4);
+                    e.players = clampv(e.players, 1, 4);
+                    e.car = clampv(e.car, 0, NCARS - 1);
+                    e.online = e.online ? 1 : 0;
+                    if (!std::isfinite(e.wpm) || e.wpm < 0.f) e.wpm = 0.f;
+                    if (!std::isfinite(e.acc)) e.acc = 0.f;
+                    e.acc = clampv(e.acc, 0.f, 100.f);
+                    hist.push_back(e);
+                }
+            }
         }
         fclose(f);
     }
     void save() const {
-        FILE* f = fopen(path.c_str(), "w"); if (!f) return;
+        if (path.empty()) return;
+        std::string tmp = path + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w"); if (!f) return;
         fprintf(f, "sound=%d\ncar=%d\ncolor=%d\nnitro=%d\nraces=%d\nwins=%d\nbest=%.1f\nname=%s\n", soundOn, car, color, nitro, racesDone, wins, bestWpm, name.c_str());
-        for (auto& e : hist) fprintf(f, "h=%d|%d|%.1f|%.1f|%d|%d|%lld\n", e.place, e.players, e.wpm, e.acc, e.car, e.online, e.ts); fclose(f);
+        for (auto& e : hist) fprintf(f, "h=%d|%d|%.1f|%.1f|%d|%d|%lld\n", e.place, e.players, e.wpm, e.acc, e.car, e.online, e.ts);
+        bool ok = fflush(f) == 0 && fclose(f) == 0;
+        if (!ok) { std::remove(tmp.c_str()); return; }
+#ifdef _WIN32
+        std::remove(path.c_str());
+#endif
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
     }
 };
 
@@ -2154,23 +2428,21 @@ struct Bot { bool on = false; float wpm = 40, acc = 0.95f; int style = 0; double
 
 class Game {
 public:
+    ~Game() { shutdownEmbed(); }
     bool nameEditedFlag = false;
     bool initEmbed(SDL_Window* w, SDL_Renderer* rd, int fw, int fh, const std::string& playerName = "") {
         win = w;
         if (rd) savedLogicalValid = SDL_GetRenderLogicalPresentation(rd, &savedLogicalW, &savedLogicalH, &savedLogicalMode);
         cfg.load();
         if (!playerName.empty()) {
-            std::string clean;
-            for (unsigned char ch : playerName) {
-                if (ch >= 32 && clean.size() < 24) clean.push_back((char)ch);
-            }
+            std::string clean = cleanPlayerName(playerName);
             if (!clean.empty()) {
                 cfg.name = clean;
                 cfg.save();
             }
         }
         shotDir = getenv("TM_SHOT_DIR");
-        if (!g.init(rd, "")) return false;
+        if (!g.init(rd, "")) { shutdownEmbed(); return false; }
         curPtr = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
         curDef = SDL_GetDefaultCursor();
         gArt.init(rd);
@@ -2186,10 +2458,7 @@ public:
         return true;
     }
     void setPlayerName(const std::string& name) {
-        std::string clean;
-        for (unsigned char ch : name) {
-            if (ch >= 32 && clean.size() < 24) clean.push_back((char)ch);
-        }
+        std::string clean = cleanPlayerName(name);
         if (clean.empty() || clean == cfg.name) return;
         cfg.name = clean;
         cfg.save();
@@ -2211,16 +2480,20 @@ public:
         return !out.empty();
     }
     void resetAssets() {
-        g.purge();
+        assetsDirty = false;
+        if (!g.rd) return;
+        g.rebuildAssets();
         gArt.init(g.rd);
         gArt.prioritize(cfg.car);
     }
     void shutdownEmbed() {
+        if (!win && !g.rd) return;
         if (inRoom) net.send(C_LEAVE);
+        inRoom = false;
         net.disconnect();
         net.stop();
         cfg.save();
-        if (curDef) SDL_SetCursor(curDef);
+        if (curDef) { SDL_SetCursor(curDef); curDef = nullptr; }
         if (curPtr) { SDL_DestroyCursor(curPtr); curPtr = nullptr; }
         gArt.shutdown();
         audio.shutdown();
@@ -2233,6 +2506,8 @@ public:
         }
         if (win && textInputOn) { SDL_StopTextInput(win); textInputOn = false; }
         g.shutdown();
+        g.rd = nullptr;
+        win = nullptr;
     }
     void beginFrameInput() {
         typed.clear(); kBack = kEnter = kEsc = kTab = false; clicked = released = false; wheelY = 0;
@@ -2245,7 +2520,12 @@ public:
             else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) kEnter = true;
             else if (e.key.key == SDLK_ESCAPE && !e.key.repeat) kEsc = true;
             else if (e.key.key == SDLK_TAB && !e.key.repeat) kTab = true;
-            else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) { char* c = SDL_GetClipboardText(); if (c) { typed += c; SDL_free(c); } }
+            else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) {
+                if (screen != SC_RACE) {
+                    char* c = SDL_GetClipboardText();
+                    if (c) { typed.append(c, strnlen(c, 24)); SDL_free(c); }
+                }
+            }
             break;
         case SDL_EVENT_MOUSE_MOTION:
             if (e.motion.which != SDL_TOUCH_MOUSEID) { mx = lx - gOX; my = ly; trackGarageDrag(); }
@@ -2257,21 +2537,27 @@ public:
             if (e.button.which != SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT) { mx = lx - gOX; my = ly; trackGarageDrag(); down = false; released = true; dragging = false; }
             break;
         case SDL_EVENT_FINGER_MOTION:
-            mx = lx - gOX; my = ly; trackGarageDrag();
+            if (activeFinger && e.tfinger.fingerID == activeFingerId) { mx = lx - gOX; my = ly; trackGarageDrag(); }
             break;
         case SDL_EVENT_FINGER_DOWN:
-            mx = lx - gOX; my = ly; down = true; clicked = true;
+            if (!activeFinger) { activeFinger = true; activeFingerId = e.tfinger.fingerID; mx = lx - gOX; my = ly; down = true; clicked = true; }
             break;
         case SDL_EVENT_FINGER_UP:
-            mx = lx - gOX; my = ly; trackGarageDrag(); down = false; released = true; dragging = false;
+            if (activeFinger && e.tfinger.fingerID == activeFingerId) { mx = lx - gOX; my = ly; trackGarageDrag(); down = false; released = true; dragging = false; activeFinger = false; }
+            break;
+        case SDL_EVENT_FINGER_CANCELED:
+            if (activeFinger && e.tfinger.fingerID == activeFingerId) { down = false; released = true; dragging = false; activeFinger = false; }
             break;
         case SDL_EVENT_MOUSE_WHEEL: wheelY += e.wheel.y; break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: case SDL_EVENT_WINDOW_RESIZED: updateLayout(fw, fh); break;
+        case SDL_EVENT_RENDER_DEVICE_RESET: case SDL_EVENT_RENDER_TARGETS_RESET: assetsDirty = true; break;
         default: break;
         }
         if (fadingOut || fade > 0.25f || zoomDir != 0) clicked = false;
     }
     bool stepAndDrawEmbed(float dtIn, int fw, int fh) {
+        if (!std::isfinite(dtIn)) dtIn = 1.f / 60.f;
+        if (assetsDirty) resetAssets();
         if (fw > 0 && fh > 0 && (fw != lastFw || fh != lastFh)) updateLayout(fw, fh);
         dt = clampv(dtIn, 0.0005f, 0.05f);
         T += dt;
@@ -2293,7 +2579,9 @@ private:
     // race / transitions
     RaceView view; RaceCore core; Bot bots[4]; int pracOpp = 2; Particles fx; float camX = 0, camVel = 0, shownEngine = 0, raceT = 0, zoomT = 0, resAlpha = 0; int zoomDir = 0; uint32_t rngState = 77;
     // home panels
-    float garageScroll = 0, dragStartY = 0, dragStartScroll = 0, garageLastX = 0, garageLastY = 0, garageDragDist = 0; bool dragging = false, garagePress = false; int garageCat = 0; const char* shotDir = nullptr; int shotStage = 0, shotWait = 0;
+    float garageScroll = 0, historyScroll = 0, dragStartY = 0, dragStartScroll = 0, garageLastX = 0, garageLastY = 0, garageDragDist = 0; bool dragging = false, garagePress = false; int garageCat = 0; const char* shotDir = nullptr; int shotStage = 0, shotWait = 0;
+    std::vector<int> garageItems_;
+    bool activeFinger = false; SDL_FingerID activeFingerId = 0; bool assetsDirty = false;
     bool savedLogicalValid = false; int savedLogicalW = 0, savedLogicalH = 0; SDL_RendererLogicalPresentation savedLogicalMode = SDL_LOGICAL_PRESENTATION_DISABLED;
     bool textInputOn = false;
 
@@ -2419,7 +2707,7 @@ private:
             case SDL_EVENT_TEXT_INPUT: typed += e.text.text; break;
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_BACKSPACE) kBack = true; else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) kEnter = true; else if (e.key.key == SDLK_ESCAPE && !e.key.repeat) kEsc = true; else if (e.key.key == SDLK_TAB && !e.key.repeat) kTab = true;
-                else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) { char* c = SDL_GetClipboardText(); if (c) { typed += c; SDL_free(c); } } break;
+                else if (e.key.key == SDLK_V && (e.key.mod & SDL_KMOD_CTRL)) { if (screen != SC_RACE) { char* c = SDL_GetClipboardText(); if (c) { typed.append(c, strnlen(c, 24)); SDL_free(c); } } } break;
             case SDL_EVENT_MOUSE_MOTION: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.motion.x - gOX; my = e.motion.y; trackGarageDrag(); break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.button.x - gOX; my = e.button.y; if (e.button.button == SDL_BUTTON_LEFT) { down = true; clicked = true; } break;
             case SDL_EVENT_MOUSE_BUTTON_UP: SDL_ConvertEventToRenderCoordinates(g.rd, &e); mx = e.button.x - gOX; my = e.button.y; trackGarageDrag(); if (e.button.button == SDL_BUTTON_LEFT) { down = false; released = true; dragging = false; } break;
@@ -2470,7 +2758,7 @@ private:
     }
     void drawTopBar() {
         float x = 296, y = 12, h = 48; panel(x, y, 210, h, 14); Col bc = kBody[cfg.color]; float acx = x + 24, acy = y + h / 2; g.glow(acx, acy, 22, withA(bc, 90)); g.circle(acx, acy, 14, bc); char in[2] = {(char)toupper((unsigned char)(cfg.name.empty() ? 'R' : cfg.name[0])), 0}; g.text(acx, acy - 8, in, 1.9f, C_WHITE, 1, true);
-        if (editName) { textField(x + 44, y + 2, 158, h - 4, cfg.name, 20, 0, "Your name", 1.8f, true); if (focusId < 0) { editName = false; if (cfg.name.empty()) cfg.name = "Racer"; cfg.save(); nameEditedFlag = true; if (net.state() == NS_CONNECTED) { Writer w; w.str(cfg.name); net.send(C_NAME, w); } } }
+        if (editName) { textField(x + 44, y + 2, 158, h - 4, cfg.name, 14, 0, "Your name", 1.8f, true); if (focusId < 0) { editName = false; cfg.name = cleanPlayerName(cfg.name); if (cfg.name.empty()) cfg.name = "Racer"; cfg.save(); nameEditedFlag = true; if (net.state() == NS_CONNECTED) { Writer w; w.str(cfg.name); net.send(C_NAME, w); } } }
         else { float nsc = cfg.name.size() > 16 ? 1.35f : cfg.name.size() > 12 ? 1.6f : 2.0f; g.text(x + 46, y + (h - 8.f * nsc) / 2.f, cfg.name.c_str(), nsc, C_WHITE, 0, true); if (!uiBlocked && inRect(x, y, 210, h) && clicked) { clicked = false; editName = true; focusId = -1; audio.play(SFX_CLICK); } }
         float ox = 520, ow = 190; panel(ox, y, ow, h, 14); bool up = net.state() == NS_CONNECTED && welcomed; float pul = 0.6f + 0.4f * std::sin(T * 4); float cy = y + h / 2;
         if (up) { g.glow(ox + 24, cy, 12, withA(C_GREEN, (int)(150 * pul))); g.circle(ox + 24, cy, 5.5f, C_GREEN); char b[40]; snprintf(b, sizeof(b), "%d online", std::max(1, onlineN)); g.text(ox + 42, cy - 8, b, 1.9f, C_WHITE, 0, true); }
@@ -2600,16 +2888,16 @@ private:
         g.text(px + 16, py + 356, "NITRO FX", 1.4f, C_GREY, 0); g.text(px + pw - 16, py + 356, kNitro[cfg.nitro].name, 1.5f, C_CYAN, 2);
         for (int i = 0; i < NNITRO; i++) { float x = px + 30 + (i % 6) * 48.f, y = py + 396 + (i / 6) * 46.f; bool in = inRect(x - 22, y - 22, 44, 44) && !uiBlocked; Col a = kNitro[i].a, b2 = kNitro[i].b; if (kNitro[i].mode == 1 || kNitro[i].mode == 6) nitroCols(i, T, a, b2); g.glow(x, y, 16, withA(b2, 110)); g.circle(x, y, 8 + (cfg.nitro == i ? 3 : 0), b2); g.circle(x, y, 4, a); if (cfg.nitro == i) g.rrectLine(x - 15, y - 15, 30, 30, 15, C_WHITE); if (in && clicked) { clicked = false; cfg.nitro = i; audio.play(SFX_NITRO); cfg.save(); } }
         // scrolling collection
-        float gx = sx + 332, gy = sy + 64, gw = sw - 348, gh = 512, cwid = 132, chgt = 112; int cols = 4; std::vector<int> items; for (int i = 0; i < NCARS; i++) if (garageCat == 0 || kCars[i].cat == garageCat - 1) items.push_back(i);
-        int rows = ((int)items.size() + cols - 1) / cols; float total = rows * (chgt + 10), maxS = std::max(0.f, total - gh); bool inGrid = inRect(gx, gy, gw, gh) && !uiBlocked;
+        float gx = sx + 332, gy = sy + 64, gw = sw - 348, gh = 512, cwid = 132, chgt = 112; int cols = 4; garageItems_.clear(); for (int i = 0; i < NCARS; i++) if (garageCat == 0 || kCars[i].cat == garageCat - 1) garageItems_.push_back(i);
+        int rows = ((int)garageItems_.size() + cols - 1) / cols; float total = rows * (chgt + 10), maxS = std::max(0.f, total - gh); bool inGrid = inRect(gx, gy, gw, gh) && !uiBlocked;
         if (inGrid) { garageScroll -= wheelY * 50.f; if (clicked) { garagePress = true; garageLastX = mx; garageLastY = my; dragStartY = my; dragStartScroll = garageScroll; garageDragDist = 0.f; dragging = false; } }
         if (garagePress && down) { trackGarageDrag(); if (garageDragDist >= 8.f) dragging = true; if (dragging) garageScroll = dragStartScroll - (my - dragStartY); }
         bool garageTap = false;
         if (released && garagePress) { trackGarageDrag(); garageTap = (garageDragDist < 8.f) && inGrid; garagePress = false; dragging = false; }
         else if (!down && !released) garagePress = false;
         garageScroll = clampv(garageScroll, 0.f, maxS); SDL_Rect gc{(int)gx, (int)gy, (int)gw, (int)gh}; g.setClip( &gc);
-        for (size_t k = 0; k < items.size(); k++) {
-            int i = items[k]; float x = gx + (k % cols) * (cwid + 6), y = gy + (k / cols) * (chgt + 10) - garageScroll; if (y < gy - chgt || y > gy + gh) continue; bool sel = cfg.car == i, in = inGrid && inRect(x, y, cwid, chgt) && my > gy && my < gy + gh;
+        for (size_t k = 0; k < garageItems_.size(); k++) {
+            int i = garageItems_[k]; float x = gx + (k % cols) * (cwid + 6), y = gy + (k / cols) * (chgt + 10) - garageScroll; if (y < gy - chgt || y > gy + gh) continue; bool sel = cfg.car == i, in = inGrid && inRect(x, y, cwid, chgt) && my > gy && my < gy + gh;
             panel(x, y, cwid, chgt, 12, sel ? Col{40, 130, 205, 210} : (in ? Col{60, 100, 170, 180} : Col{40, 72, 135, 140})); if (sel) g.rrectLine(x - 2, y - 2, cwid + 4, chgt + 4, 14, C_CYAN);
             CarStyle cs; cs.car = i; cs.color = sel ? cfg.color : (i * 5 + 1) % NCOLORS; cs.wheel = T * 2; cs.t = T; cs.moving = 0; float s2 = std::min(0.95f, 108.f / kCars[i].L); drawCar(g, x + cwid / 2, y + 48, s2, cs); g.text(x + cwid / 2, y + 86, kCars[i].name, 1.65f, C_WHITE, 1);
             if (kCars[i].neon) g.rrect(x + cwid - 38, y + 6, 32, 13, 5, withA(kNeon[kCars[i].neon - 1], 140));
@@ -2624,15 +2912,15 @@ private:
         for (int i = 0; i < 4; i++) { float x = sx + 24 + i * 214.f; panel(x, sy + 70, 200, 70, 14); g.text(x + 100, sy + 80, stv[i].k, 1.4f, C_GREY, 1); g.text(x + 100, sy + 102, stv[i].v.c_str(), 3.6f, i == 2 ? C_GOLD : C_CYAN, 1, true); }
         panel(sx + 16, sy + 156, sw - 32, sh - 172, 14, Col{30, 56, 108, 150}); const char* hd[6] = {"DATE", "PLACE", "VEHICLE", "WPM", "ACC", "MODE"}; const float hx[6] = {40, 200, 320, 520, 640, 760}; for (int i = 0; i < 6; i++) g.text(sx + hx[i], sy + 168, hd[i], 1.5f, C_GREY);
         g.rect(sx + 30, sy + 192, sw - 60, 2, rgba(255, 255, 255, 36)); if (cfg.hist.empty()) g.text(sx + sw / 2, sy + 330, "No races yet - play one!", 2.6f, C_GREY, 1);
-        SDL_Rect gc{(int)sx + 20, (int)sy + 198, (int)sw - 40, (int)sh - 220}; g.setClip( &gc); float maxS = std::max(0.f, cfg.hist.size() * 44.f - (sh - 220)); if (inRect(sx, sy + 156, sw, sh - 156) && !uiBlocked) garageScroll = clampv(garageScroll - wheelY * 40.f, 0.f, maxS); if (maxS <= 0) garageScroll = 0;
-        for (size_t i = 0; i < cfg.hist.size(); i++) { const HistEntry& e = cfg.hist[i]; float y = sy + 202 + i * 44.f - garageScroll; if (y < sy + 160 || y > sy + sh) continue; SDL_DateTime dtm; SDL_TimeToDateTime((SDL_Time)e.ts * 1000000000LL, &dtm, true); snprintf(b, sizeof(b), "%02d/%02d  %02d:%02d", dtm.day, dtm.month, dtm.hour, dtm.minute);
+        SDL_Rect gc{(int)sx + 20, (int)sy + 198, (int)sw - 40, (int)sh - 220}; g.setClip( &gc); float maxS = std::max(0.f, cfg.hist.size() * 44.f - (sh - 220)); if (inRect(sx, sy + 156, sw, sh - 156) && !uiBlocked) historyScroll = clampv(historyScroll - wheelY * 40.f, 0.f, maxS); if (maxS <= 0) historyScroll = 0;
+        for (size_t i = 0; i < cfg.hist.size(); i++) { const HistEntry& e = cfg.hist[i]; float y = sy + 202 + i * 44.f - historyScroll; if (y < sy + 160 || y > sy + sh) continue; SDL_DateTime dtm{}; if (SDL_TimeToDateTime((SDL_Time)e.ts * 1000000000LL, &dtm, true)) snprintf(b, sizeof(b), "%02d/%02d  %02d:%02d", dtm.day, dtm.month, dtm.hour, dtm.minute); else snprintf(b, sizeof(b), "--/--  --:--");
             if (i % 2 == 0) g.rrect(sx + 28, y - 4, sw - 56, 40, 10, rgba(255, 255, 255, 12)); g.text(sx + hx[0], y + 8, b, 1.7f, C_GREY); snprintf(b, sizeof(b), "%s / %d", kPlace[clampv(e.place, 0, 4)], e.players); g.text(sx + hx[1], y + 6, b, 2.0f, e.place == 1 ? C_GOLD : C_WHITE, 0, true);
             CarStyle cs; cs.car = e.car % NCARS; cs.color = cfg.color; cs.t = T; drawCar(g, sx + hx[2] + 36, y + 16, std::min(0.4f, 70.f / kCars[cs.car].L), cs); snprintf(b, sizeof(b), "%.1f", e.wpm); g.text(sx + hx[3], y + 6, b, 2.2f, C_CYAN, 0); snprintf(b, sizeof(b), "%.1f%%", e.acc); g.text(sx + hx[4], y + 8, b, 1.9f, e.acc >= 95 ? C_GREEN : C_WHITE, 0); g.text(sx + hx[5], y + 8, e.online ? "Online" : "Solo vs AI", 1.8f, C_GREY, 0); }
         g.setClip(nullptr);
     }
     void drawResultStage(float sx, float sy, float sw, float sh) {
         if (!view.haveEnd) return; const RaceEndInfo& e = view.end; int a = (int)(255 * resAlpha); g.text(sx + sw / 2, sy + 18, "RACE RESULTS", 3.4f, withA(C_GOLD, a), 1, true);
-        int order[4], n = 0; for (int i = 0; i < e.n; i++) order[n++] = i; std::sort(order, order + n, [&](int p, int q) { return e.s[p].place < e.s[q].place; });
+        int order[4], n = 0; for (int i = 0; i < std::min(e.n, 4); i++) if (e.s[i].slot < 4) order[n++] = i; std::sort(order, order + n, [&](int p, int q) { return e.s[p].place < e.s[q].place; });
         const char* hd[5] = {"POS", "DRIVER", "WPM", "ACC", "TIME"}; const float hx[5] = {30, 330, 560, 680, 800}; for (int i = 0; i < 5; i++) g.text(sx + hx[i], sy + 72, hd[i], 1.5f, withA(C_GREY, a)); char b[48];
         for (int k = 0; k < n; k++) { const RacerSnap& s = e.s[order[k]]; const RacerView& r = view.r[s.slot]; float y = sy + 100 + k * 84.f; bool me = s.slot == view.mySlot; float off = (1 - easeOut(resAlpha * 1.4f - k * 0.15f)) * 120.f;
             panel(sx + 16 + off, y, sw - 32, 76, 14, me ? Col{40, 130, 205, (uint8_t)(200 * resAlpha)} : Col{36, 66, 124, (uint8_t)(150 * resAlpha)}, resAlpha); if (me) g.rrectLine(sx + 16 + off, y, sw - 32, 76, 14, withA(C_CYAN, a));
@@ -2700,7 +2988,32 @@ private:
             view.scroll += ((float)curLine - view.scroll) * (1.f - std::exp(-dt * 9.f)); SDL_Rect clip{(int)(tx0 + 6), (int)y0 + 10, (int)tw - 12, (int)h - 20}; g.setClip( &clip); float bx = tx0 + (tw - textMaxW()) * 0.5f;
             for (size_t li = 0; li < L; li++) {
                 float dist = (float)li - view.scroll; if (std::fabs(dist) > 1.7f) continue; float y = y0 + 78 + dist * 56.f; int a = view.lineStart[li], e = li + 1 < L ? view.lineStart[li + 1] : nch; float fade = clampv(1.f - std::fabs(dist) * 0.55f, 0.25f, 1.f);
-                const char* T0 = view.text.c_str(); Col typedC = withA(rgba(96, 236, 140), (int)(255 * fade)), restC = withA(rgba(208, 220, 244), (int)(255 * fade));  // whole segments: 3 draws per line instead of one per letter
+                const char* T0 = view.text.c_str(); Col typedC = withA(rgba(96, 236, 140), (int)(255 * fade)), restC = withA(rgba(208, 220, 244), (int)(255 * fade));
+#ifdef TM_HAVE_TTF
+                if (g.hasTTF) {
+                    int origPx = g.pxFor(sc), usePx = std::min(origPx, 160);
+                    Gfx::TEnt* le = g.ent(T0 + a, e - a, usePx);
+                    if (le && le->t) {
+                        float kScale = (float)origPx / (float)usePx;
+                        float lw = (le->w / g.S) * kScale, lh = (le->h / g.S) * kScale;
+                        float x0 = bx + view.charX[a], ly = y + (8 * sc - lh) * 0.5f;
+                        if (cur >= e) g.texUV(le->t, x0, ly, lw, lh, 0.f, 0.f, 1.f, 1.f, typedC);
+                        else if (cur < a) g.texUV(le->t, x0, ly, lw, lh, 0.f, 0.f, 1.f, 1.f, restC);
+                        else {
+                            float cutL = clampv(view.charX[cur] - view.charX[a], 0.f, lw);
+                            float cutR = clampv(view.charX[cur + 1] - view.charX[a], cutL, lw);
+                            float uL = lw > 0.f ? cutL / lw : 0.f;
+                            float uR = lw > 0.f ? cutR / lw : 1.f;
+                            if (cutL > 0.f) g.texUV(le->t, x0, ly, cutL, lh, 0.f, 0.f, uL, 1.f, typedC);
+                            char ch = T0[cur]; Col hc = view.wrongFlash > 0.05f ? rgba(255, 90, 100) : rgba(255, 228, 96);
+                            if (ch != ' ' && cutR > cutL) { g.texUV(le->t, x0 + cutL, ly, cutR - cutL, lh, uL, 0.f, uR, 1.f, hc); g.texUV(le->t, x0 + cutL + 0.8f, ly, cutR - cutL, lh, uL, 0.f, uR, 1.f, hc); }
+                            g.rrect(x0 + cutL, y + 36, std::max(cutR - cutL, 10.f), 4, 2, view.wrongFlash > 0.05f ? C_RED : C_CYAN);
+                            if (lw > cutR) g.texUV(le->t, x0 + cutR, ly, lw - cutR, lh, uR, 0.f, 1.f, 1.f, restC);
+                        }
+                    }
+                    continue;
+                }
+#endif
                 if (cur >= e) g.textn(bx + view.charX[a], y, T0 + a, e - a, sc, typedC);
                 else if (cur < a) g.textn(bx + view.charX[a], y, T0 + a, e - a, sc, restC);
                 else {
@@ -2728,7 +3041,11 @@ private:
         double clock = raceClock(); bool myN = view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_NITRO); float cam = camX + (myN ? std::sin(raceT * 70) * 1.6f : 0.f);
         g.setViewport( nullptr); drawLaneScene(0, 0, gW, RV_H, cam, true); setContent(); drawTopHud(clock); drawDock(clock);
         if (clock < 1.0) { float a = 1.f; char c[8] = ""; if (clock < -3) { snprintf(c, sizeof(c), "READY"); a = 0.9f; } else if (clock < 0) { snprintf(c, sizeof(c), "%d", (int)std::ceil(-clock)); } else { snprintf(c, sizeof(c), "GO!"); a = 1.f - (float)clock; }
-            float ph = clock < -3 ? 0.f : (float)(-clock - std::floor(-clock)); float sc = (clock < -3 ? 9.f : 17.f) * (1.f + (clock < 0 && clock >= -3 ? (1.f - ph) * 0.35f : (float)clock * 0.4f)); g.glow(640, 220, 190 + (1 - a) * 80, withA(clock >= 0 ? C_GREEN : C_CYAN, (int)(150 * a))); g.text(640, 220 - sc * 4, c, sc, withA(clock >= 0 ? C_GREEN : C_WHITE, (int)(255 * a)), 1, true); }
+            float ph = clock < -3 ? 0.f : (float)(-clock - std::floor(-clock));
+            float pulse = clock < -3 ? 0.f : (clock < 0 ? (1.f - ph) * 0.35f : (float)clock * 0.4f);
+            float sc = (clock < -3 ? 9.f : 17.f) * (1.f + pulse);
+            g.glow(640, 220, 190 + (1 - a) * 80, withA(clock >= 0 ? C_GREEN : C_CYAN, (int)(150 * a)));
+            g.textScaled(640, 220 - sc * 4, c, std::min(160, g.pxFor(9.f)), sc, withA(clock >= 0 ? C_GREEN : C_WHITE, (int)(255 * a)), 1, true); }
         for (auto& p : view.pops) if (p.t > 0) { float u = 1.4f - p.t; g.text(p.x, 340 - u * 70, p.s.c_str(), 3.6f, withA(p.c, (int)(255 * std::min(1.f, p.t * 2.5f))), 1, true); }
         if (view.mySlot < 4 && (view.r[view.mySlot].snap.flags & SF_FINISHED) && !view.haveEnd) { g.rrect(440, 350, 400, 44, 12, rgba(0, 0, 0, 170)); g.text(640, 361, "Finished! Waiting for the others...", 2.0f, C_WHITE, 1); }
     }
@@ -2808,7 +3125,9 @@ private:
             r.flame += ((nit ? 1.f + 0.25f * std::sin(raceT * 45 + i) : 0.f) - r.flame) * std::min(1.f, dt * 14);
             if (nit && !r.nitroSeen && i == view.mySlot) { audio.play(SFX_NITRO); view.nitroFlash = 1; popup("NITRO!", kNitro[r.nitroCol].b); } r.nitroSeen = nit;
             float cx = START_X + r.disp * WORLD_LEN, cy = laneY(i), L = kCars[r.car].L; r.emit += dt * r.speed * 0.16f;
-            while (r.emit >= 1.f) { r.emit -= 1.f; float jx = frand01(rngState), jy = frand01(rngState); fx.emit(cx - L * 0.5f, cy + (jy - 0.5f) * 30, -30 - r.speed * 0.25f, (jy - 0.5f) * 60, 0.55f, 5 + 4 * jx, rgba(190, 160, 112, 170), 0); }
+            int emitted = 0;
+            while (r.emit >= 1.f && emitted < 4) { r.emit -= 1.f; emitted++; float jx = frand01(rngState), jy = frand01(rngState); fx.emit(cx - L * 0.5f, cy + (jy - 0.5f) * 30, -30 - r.speed * 0.25f, (jy - 0.5f) * 60, 0.55f, 5 + 4 * jx, rgba(190, 160, 112, 170), 0); }
+            if (r.emit >= 1.f) r.emit = std::fmod(r.emit, 1.f);
             if (nit) emitNitro(i, cx, cy, L);
             if ((r.snap.flags & SF_FINISHED) && !r.fx) { r.fx = true; for (int q = 0; q < 70; q++) { static const Col cc[5] = {{255, 90, 90, 255}, {90, 170, 255, 255}, {255, 215, 70, 255}, {90, 230, 130, 255}, {255, 255, 255, 255}}; fx.emit(cx, cy, 160 + frand01(rngState) * 120, -220 * frand01(rngState) - 40, 1.6f, 5, cc[q % 5], 2); } if (i == view.mySlot) { audio.play(SFX_FINISH); popup("FINISHED!", C_GOLD); } }
             if (i == view.mySlot) mySpeed = r.speed; if (r.disp > lead) { lead = r.disp; leader = i; }
@@ -2822,7 +3141,7 @@ private:
     }
     void showResults() {
         view.recorded = true; confirmLeave = false;
-        if (view.mySlot < 4) for (int i = 0; i < view.end.n; i++) if (view.end.s[i].slot == view.mySlot) { const RacerSnap& s = view.end.s[i]; cfg.racesDone++; float w = s.wpm10 / 10.f; cfg.bestWpm = std::max(cfg.bestWpm, w); if (s.place == 1 && view.end.n >= 2) cfg.wins++;
+        if (view.mySlot < 4) for (int i = 0; i < std::min(view.end.n, 4); i++) if (view.end.s[i].slot < 4 && view.end.s[i].slot == view.mySlot) { const RacerSnap& s = view.end.s[i]; cfg.racesDone++; float w = s.wpm10 / 10.f; cfg.bestWpm = std::max(cfg.bestWpm, w); if (s.place == 1 && view.end.n >= 2) cfg.wins++;
             HistEntry e; e.place = s.place; e.players = view.end.n; e.car = view.r[s.slot].car; e.online = !view.practice; e.wpm = w; e.acc = s.acc10 / 10.f; SDL_Time tm = 0; SDL_GetCurrentTime(&tm); e.ts = (long long)(tm / 1000000000LL); cfg.hist.insert(cfg.hist.begin(), e); if (cfg.hist.size() > 40) cfg.hist.resize(40); cfg.save(); }
         screen = SC_HOME; hm = HM_RESULT; zoomDir = -1; zoomT = 1.f; resAlpha = 0; fade = 0; fadingOut = false;
     }
@@ -2850,7 +3169,7 @@ private:
                 else for (int i = 0; i < 4; i++) { if (ri.slot[i].occupied && !prevOcc[i]) { slotAnim[i] = 0; audio.play(SFX_HORN); } prevOcc[i] = ri.slot[i].occupied; }
                 break; }
             case S_ERROR: { Reader r(e.data); toast(r.str()); if (hm == HM_CONNECT && !inRoom) hm = (pending == PA_JOIN || !joinCode.empty()) ? HM_JOIN : HM_IDLE; break; }
-            case S_KICK: break;
+            case S_KICK: { Reader r(e.data); std::string msg = r.str(); toast(msg.empty() ? "Disconnected by server" : msg); inRoom = false; welcomed = false; pending = PA_NONE; view.live = false; net.disconnect(); if (hm == HM_CONNECT || hm == HM_MATCH || hm == HM_ROOM) hm = HM_IDLE; if (screen == SC_RACE) goTo(SC_HOME); break; }
             case S_RACE_START: { RaceStartInfo si; if (decodeRaceStart(e.data, si)) beginOnlineRace(si); break; }
             case S_RACE_STATE: { RaceStateInfo st; if (decodeRaceState(e.data, st) && view.live && !view.practice) { for (int i = 0; i < st.n; i++) applySnap(st.s[i]); view.forcedEndMs = st.forcedEndMs; } break; }
             case S_RACE_END: { RaceEndInfo re; if (decodeRaceEnd(e.data, re) && view.live && !view.practice) { view.end = re; view.haveEnd = true; view.endedAt = T; for (int i = 0; i < re.n; i++) applySnap(re.s[i]); } break; }
@@ -3024,7 +3343,7 @@ void open(SDL_Window* win, SDL_Renderer* rd, int fw, int fh, const std::string& 
     if (!sNetInited) { netInit(); sNetInited = true; }
     sWin = win; sRd = rd;
     auto gm = std::make_unique<Game>();
-    if (!gm->initEmbed(win, rd, fw, fh, playerName)) return;
+    if (!gm->initEmbed(win, rd, fw, fh, playerName)) { sWin = nullptr; sRd = nullptr; return; }
     gGame = std::move(gm);
 }
 
@@ -3044,6 +3363,7 @@ void close() {
     if (!gGame) return;
     gGame->shutdownEmbed();
     gGame.reset();
+    sWin = nullptr; sRd = nullptr;
     if (sNetInited) { netShutdown(); sNetInited = false; }
 }
 

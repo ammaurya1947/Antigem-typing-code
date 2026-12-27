@@ -31,8 +31,22 @@ constexpr float HEAD_GAP    = 2.f;
 constexpr float PREVIEW_GAP = 2.5f;
 
 struct CachedCardLayout {
+    bool wrapped = false;
     std::vector<std::string> lines;
+    std::string ellipTopic;
+    std::string ellipLeftMeta;
+    std::string ellipRightMeta;
+    float badgeW = 16.f;
+    float rightMetaW = 0.f;
+    int cachedAttempts = -1;
     float cardH = 100.f;
+};
+
+struct CachedArLayout {
+    bool wrapped = false;
+    std::string ellipTitle;
+    float titleW = 0.f;
+    float cardH = 38.f;
 };
 
 struct ParaUi {
@@ -46,7 +60,9 @@ struct ParaUi {
     uint64_t cachedArRev = 0;
     std::string cachedArLang;
     float cachedW = -1.f;
+    float cachedScale = -1.f;
     std::vector<CachedCardLayout> cardCache;
+    std::vector<CachedArLayout> arCache;
     bool hasFinger = false;
     SDL_FingerID activeFinger = 0;
     float scrollVel = 0.f;
@@ -85,10 +101,54 @@ void endScroll() {
     u.hasClip = false;
 }
 
+void ensureCardWrapped(CachedCardLayout& lay, const ParagraphBank::ParagraphItem& p, size_t idx,
+                       float previewW, float headRowH, float previewLineH, float metaH) {
+    ParaUi& u = pui();
+    if (!lay.wrapped) {
+        const std::string num = std::to_string(idx + 1);
+        lay.badgeW = std::max(BADGE_R * 2.f, textWidth(u.cs, num, SEMI, BADGE_TXT) + 9.f);
+        const float wrapW = std::max(40.f, previewW - (lay.badgeW + BADGE_GAP));
+        std::vector<std::string> lines = wrapText(u.cs, p.preview.empty() ? p.text : p.preview, MED, PREVIEW_TXT, wrapW);
+        if (lines.size() > 2) {
+            lines.resize(2);
+            lines[1] = ellipsize(u.cs, lines[1], MED, PREVIEW_TXT, wrapW, true);
+        }
+        float contentH = headRowH + HEAD_GAP + lines.size() * previewLineH + PREVIEW_GAP + metaH;
+        lay.cardH = 2.f * CARD_OFF + contentH;
+        lay.lines = std::move(lines);
+        lay.ellipTopic = p.topic.empty() ? std::string() : ellipsize(u.cs, p.topic, SEMI, HEAD_TXT, wrapW);
+        lay.cachedAttempts = -1;
+        lay.wrapped = true;
+    }
+    if (lay.cachedAttempts != p.attempts) {
+        lay.cachedAttempts = p.attempts;
+        std::string leftMeta = std::to_string(p.keystrokes) + " keystrokes \xE2\x80\xA2 " +
+                               std::to_string(p.words) + " words";
+        std::string rightMeta = "Attempts : " + std::to_string(p.attempts);
+        float rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
+        if (rwMeta > previewW) {
+            rightMeta = ellipsize(u.cs, rightMeta, REG, META_TXT, std::max(20.f, previewW));
+            rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
+        }
+        float maxLeftW = std::max(0.f, previewW - rwMeta - 8.f);
+        if (maxLeftW > 12.f) {
+            if (textWidth(u.cs, leftMeta, REG, META_TXT) > maxLeftW) {
+                leftMeta = ellipsize(u.cs, leftMeta, REG, META_TXT, maxLeftW);
+            }
+            lay.ellipLeftMeta = std::move(leftMeta);
+        } else {
+            lay.ellipLeftMeta.clear();
+        }
+        lay.ellipRightMeta = std::move(rightMeta);
+        lay.rightMetaW = rwMeta;
+    }
+}
+
 void rebuildCardLayouts(const std::vector<ParagraphBank::ParagraphItem>& items, float previewW) {
     ParaUi& u = pui();
     auto& st = shared();
-    if (u.cachedSeq == st.filterSeq && std::fabs(u.cachedW - previewW) < 0.5f && u.cardCache.size() == items.size()) {
+    if (u.cachedSeq == st.filterSeq && std::fabs(u.cachedW - previewW) < 0.5f &&
+        std::fabs(u.cachedScale - u.cs.dpScale) < 0.01f && u.cardCache.size() == items.size()) {
         return;
     }
     if (u.cachedSeq != st.filterSeq) {
@@ -97,28 +157,16 @@ void rebuildCardLayouts(const std::vector<ParagraphBank::ParagraphItem>& items, 
     u.cachedSeq = st.filterSeq;
     u.cachedArRev = 0;
     u.cachedW = previewW;
+    u.cachedScale = u.cs.dpScale;
     u.cardCache.clear();
     u.cardCache.resize(items.size());
 
     const float previewLineH = std::max(15.5f, fontHeight(u.cs, MED, PREVIEW_TXT) + 1.f);
     const float headRowH = std::max(BADGE_R * 2.f, fontHeight(u.cs, SEMI, HEAD_TXT));
     const float metaH = fontHeight(u.cs, REG, META_TXT);
-    const float off = CARD_OFF;
-
+    const float estH = 2.f * CARD_OFF + (headRowH + HEAD_GAP + 2.f * previewLineH + PREVIEW_GAP + metaH);
     for (size_t i = 0; i < items.size(); ++i) {
-        const auto& p = items[i];
-        // Preview text aligns under the heading column (to the right of the number badge).
-        const std::string num = std::to_string(i + 1);
-        const float badgeW = std::max(BADGE_R * 2.f, textWidth(u.cs, num, SEMI, BADGE_TXT) + 9.f);
-        const float wrapW = std::max(40.f, previewW - (badgeW + BADGE_GAP));
-        std::vector<std::string> lines = wrapText(u.cs, p.preview.empty() ? p.text : p.preview, MED, PREVIEW_TXT, wrapW);
-        if (lines.size() > 2) {
-            lines.resize(2);
-            lines[1] = ellipsize(u.cs, lines[1], MED, PREVIEW_TXT, wrapW, true);
-        }
-        float contentH = headRowH + HEAD_GAP + lines.size() * previewLineH + PREVIEW_GAP + metaH;
-        u.cardCache[i].cardH = 2.f * off + contentH;
-        u.cardCache[i].lines = std::move(lines);
+        u.cardCache[i].cardH = estH;
     }
 }
 
@@ -126,7 +174,8 @@ void rebuildArLayouts(const std::vector<ArTypingBank::ArPassage>& items, float p
                       uint64_t arRev, const std::string& lang) {
     ParaUi& u = pui();
     if (u.cachedArRev == arRev && u.cachedArLang == lang &&
-        std::fabs(u.cachedW - previewW) < 0.5f && u.cardCache.size() == items.size()) {
+        std::fabs(u.cachedW - previewW) < 0.5f && std::fabs(u.cachedScale - u.cs.dpScale) < 0.01f &&
+        u.arCache.size() == items.size()) {
         return;
     }
     if (u.cachedArLang != lang) {
@@ -136,12 +185,13 @@ void rebuildArLayouts(const std::vector<ArTypingBank::ArPassage>& items, float p
     u.cachedArLang = lang;
     u.cachedSeq = 0;
     u.cachedW = previewW;
-    u.cardCache.clear();
-    u.cardCache.resize(items.size());
+    u.cachedScale = u.cs.dpScale;
+    u.arCache.clear();
+    u.arCache.resize(items.size());
 
     const float rowH = std::max(38.f, fontHeight(u.cs, REG, 12.5f) + 18.f);
     for (size_t i = 0; i < items.size(); ++i) {
-        u.cardCache[i].cardH = rowH;
+        u.arCache[i].cardH = rowH;
     }
 }
 
@@ -234,7 +284,7 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
                     float ddy = dy - u.in.my;
                     u.scroll.y -= ddy;
                     Uint64 ts = e.motion.timestamp;
-                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    float dts = (u.lastMoveNs && ts > u.lastMoveNs) ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
                     if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
                     u.lastMoveNs = ts;
                 }
@@ -250,7 +300,7 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
                     float ddy = dy - u.in.my;
                     u.scroll.y -= ddy;
                     Uint64 ts = e.tfinger.timestamp;
-                    float dts = u.lastMoveNs ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
+                    float dts = (u.lastMoveNs && ts > u.lastMoveNs) ? (float)(ts - u.lastMoveNs) / 1e9f : 0.f;
                     if (dts > 0.0005f) u.scrollVel = 0.5f * u.scrollVel + 0.5f * std::clamp(-ddy / dts, -6000.f, 6000.f);
                     u.lastMoveNs = ts;
                 }
@@ -259,7 +309,7 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             u.in.my = dy;
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (e.button.button != SDL_BUTTON_LEFT || !inside) break;
+            if (e.button.button != SDL_BUTTON_LEFT || !inside || u.hasFinger) break;
             u.in.mx = u.in.downX = dx;
             u.in.my = u.in.downY = dy;
             u.in.down = true;
@@ -282,7 +332,10 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
             if (e.button.button != SDL_BUTTON_LEFT) break;
             u.in.mx = dx;
             u.in.my = dy;
-            if (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL) u.scrollVel = 0.f;
+            {
+                Uint64 now = SDL_GetTicksNS();
+                if (u.in.dragging && (!u.lastMoveNs || (now > u.lastMoveNs && now - u.lastMoveNs > 80000000ULL))) u.scrollVel = 0.f;
+            }
             if (u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
                     if (pointIn(u.hits[i].r, dx, dy)) {
@@ -302,8 +355,12 @@ void onParagraphEvent(const SDL_Event& e, float lx, float ly, bool inside, int r
         case SDL_EVENT_FINGER_CANCELED:
             if (!u.hasFinger || e.tfinger.fingerID != u.activeFinger) break;
             u.hasFinger = false;
-            if (e.type == SDL_EVENT_FINGER_CANCELED || (u.in.dragging && SDL_GetTicksNS() - u.lastMoveNs > 80000000ULL)) {
-                u.scrollVel = 0.f;
+            {
+                Uint64 now = SDL_GetTicksNS();
+                if (e.type == SDL_EVENT_FINGER_CANCELED ||
+                    (u.in.dragging && (!u.lastMoveNs || (now > u.lastMoveNs && now - u.lastMoveNs > 80000000ULL)))) {
+                    u.scrollVel = 0.f;
+                }
             }
             if (e.type == SDL_EVENT_FINGER_UP && u.in.down && !u.in.dragging && inside) {
                 for (size_t i = u.hits.size(); i-- > 0;) {
@@ -434,7 +491,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     float totalH = 4.f;
     if (isArMode) {
         if (arItems.empty()) totalH = vp.h;
-        else for (const auto& c : u.cardCache) totalH += c.cardH + 2.f;
+        else for (const auto& c : u.arCache) totalH += c.cardH + 2.f;
         totalH += 4.f;
     } else {
         for (const auto& c : u.cardCache) totalH += c.cardH + 10.f;
@@ -445,6 +502,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
     float y = vp.y - u.scroll.y + 4.f;
     const float previewLineH = std::max(15.5f, fontHeight(u.cs, MED, PREVIEW_TXT) + 1.f);
     const float headRowH = std::max(BADGE_R * 2.f, fontHeight(u.cs, SEMI, HEAD_TXT));
+    const float metaH = fontHeight(u.cs, REG, META_TXT);
 
     if (isArMode) {
         const float boxInX = arBox.x + 5.f;
@@ -490,14 +548,15 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
         const float titleH = fontHeight(u.cs, REG, titleSz);
         for (size_t i = 0; i < arItems.size(); ++i) {
             const auto& para = arItems[i];
-            float rowH = u.cardCache[i].cardH;
+            auto& ac = u.arCache[i];
+            float rowH = ac.cardH;
 
             if (y + rowH < vp.y - 10.f) { y += rowH + 2.f; continue; }
             if (y > vp.y + vp.h + 10.f) break;
 
             bool isSelected = (st.cfg.selectedParagraphId == para.id);
             SDL_FRect rowRect{boxInX, y, boxInW, rowH};
-            bool hovered = pointIn(rowRect, u.in.mx, u.in.my);
+            bool hovered = !u.in.dragging && !u.hasFinger && pointIn(rowRect, u.in.mx, u.in.my);
             if (isSelected) {
                 fillRR(u.cs, rowRect.x, rowRect.y, rowRect.w, rowRect.h, 6.f, rgb(0xEDF1F5));
             } else if (hovered) {
@@ -513,11 +572,14 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             const float diffW = 25.f, diffH = 19.f, badgeGap = 8.f;
             const float titleX = rowRect.x + 11.f;
             const float maxTitleW = std::max(40.f, (rowRect.x + rowRect.w - 8.f) - titleX - badgeGap - diffW);
-            std::string titleTxt = ellipsize(u.cs, para.title, REG, titleSz, maxTitleW);
-            float actualTW = textWidth(u.cs, titleTxt, REG, titleSz);
-            drawText(u.cs, titleTxt, titleX, y + (rowH - titleH) * 0.5f, REG, titleSz, rgb(0x1E293B));
+            if (!ac.wrapped) {
+                ac.ellipTitle = ellipsize(u.cs, para.title, REG, titleSz, maxTitleW);
+                ac.titleW = textWidth(u.cs, ac.ellipTitle, REG, titleSz);
+                ac.wrapped = true;
+            }
+            drawText(u.cs, ac.ellipTitle, titleX, y + (rowH - titleH) * 0.5f, REG, titleSz, rgb(0x1E293B));
 
-            float diffX = titleX + actualTW + badgeGap;
+            float diffX = titleX + ac.titleW + badgeGap;
             float diffY = y + (rowH - diffH) * 0.5f;
             fillRR(u.cs, diffX, diffY, diffW, diffH, 5.5f, dBg);
             strokeRR(u.cs, diffX, diffY, diffW, diffH, 5.5f, 1.1f, dRim);
@@ -539,11 +601,14 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
 
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& para = items[i];
-            const auto& lay = u.cardCache[i];
+            auto& lay = u.cardCache[i];
             float h = lay.cardH;
 
             if (y + h < vp.y - 30.f) { y += h + 10.f; continue; }
             if (y > vp.y + vp.h + 30.f) break;
+
+            ensureCardWrapped(lay, para, i, previewW, headRowH, previewLineH, metaH);
+            h = lay.cardH;
 
             bool isSelected = (st.cfg.selectedParagraphId == para.id);
             Color borderCol = isSelected ? SELECTED_BORDER : rgb(0xE5EAE8);
@@ -555,7 +620,7 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             float cx = cardX + off, cy = y + off;
             std::string num = std::to_string(i + 1);
             float badgeH = BADGE_R * 2.f;
-            float badgeW = std::max(badgeH, textWidth(u.cs, num, SEMI, BADGE_TXT) + 9.f);
+            float badgeW = lay.badgeW;
             float badgeY = cy + (headRowH - badgeH) * 0.5f;
             Color badgeFill = isSelected ? rgb(0xD4E8F7) : rgb(0xEAF2F8);
             Color badgeBorder = isSelected ? SELECTED_BORDER : rgb(0xC8DAE8);
@@ -565,14 +630,10 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             drawTextCentered(u.cs, num, SDL_FRect{cx, badgeY, badgeW, badgeH}, SEMI, BADGE_TXT, badgeText);
 
             const float contentX = cx + badgeW + BADGE_GAP;
-            const float contentW = std::max(40.f, previewW - (badgeW + BADGE_GAP));
             float tx = contentX;
-            if (!para.topic.empty()) {
-                float hx = contentX;
-                float hw = contentW;
-                std::string top = ellipsize(u.cs, para.topic, SEMI, HEAD_TXT, hw);
+            if (!lay.ellipTopic.empty()) {
                 float th = fontHeight(u.cs, SEMI, HEAD_TXT);
-                drawText(u.cs, top, hx, cy + (headRowH - th) * 0.5f, SEMI, HEAD_TXT, isSelected ? NAVY : rgb(0x0F172A));
+                drawText(u.cs, lay.ellipTopic, contentX, cy + (headRowH - th) * 0.5f, SEMI, HEAD_TXT, isSelected ? NAVY : rgb(0x0F172A));
             }
 
             float ty = cy + headRowH + HEAD_GAP;
@@ -581,22 +642,10 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             }
             ty += lay.lines.size() * previewLineH + PREVIEW_GAP;
 
-            std::string leftMeta = std::to_string(para.keystrokes) + " keystrokes \xE2\x80\xA2 " +
-                                   std::to_string(para.words) + " words";
-            std::string rightMeta = "Attempts : " + std::to_string(para.attempts);
-            float rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
-            if (rwMeta > previewW) {
-                rightMeta = ellipsize(u.cs, rightMeta, REG, META_TXT, std::max(20.f, previewW));
-                rwMeta = textWidth(u.cs, rightMeta, REG, META_TXT);
+            if (!lay.ellipLeftMeta.empty()) {
+                drawText(u.cs, lay.ellipLeftMeta, cx, ty, REG, META_TXT, META_COL);
             }
-            float maxLeftW = std::max(0.f, previewW - rwMeta - 8.f);
-            if (maxLeftW > 12.f) {
-                if (textWidth(u.cs, leftMeta, REG, META_TXT) > maxLeftW) {
-                    leftMeta = ellipsize(u.cs, leftMeta, REG, META_TXT, maxLeftW);
-                }
-                drawText(u.cs, leftMeta, cx, ty, REG, META_TXT, META_COL);
-            }
-            drawText(u.cs, rightMeta, cx + previewW - rwMeta, ty, REG, META_TXT, META_COL);
+            drawText(u.cs, lay.ellipRightMeta, cx + previewW - lay.rightMetaW, ty, REG, META_TXT, META_COL);
 
             std::string id = para.id;
             addHit(SDL_FRect{cardX, y, cardW, h}, [&st, id] {
@@ -604,6 +653,11 @@ bool drawParagraphPanel(SDL_Renderer* ren, float dt, int rw, int rh) {
             });
             y += h + 10.f;
         }
+    }
+    if (!isArMode) {
+        float newTotal = 4.f;
+        for (const auto& c : u.cardCache) newTotal += c.cardH + 10.f;
+        u.scroll.contentH = newTotal;
     }
     endScroll();
 
@@ -673,12 +727,18 @@ void resetParagraphUi() {
     ParaUi& u = pui();
     u.hits.clear();
     u.cardCache.clear();
+    u.arCache.clear();
     u.cachedW = -1.f;
+    u.cachedScale = -1.f;
     u.cachedSeq = 0;
     u.cachedArRev = 0;
     u.cachedArLang.clear();
+    u.in.down = false;
+    u.in.dragging = false;
+    u.in.seenFinger = false;
     u.hasFinger = false;
     u.scrollVel = 0.f;
+    u.lastMoveNs = 0;
 }
 
 }  // namespace TypingTestGfx

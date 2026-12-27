@@ -18,7 +18,7 @@ struct ConfigState {
     bool colorWrong = true;
     std::string selectedParagraphId;
     std::string selectedParagraphTopic;
-    std::string playerName = "User";
+    std::string playerName = "Maestro";
     std::string testMode = "custom";     // "custom" | "raw"
     std::string examName;
     std::string subExamName;

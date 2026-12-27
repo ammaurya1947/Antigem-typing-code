@@ -142,19 +142,26 @@ static int parseFieldInt(std::string_view line, std::string_view key) {
     const char* end = line.data() + line.size();
     skipWs(p, end);
     int v = 0;
-    while (p < end && *p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    constexpr int kMax = std::numeric_limits<int>::max();
+    while (p < end && *p >= '0' && *p <= '9') {
+        int d = *p - '0';
+        if (v > (kMax - d) / 10) return kMax;
+        v = v * 10 + d;
+        p++;
+    }
     return v;
 }
 
 static void ensureIndex() {
     DbIndex& idx = dbIndex();
     if (idx.built) return;
-    idx.built = true;
     idx.path = findDbPath();
     if (idx.path.empty()) return;
 
     FILE* fp = std::fopen(idx.path.c_str(), "rb");
     if (!fp) return;
+    idx.entries[0].clear();
+    idx.entries[1].clear();
 
     int curLang = -1;  // 1 = hindi, 0 = english
     bool inCombos = false;
@@ -203,7 +210,14 @@ static void ensureIndex() {
         pos += n;
     }
     if (!buf.empty()) processLine(lineStart, std::string_view(buf.data(), buf.size()));
+    bool readErr = (std::ferror(fp) != 0);
     std::fclose(fp);
+    if (!readErr) {
+        idx.built = true;
+    } else {
+        idx.entries[0].clear();
+        idx.entries[1].clear();
+    }
 }
 
 std::string comboIdFromSets(bool hindi, const std::vector<std::string>& setIds) {
@@ -251,11 +265,14 @@ bool loadPracticePool(bool hindi, const std::vector<std::string>& setIds, Practi
         return false;
     }
 #endif
+    if (it->second.length == 0) {
+        std::fclose(fp);
+        return false;
+    }
     std::string line(it->second.length, '\0');
     size_t got = std::fread(&line[0], 1, line.size(), fp);
     std::fclose(fp);
-    if (got == 0) return false;
-    line.resize(got);
+    if (got != line.size()) return false;
 
     std::string_view lineView(line.data(), line.size());
     out.type = parseFieldString(lineView, "type");
