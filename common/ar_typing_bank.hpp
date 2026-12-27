@@ -33,7 +33,7 @@ struct ArSnapshot {
 };
 
 // Pure calendar IST helpers (UTC+05:30, leap-year / month-end / year-end safe).
-// Returns eligible 4-day window starting 7 days ago: [today-7d, today-8d, today-9d, today-10d].
+// Returns eligible 6-day window starting 7 days ago: [today-7d .. today-12d].
 std::vector<std::string> istWindowDatesForEpoch(int64_t utcEpochSec);
 std::vector<std::string> currentIstWindowDates();
 

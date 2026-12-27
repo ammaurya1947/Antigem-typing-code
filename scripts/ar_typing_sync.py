@@ -4,7 +4,7 @@ AR Typing Platform -> Firebase Realtime Database Daily Sync (Free Tier Compliant
 
 Rules strictly followed:
   1. Never requests the last 6 days (today-0d .. today-6d), respecting free account platform restrictions.
-  2. Uses the 4-day eligible rolling window starting 7 days ago: [today-7d, today-8d, today-9d, today-10d].
+  2. Uses the 6-day eligible rolling window starting 7 days ago: [today-7d .. today-12d].
   3. Requests at most 3 passages per language per date (en, hi Mangal Inscript) -- never 6/lang.
      Attempts up to 3 English + 3 Hindi (prioritizing 1E + 1M + 1H authentically), gracefully stopping
      if free daily quota stops partway through (preserving everything fetched so far).
@@ -33,7 +33,7 @@ except Exception:
     IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
 
 FREE_MIN_LAG_DAYS = 7
-WINDOW_DAYS = 4
+WINDOW_DAYS = 6
 DEFAULT_PER_LANG_LIMIT = 3
 
 DIFF_BUCKET = {"E": "easy", "M": "medium", "H": "hard"}
@@ -59,7 +59,7 @@ def ist_today_date(override_today: str = "") -> datetime.date:
 
 
 def eligible_window_dates(today_ist: datetime.date) -> list[str]:
-    """Return [today-7d, today-8d, today-9d, today-10d] in Asia/Kolkata."""
+    """Return [today-7d .. today-12d] in Asia/Kolkata."""
     return [
         (today_ist - datetime.timedelta(days=FREE_MIN_LAG_DAYS + i)).isoformat()
         for i in range(WINDOW_DAYS)
@@ -570,7 +570,7 @@ def main() -> int:
         "timezone": "Asia/Kolkata",
         "updatedAt": imported_ts,
         "perLangLimit": limit,
-        "mode": "free-4day-rolling",
+        "mode": "free-6day-rolling",
         "status": "partial_quota" if quota_exhausted else "ok",
         "reports": reports,
     }

@@ -18,7 +18,7 @@ Both **Anywhere Online Test Mode** (`/AnywhereTests/...`) and **Computer Lab Onl
 
 ## 3. Daily AR Typing Passage Automation (Free Account & Spark Plan — 05:00 AM IST)
 The daily importer [`scripts/ar_typing_sync.py`](../../scripts/ar_typing_sync.py) runs at **05:00 AM IST** (`23:30 UTC`) via [`.github/workflows/ar_typing_daily.yml`](../../.github/workflows/ar_typing_daily.yml) on Firebase Spark (free) plan without requiring a paid AR Typing subscription:
-- Strictly queries only the **4-day free-eligible window** (`today-7d`, `today-8d`, `today-9d`, `today-10d`) and skips the restricted last 6 days (`-0d..-6d`).
+- Strictly queries only the **6-day free-eligible window** (`today-7d` to `today-12d`) and skips the restricted last 6 days (`-0d..-6d`).
 - Fetches up to **3 English + 3 Hindi (Mangal Inscript)** passages cleanly without failing if the account's daily free quota stops earlier, preserving existing Firebase passages on empty/limited runs.
 1. Add these Repository Secrets under **GitHub -> Settings -> Secrets and variables -> Actions**:
    - `AR_TYPING_EMAIL`: AR Typing Platform account email.

@@ -142,8 +142,8 @@ std::vector<std::string> istWindowDatesForEpoch(int64_t utcEpochSec) {
     int d = tmIst.tm_mday;
 
     std::vector<std::string> out;
-    out.reserve(4);
-    for (int lag = 7; lag <= 10; ++lag) {
+    out.reserve(6);
+    for (int lag = 7; lag <= 12; ++lag) {
         out.push_back(shiftDateDays(y, m, d, lag));
     }
     return out;
