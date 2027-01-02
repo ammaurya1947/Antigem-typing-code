@@ -146,7 +146,120 @@ static float FS(float px) {
 enum PhoneTab { TAB_HOME = 0, TAB_ANALYSIS = 1, TAB_HISTORY = 2 };
 static int   gForceFormFactor = 0;          // 0 = auto, 1 = phone, 2 = tablet/desktop
 static int   gPhoneTab = TAB_HOME;
+static int   gPhoneTabLast = TAB_HOME;
 static float gPhoneTabAnim = 0.f;
+static SDL_Texture* gPhoneTabOutTex = nullptr;
+static SDL_Texture* gPhoneTabInTex = nullptr;
+static int   gPhoneTabTexW = 0, gPhoneTabTexH = 0;
+static float gPhoneTabSlideT = 1.f;
+static int   gPhoneTabSlideDir = 1;
+
+// Fullscreen phone push/pop page transition textures (ping-pong)
+static SDL_Texture* gPhonePageTex[2] = {nullptr, nullptr};
+static int   gPhonePageSlot = 0;
+static int   gPhonePageTexW = 0, gPhonePageTexH = 0;
+static bool  gPhonePageHavePrev = false;
+static int   gPhonePageLastKind = -1;
+static int   gPhonePageLastDepth = 0;
+static float gPhonePageTransT = 1.f;
+static int   gPhonePageTransDir = 1;
+
+// Tablet/desktop rounded panel entrance animation state
+static int   gDeskGameKind = 0, gDeskMidKind = 0, gDeskRightKind = 0;
+static float gDeskGameT = 1.f, gDeskMidT = 1.f, gDeskRightT = 1.f;
+
+static void freePhoneTransAssets() {
+    if (gPhoneTabOutTex) { SDL_DestroyTexture(gPhoneTabOutTex); gPhoneTabOutTex = nullptr; }
+    if (gPhoneTabInTex) { SDL_DestroyTexture(gPhoneTabInTex); gPhoneTabInTex = nullptr; }
+    gPhoneTabTexW = gPhoneTabTexH = 0;
+    gPhoneTabSlideT = 1.f;
+    for (int i = 0; i < 2; ++i) {
+        if (gPhonePageTex[i]) { SDL_DestroyTexture(gPhonePageTex[i]); gPhonePageTex[i] = nullptr; }
+    }
+    gPhonePageTexW = gPhonePageTexH = 0;
+    gPhonePageHavePrev = false;
+    gPhonePageLastKind = -1;
+    gPhonePageTransT = 1.f;
+}
+
+static bool ensureTargetTex(SDL_Texture*& tex, int& tw, int& th, int pw, int ph) {
+    if (pw <= 0 || ph <= 0 || !REN) return false;
+    if (tex) {
+        float cw = 0.f, ch = 0.f;
+        if (SDL_GetTextureSize(tex, &cw, &ch) && (int)std::lround(cw) == pw && (int)std::lround(ch) == ph) {
+            tw = pw; th = ph;
+            return true;
+        }
+        SDL_DestroyTexture(tex);
+        tex = nullptr;
+    }
+    tex = SDL_CreateTexture(REN, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, pw, ph);
+    if (tex) {
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        tw = pw; th = ph;
+    }
+    return tex != nullptr;
+}
+
+static void currentPhonePageId(bool reviewEmbedded, int& kind, int& depth) {
+    if (ReviewPage::Embed::isOpen() && !reviewEmbedded) { kind = 8; depth = 2; return; }
+    if (LearnTyping::Embed::isOpen()) { kind = 9; depth = 1; return; }
+    if (TestHistoryPage::Embed::isOpen()) { kind = 7; depth = 1; return; }
+    if (CustomTypingConfig::isOpen()) { kind = 6; depth = 1; return; }
+    if (TypingArcade::Embed::isOpen()) { kind = 10; depth = 1; return; }
+    if (ProfilePage::Embed::isOpen()) {
+        if (ProfilePage::Embed::isRightOpen()) { kind = 2; depth = 2; }
+        else { kind = 1; depth = 1; }
+        return;
+    }
+    if (ExamConfig::Embed::isOpen()) {
+        if (TypingTestSetup::isParagraphOpen()) { kind = 5; depth = 2; }
+        else { kind = 4; depth = 1; }
+        return;
+    }
+    if (TypingTestSetup::isConfigOpen()) {
+        if (TypingTestSetup::isParagraphOpen()) { kind = 5; depth = 2; }
+        else { kind = 3; depth = 1; }
+        return;
+    }
+    kind = 0; depth = 0;
+}
+
+static void compositePhonePageTransition(float w, float h, float dt, bool allowAnim) {
+    if (gPhonePageTransT < 1.f && allowAnim) {
+        gPhonePageTransT = std::min(1.f, gPhonePageTransT + dt / 0.26f);
+        const float e = easeOut(gPhonePageTransT);
+        const int prevSlot = 1 - gPhonePageSlot;
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255);
+        SDL_RenderClear(REN);
+        SDL_FRect outDst{-(float)gPhonePageTransDir * w * e, 0.f, w, h};
+        SDL_FRect inDst{(float)gPhonePageTransDir * w * (1.f - e), 0.f, w, h};
+        if (gPhonePageTex[prevSlot]) {
+            SDL_SetTextureAlphaMod(gPhonePageTex[prevSlot], 255);
+            SDL_RenderTexture(REN, gPhonePageTex[prevSlot], nullptr, &outDst);
+            SDL_SetRenderDrawColor(REN, 5, 7, 18, (Uint8)std::lround(72.f * e));
+            SDL_RenderFillRect(REN, &outDst);
+        }
+        if (gPhonePageTex[gPhonePageSlot]) {
+            SDL_SetTextureAlphaMod(gPhonePageTex[gPhonePageSlot], 255);
+            SDL_RenderTexture(REN, gPhonePageTex[gPhonePageSlot], nullptr, &inDst);
+        }
+    } else {
+        SDL_SetRenderTarget(REN, nullptr);
+        SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderClipRect(REN, nullptr);
+        SDL_SetRenderScale(REN, 1.f, 1.f);
+        if (gPhonePageTex[gPhonePageSlot]) {
+            SDL_SetTextureAlphaMod(gPhonePageTex[gPhonePageSlot], 255);
+            SDL_FRect dst{0.f, 0.f, w, h};
+            SDL_RenderTexture(REN, gPhonePageTex[gPhonePageSlot], nullptr, &dst);
+        }
+    }
+}
 static float gPhoneScrollY[3] = {}, gPhoneScrollMax[3] = {}, gPhoneScrollVel[3] = {};
 static bool  gPhoneDragging = false, gPhoneDragMoved = false;
 static float gPhoneDownX = 0.f, gPhoneDownY = 0.f, gPhoneLastY = 0.f, gPhoneDragVel = 0.f;
@@ -1844,9 +1957,11 @@ static void closeActivePanel() {
 
 template <typename DrawFn>
 static void drawRoundedTargetPanel(SDL_Texture*& tex, int& tw, int& th, const SDL_FRect& rect,
-                                   Col border, float s, DrawFn drawFn) {
-    float gx = rect.x, gy = rect.y, gw = rect.w, gh = rect.h;
+                                   Col border, float s, DrawFn drawFn, float slideX = 0.f, float slideA = 1.f) {
+    float gx = rect.x + slideX, gy = rect.y, gw = rect.w, gh = rect.h;
     float r = 16 * s, inset = 2 * s;
+    const float prevA = gA;
+    gA = prevA * slideA;
     const Shape& outerSh = shapeRR(gx, gy, gw, gh, r);
     shapeGlow(outerSh, 22 * s, hx(0x000000), .52f, 6 * s);
     flushGeom();
@@ -1858,8 +1973,8 @@ static void drawRoundedTargetPanel(SDL_Texture*& tex, int& tw, int& th, const SD
         tw = pw; th = ph;
         if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     }
-    if (!tex) return;
-    if (!SDL_SetRenderTarget(REN, tex)) return;
+    if (!tex) { gA = prevA; return; }
+    if (!SDL_SetRenderTarget(REN, tex)) { gA = prevA; return; }
     SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
     SDL_SetRenderClipRect(REN, nullptr);
     SDL_SetRenderScale(REN, 1.f, 1.f);
@@ -1878,6 +1993,7 @@ static void drawRoundedTargetPanel(SDL_Texture*& tex, int& tw, int& th, const SD
         sStroke(outerSh, 1.6f * s, border);
         flushGeom();
     }
+    gA = prevA;
 }
 static void showToast(const std::string&) {}   // transient HUD toast overlays are intentionally disabled
 static void resetInspect() { inspId = ID_KEY + 2 * 20 + 4; }
@@ -2097,6 +2213,7 @@ static void activate(int id) {
         dualClick[0] = 1.5f;
         int fw = 1280, fh = 720;
         SDL_GetRenderOutputSize(REN, &fw, &fh);
+        OnlineTestHub::setPhoneMode(isPhoneDevice());
         OnlineTestHub::open(WIN, REN, fw, fh, ProfilePage::Embed::userName(), false, false);
         showToast("Online Typing Test opened");
     }
@@ -3761,6 +3878,7 @@ static void frame(float t, float dt) {
         SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
         SDL_SetRenderClipRect(REN, nullptr);
         SDL_SetRenderScale(REN, 1.f, 1.f);
+        OnlineTestHub::setPhoneMode(isPhoneDevice());
         OnlineTestHub::stepAndDrawFullscreen(REN, dt, (int)W, (int)H);
         if (OnlineTestHub::isFullscreenOpen()) return;
         if (syncDisplayMode()) return;
@@ -3778,6 +3896,58 @@ static void frame(float t, float dt) {
 
     if (ReviewPage::Embed::isOpen() && !gReviewEmbedded) {
         gWasFullscreen = true;
+        if (phoneUi) {
+            int pw = std::max(64, (int)W), ph = std::max(64, (int)H);
+            if (gPhonePageTexW != pw || gPhonePageTexH != ph) {
+                gPhonePageHavePrev = false;
+                gPhonePageTransT = 1.f;
+                gPhonePageLastKind = -1;
+            }
+            int curKind = 8, curDepth = 2;
+            if (curKind != gPhonePageLastKind) {
+                if (gPhonePageHavePrev && gPhonePageTexW == pw && gPhonePageTexH == ph) {
+                    gPhonePageTransDir = (curDepth >= gPhonePageLastDepth) ? 1 : -1;
+                    gPhonePageTransT = 0.f;
+                    gPhonePageSlot = 1 - gPhonePageSlot;
+                }
+                gPhonePageLastKind = curKind;
+                gPhonePageLastDepth = curDepth;
+            }
+            int tw0 = gPhonePageTexW, th0 = gPhonePageTexH;
+            bool okTex = ensureTargetTex(gPhonePageTex[gPhonePageSlot], tw0, th0, pw, ph);
+            if (okTex) {
+                gPhonePageTexW = tw0; gPhonePageTexH = th0;
+                SDL_SetRenderTarget(REN, gPhonePageTex[gPhonePageSlot]);
+                SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderClipRect(REN, nullptr);
+                SDL_SetRenderScale(REN, 1.f, 1.f);
+                SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255);
+                SDL_RenderClear(REN);
+            } else {
+                SDL_SetRenderTarget(REN, nullptr);
+                SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderClipRect(REN, nullptr);
+            }
+            bool keep = ReviewPage::Embed::stepAndDraw(REN, dt, (int)W, (int)H);
+            if (okTex) {
+                gPhonePageHavePrev = true;
+                compositePhonePageTransition(W, H, dt, keep);
+            }
+            if (!keep) {
+                ReviewPage::CloseAction act = ReviewPage::Embed::consumeCloseAction();
+                TypingBackend::AttemptConfig retryCfg = ReviewPage::Embed::session().replayConfig;
+                ReviewPage::Embed::close();
+                DAYS = TypingBackend::buildCalendar50();
+                gLiveHSDirty = true;
+                if (act == ReviewPage::CloseAction::Retry) {
+                    TypingBackend::triggerRetry(retryCfg);
+                } else {
+                    closeActivePanel();
+                    showToast("Returned to Home");
+                }
+            }
+            return;
+        }
         SDL_SetRenderTarget(REN, nullptr);
         SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
         SDL_SetRenderClipRect(REN, nullptr);
@@ -3819,6 +3989,12 @@ static void frame(float t, float dt) {
         gLiveHSDirty = true;
         DAYS = TypingBackend::buildCalendar50();
         mouseDown = false; pressedId = -1; gPhoneDragging = false; gPhoneDragMoved = false;
+        // Drop stale fullscreen snapshot when returning from landscape typing engines / Review / Hub.
+        if (gPhonePageLastKind != 7 && gPhonePageLastKind != 8) {
+            gPhonePageHavePrev = false;
+            gPhonePageTransT = 1.f;
+            gPhonePageLastKind = -1;
+        }
     }
 
     gPhoneTabAnim = smoothTo(gPhoneTabAnim, (float)gPhoneTab, 22.f, dt);
@@ -3903,16 +4079,54 @@ static void frame(float t, float dt) {
             gReviewEmbedded = false;
             return;
         }
+        const int pwOut = std::max(64, (int)W), phOut = std::max(64, (int)H);
+        if (gPhonePageTexW != pwOut || gPhonePageTexH != phOut) {
+            gPhonePageHavePrev = false;
+            gPhonePageTransT = 1.f;
+            gPhonePageLastKind = -1;
+            gPhoneTabSlideT = 1.f;
+            gPhoneTabLast = gPhoneTab;
+        }
+        int curKind = 0, curDepth = 0;
+        currentPhonePageId(gReviewEmbedded, curKind, curDepth);
+        if (curKind != gPhonePageLastKind) {
+            if (gPhonePageHavePrev && !gSplashActive && gPhonePageTexW == pwOut && gPhonePageTexH == phOut) {
+                gPhonePageTransDir = (curDepth > gPhonePageLastDepth) ? 1
+                                   : (curDepth < gPhonePageLastDepth ? -1
+                                   : (curKind > gPhonePageLastKind ? 1 : -1));
+                gPhonePageTransT = 0.f;
+                gPhonePageSlot = 1 - gPhonePageSlot;
+            }
+            gPhonePageLastKind = curKind;
+            gPhonePageLastDepth = curDepth;
+        }
+        int tw0 = gPhonePageTexW, th0 = gPhonePageTexH;
+        const bool usePageTex = !gSplashActive && ensureTargetTex(gPhonePageTex[gPhonePageSlot], tw0, th0, pwOut, phOut);
+        if (usePageTex) {
+            gPhonePageTexW = tw0; gPhonePageTexH = th0;
+            flushGeom();
+            SDL_SetRenderTarget(REN, gPhonePageTex[gPhonePageSlot]);
+            SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderClipRect(REN, nullptr);
+            SDL_SetRenderScale(REN, 1.f, 1.f);
+            if (gBgTex) SDL_RenderTexture(REN, gBgTex, nullptr, nullptr);
+            else { SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN); }
+        }
         auto drawFullscreenPanel = [&](auto drawFn) {
             flushGeom();
-            SDL_SetRenderTarget(REN, nullptr);
+            SDL_Texture* savedTarget = SDL_GetRenderTarget(REN);
             SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
             SDL_SetRenderClipRect(REN, nullptr);
             SDL_SetRenderScale(REN, 1.f, 1.f);
             drawFn((int)W, (int)H);
+            SDL_SetRenderTarget(REN, savedTarget);
             SDL_SetRenderClipRect(REN, nullptr);
             SDL_SetRenderScale(REN, 1.f, 1.f);
             SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+            if (usePageTex) {
+                gPhonePageHavePrev = true;
+                compositePhonePageTransition(W, H, dt, true);
+            }
         };
         if (gamePanelOpen()) {
             gA = 1.f;
@@ -3956,7 +4170,7 @@ static void frame(float t, float dt) {
             return;
         }
 
-        // ---- Phone 3-tab Home with Bottom Navigator ----
+        // ---- Phone 3-tab Home with Bottom Navigator + horizontal tab slide ----
         const float navMargin = 14 * s, navBot = 10 * s, navH = 64 * s;
         const float navX = navMargin, navW = W - 2 * navMargin, navY = H - navBot - navH;
         const float padX = 14 * s, contentTop = 10 * s, contentBot = navY - 10 * s;
@@ -3970,81 +4184,146 @@ static void frame(float t, float dt) {
         }
         gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab], 0.f, gPhoneScrollMax[gPhoneTab]);
 
-        gHitClipTop = contentTop; gHitClipBot = contentBot;
-        clipOn(0.f, contentTop, W, viewH);
-
-        float sy = contentTop - gPhoneScrollY[gPhoneTab];
-        float contentEnd = sy;
-        gA = fade(.05f);
-
-        if (gPhoneTab == TAB_HOME) {
-            float y = sy;
-            float hh = 58 * s;
-            drawPart1ProfileCard(x, y, w, hh, t, s, true);
-            y += hh + 14 * s;
-            float mgap = 8 * s;
-            // Phone-only sizing: mode cards 10% shorter + 7% narrower and
-            // Online Test / Typing Race 10% smaller on all sides (applied on
-            // top of the previous compact phone sizing). No section heading on phone.
-            float baseMh = clampf((viewH - hh - 32 * s - 118 * s - 5 * mgap - 14 * s) / 6.f, 54 * s, 74 * s);
-            float mh = baseMh * 0.90f;
-            float baseDualH = clampf(baseMh * 1.80f, 102 * s, 128 * s);
-            float dualH = baseDualH * 0.81f;
-            float fixedEnd = y + 6 * mh + 5 * mgap + 12 * s + dualH;
-            float slack = std::max(0.f, (sy + viewH - 9 * s) - fixedEnd);
-            float extraGap = clampf(slack * 0.55f / 6.f, 0.f, 8 * s);
-            contentEnd = drawPart1ModesAndDual(x, y, w, mh, mgap + extraGap, 12 * s + extraGap, dualH, t, s, true);
-        } else if (gPhoneTab == TAB_ANALYSIS) {
-            float y = sy;
-            y = drawPart2HeaderAndFilter(x, y, w, t, s, true);
-            float mg = 8 * s, halfW = (w - mg) * 0.5f;
-            float maxEnd = sy + viewH - 9 * s;
-            float avail = std::max(180.f, maxEnd - y);
-            float row1H = clampf(avail * 0.125f, 78 * s, 92 * s);
-            float row2H = clampf(avail * 0.105f, 66 * s, 80 * s);
-            float rem = avail - (row1H + row2H + 3 * mg + 75 * s + 128 * s);
-            float minChartH = 54 * s, minKeyH = 16 * s;
-            float keyH = clampf(w * 0.078f, 24 * s, 32 * s);
-            if (rem - 4 * keyH < minChartH) keyH = clampf((rem - minChartH) / 4.f, minKeyH, keyH);
-            float chartH = clampf(rem - 4 * keyH, minChartH, 150 * s);
-            drawPart2AvgWpmCard(x, y, halfW, row1H, t, s);
-            drawPart2AccuracyCard(x + halfW + mg, y, halfW, row1H, t, s, false, true);
-            y += row1H + mg;
-            drawPart2KeystrokesCard(x, y, w, row2H, t, s);
-            y += row2H + mg;
-            y += drawPart2CurveCard(x, y, w, chartH, s) + mg;
-            contentEnd = y + drawPart2KeymapDeck(x, y, w, keyH, dt, s);
-        } else {
-            float y = sy;
-            y = drawPart3HeaderAndGoal(x, y, w, t, s);
-            float g8 = 8 * s, cardGap = 6 * s;
-            float maxEnd = sy + viewH - 9 * s;
-            float rem = std::max(120 * s, maxEnd - y);
-            float heroH = clampf(rem * 0.16f, 84 * s, 104 * s);
-            float chartH3 = clampf(rem * 0.21f, 88 * s, 136 * s);
-            float availCards = rem - (24 * s + 2 * g8) - heroH - chartH3;
-            int recentN = 4;
-            float cardH = 84 * s;
-            if (availCards >= 4 * 74 * s + 3 * cardGap) {
-                recentN = 4;
-                cardH = std::min(84 * s, (availCards - 3 * cardGap) / 4.f);
+        auto renderPhoneTab = [&](int tabIdx, bool updateMax) {
+            float sy = contentTop - gPhoneScrollY[tabIdx];
+            float contentEnd = sy;
+            gA = fade(.05f);
+            if (tabIdx == TAB_HOME) {
+                float y = sy;
+                float hh = 58 * s;
+                drawPart1ProfileCard(x, y, w, hh, t, s, true);
+                y += hh + 14 * s;
+                float mgap = 8 * s;
+                float baseMh = clampf((viewH - hh - 32 * s - 118 * s - 5 * mgap - 14 * s) / 6.f, 54 * s, 74 * s);
+                float mh = baseMh * 0.90f;
+                float baseDualH = clampf(baseMh * 1.80f, 102 * s, 128 * s);
+                float dualH = baseDualH * 0.81f;
+                float fixedEnd = y + 6 * mh + 5 * mgap + 12 * s + dualH;
+                float slack = std::max(0.f, (sy + viewH - 9 * s) - fixedEnd);
+                float extraGap = clampf(slack * 0.55f / 6.f, 0.f, 8 * s);
+                contentEnd = drawPart1ModesAndDual(x, y, w, mh, mgap + extraGap, 12 * s + extraGap, dualH, t, s, true);
+            } else if (tabIdx == TAB_ANALYSIS) {
+                float y = sy;
+                y = drawPart2HeaderAndFilter(x, y, w, t, s, true);
+                float mg = 8 * s, halfW = (w - mg) * 0.5f;
+                float maxEnd = sy + viewH - 9 * s;
+                float avail = std::max(180.f, maxEnd - y);
+                float row1H = clampf(avail * 0.125f, 78 * s, 92 * s);
+                float row2H = clampf(avail * 0.105f, 66 * s, 80 * s);
+                float rem = avail - (row1H + row2H + 3 * mg + 75 * s + 128 * s);
+                float minChartH = 54 * s, minKeyH = 16 * s;
+                float keyH = clampf(w * 0.078f, 24 * s, 32 * s);
+                if (rem - 4 * keyH < minChartH) keyH = clampf((rem - minChartH) / 4.f, minKeyH, keyH);
+                float chartH = clampf(rem - 4 * keyH, minChartH, 150 * s);
+                drawPart2AvgWpmCard(x, y, halfW, row1H, t, s);
+                drawPart2AccuracyCard(x + halfW + mg, y, halfW, row1H, t, s, false, true);
+                y += row1H + mg;
+                drawPart2KeystrokesCard(x, y, w, row2H, t, s);
+                y += row2H + mg;
+                y += drawPart2CurveCard(x, y, w, chartH, s) + mg;
+                contentEnd = y + drawPart2KeymapDeck(x, y, w, keyH, dt, s);
             } else {
-                recentN = 3;
-                cardH = clampf((availCards - 2 * cardGap) / 3.f, 72 * s, 84 * s);
+                float y = sy;
+                y = drawPart3HeaderAndGoal(x, y, w, t, s);
+                float g8 = 8 * s, cardGap = 6 * s;
+                float maxEnd = sy + viewH - 9 * s;
+                float rem = std::max(120 * s, maxEnd - y);
+                float heroH = clampf(rem * 0.16f, 84 * s, 104 * s);
+                float chartH3 = clampf(rem * 0.21f, 88 * s, 136 * s);
+                float availCards = rem - (24 * s + 2 * g8) - heroH - chartH3;
+                int recentN = 4;
+                float cardH = 84 * s;
+                if (availCards >= 4 * 74 * s + 3 * cardGap) {
+                    recentN = 4;
+                    cardH = std::min(84 * s, (availCards - 3 * cardGap) / 4.f);
+                } else {
+                    recentN = 3;
+                    cardH = clampf((availCards - 2 * cardGap) / 3.f, 72 * s, 84 * s);
+                }
+                drawPart3HeroCards(x, y, w, heroH, g8, s);
+                y += heroH + g8;
+                drawPart3ProgressGraph(x, y, w, chartH3, s);
+                y += chartH3 + g8;
+                contentEnd = drawPart3RecentTests(x, y, w, cardH, recentN, s, true);
             }
-            drawPart3HeroCards(x, y, w, heroH, g8, s);
-            y += heroH + g8;
-            drawPart3ProgressGraph(x, y, w, chartH3, s);
-            y += chartH3 + g8;
-            contentEnd = drawPart3RecentTests(x, y, w, cardH, recentN, s, true);
+            if (updateMax) {
+                gPhoneScrollMax[tabIdx] = std::max(0.f, (contentEnd - sy) + 8 * s - viewH);
+                gPhoneScrollY[tabIdx] = clampf(gPhoneScrollY[tabIdx], 0.f, gPhoneScrollMax[tabIdx]);
+            }
+        };
+
+        if (gPhoneTab != gPhoneTabLast) {
+            if (gPhonePageTransT >= 1.f && !gSplashActive) {
+                int twA = gPhoneTabTexW, thA = gPhoneTabTexH;
+                int twB = gPhoneTabTexW, thB = gPhoneTabTexH;
+                if (ensureTargetTex(gPhoneTabOutTex, twA, thA, pwOut, phOut) &&
+                    ensureTargetTex(gPhoneTabInTex, twB, thB, pwOut, phOut)) {
+                    gPhoneTabTexW = pwOut; gPhoneTabTexH = phOut;
+                    flushGeom();
+                    SDL_Texture* savedTarget = SDL_GetRenderTarget(REN);
+                    auto savedHits = hits;
+                    hits.clear();
+                    SDL_SetRenderTarget(REN, gPhoneTabOutTex);
+                    SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+                    SDL_SetRenderClipRect(REN, nullptr);
+                    SDL_SetRenderScale(REN, 1.f, 1.f);
+                    if (gBgTex) SDL_RenderTexture(REN, gBgTex, nullptr, nullptr);
+                    else { SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN); }
+                    gHitClipTop = contentTop; gHitClipBot = contentBot;
+                    clipOn(0.f, contentTop, W, viewH);
+                    renderPhoneTab(gPhoneTabLast, false);
+                    flushGeom();
+                    clipOff();
+                    hits = std::move(savedHits);
+                    SDL_SetRenderTarget(REN, savedTarget);
+                    gPhoneTabSlideDir = (gPhoneTab > gPhoneTabLast) ? 1 : -1;
+                    gPhoneTabSlideT = 0.f;
+                }
+            }
+            gPhoneTabLast = gPhoneTab;
         }
 
-        gPhoneScrollMax[gPhoneTab] = std::max(0.f, (contentEnd - sy) + 8 * s - viewH);
-        gPhoneScrollY[gPhoneTab] = clampf(gPhoneScrollY[gPhoneTab], 0.f, gPhoneScrollMax[gPhoneTab]);
-
-        clipOff();
-        gHitClipTop = -1e9f; gHitClipBot = 1e9f;
-        gA = 1.f;
+        const bool tabSliding = (gPhoneTabSlideT < 1.f && gPhoneTabOutTex && gPhoneTabInTex &&
+                                 gPhoneTabTexW == pwOut && gPhoneTabTexH == phOut);
+        if (tabSliding) {
+            gPhoneTabSlideT = std::min(1.f, gPhoneTabSlideT + dt / 0.24f);
+            const float e = easeOut(gPhoneTabSlideT);
+            flushGeom();
+            SDL_Texture* savedTarget = SDL_GetRenderTarget(REN);
+            SDL_SetRenderTarget(REN, gPhoneTabInTex);
+            SDL_SetRenderDrawBlendMode(REN, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderClipRect(REN, nullptr);
+            SDL_SetRenderScale(REN, 1.f, 1.f);
+            if (gBgTex) SDL_RenderTexture(REN, gBgTex, nullptr, nullptr);
+            else { SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, 255); SDL_RenderClear(REN); }
+            gHitClipTop = contentTop; gHitClipBot = contentBot;
+            clipOn(0.f, contentTop, W, viewH);
+            renderPhoneTab(gPhoneTab, true);
+            flushGeom();
+            clipOff();
+            SDL_SetRenderTarget(REN, savedTarget);
+            gHitClipTop = contentTop; gHitClipBot = contentBot;
+            clipOn(0.f, contentTop, W, viewH);
+            SDL_FRect slice{0.f, contentTop, W, viewH};
+            SDL_FRect outDst{-(float)gPhoneTabSlideDir * W * e, contentTop, W, viewH};
+            SDL_FRect inDst{(float)gPhoneTabSlideDir * W * (1.f - e), contentTop, W, viewH};
+            SDL_SetTextureAlphaMod(gPhoneTabOutTex, 255);
+            SDL_RenderTexture(REN, gPhoneTabOutTex, &slice, &outDst);
+            SDL_SetRenderDrawColor(REN, BG.r, BG.g, BG.b, (Uint8)std::lround(72.f * e));
+            SDL_RenderFillRect(REN, &outDst);
+            SDL_SetTextureAlphaMod(gPhoneTabInTex, 255);
+            SDL_RenderTexture(REN, gPhoneTabInTex, &slice, &inDst);
+            clipOff();
+            gHitClipTop = -1e9f; gHitClipBot = 1e9f;
+            gA = 1.f;
+        } else {
+            gHitClipTop = contentTop; gHitClipBot = contentBot;
+            clipOn(0.f, contentTop, W, viewH);
+            renderPhoneTab(gPhoneTab, true);
+            clipOff();
+            gHitClipTop = -1e9f; gHitClipBot = 1e9f;
+            gA = 1.f;
+        }
 
         drawPhoneBottomNav(navX, navY, navW, navH, s);
 
@@ -4052,11 +4331,17 @@ static void frame(float t, float dt) {
             drawCalendarPopup(0.f, 0.f, std::min(W - 24 * s, 420 * s), H - 36 * s, true, s);
         }
         flushGeom();
+        if (usePageTex) {
+            gPhonePageHavePrev = true;
+            compositePhonePageTransition(W, H, dt, true);
+        }
         if (gNamePromptOpen && !gSplashActive) {
             drawNamePromptOverlay(t, dt, s, phoneUi);
+            flushGeom();
         }
         if (splashExiting) {
             drawSplashScreen(gSplashT, s, phoneUi, splashExitFrac);
+            flushGeom();
         }
         return;
     }
@@ -4129,6 +4414,23 @@ static void frame(float t, float dt) {
         return;
     }
 
+    const int deskGameKind = LearnTyping::Embed::isOpen() ? 1
+                           : TestHistoryPage::Embed::isOpen() ? 2
+                           : CustomTypingConfig::isOpen() ? 3
+                           : TypingArcade::Embed::isOpen() ? 4 : 0;
+    const int deskMidKind = ProfilePage::Embed::isOpen() ? 1
+                          : ExamConfig::Embed::isOpen() ? 2
+                          : TypingTestSetup::isConfigOpen() ? 3 : 0;
+    const int deskRightKind = ProfilePage::Embed::isRightOpen() ? 1
+                            : TypingTestSetup::isParagraphOpen() ? 2 : 0;
+    if (deskGameKind != gDeskGameKind) { gDeskGameKind = deskGameKind; gDeskGameT = 0.f; }
+    if (deskMidKind != gDeskMidKind) { gDeskMidKind = deskMidKind; gDeskMidT = 0.f; }
+    if (deskRightKind != gDeskRightKind) { gDeskRightKind = deskRightKind; gDeskRightT = 0.f; }
+    gDeskGameT = std::min(1.f, gDeskGameT + dt / 0.24f);
+    gDeskMidT = std::min(1.f, gDeskMidT + dt / 0.24f);
+    gDeskRightT = std::min(1.f, gDeskRightT + dt / 0.24f);
+    const float gameSlideE = easeOut(gDeskGameT), midSlideE = easeOut(gDeskMidT), rightSlideE = easeOut(gDeskRightT);
+
     if (gamePanelOpen()) {
         gA = fade(.12f);
         Col border = LearnTyping::Embed::isOpen() ? hx(0x34D399, .50f)
@@ -4151,7 +4453,7 @@ static void frame(float t, float dt) {
                 CustomTypingConfig::stepAndDraw(REN, dt, pw, ph);
             } else TypingArcade::Embed::stepAndDraw(REN, dt, pw, ph);
             return gamePanelOpen();
-        });
+        }, 28.f * s * (1.f - gameSlideE), gameSlideE);
     } else {
     // ========================================================================
     //  PART 2 - CENTER
@@ -4161,15 +4463,15 @@ static void frame(float t, float dt) {
         Col border = ProfilePage::Embed::maestroMode() ? hx(0xFB7185, .52f) : hx(0x38BDF8, .50f);
         drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, border, s, [&](int pw, int ph) {
             return ProfilePage::Embed::stepAndDrawMid(REN, dt, pw, ph);
-        });
+        }, 24.f * s * (1.f - midSlideE), midSlideE);
     } else if (ExamConfig::Embed::isOpen()) {
         drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, hx(0x34D399, .50f), s, [&](int pw, int ph) {
             return ExamConfig::Embed::stepAndDraw(REN, dt, pw, ph);
-        });
+        }, 24.f * s * (1.f - midSlideE), midSlideE);
     } else if (TypingTestSetup::isConfigOpen()) {
         drawRoundedTargetPanel(midPanelTex, midPanelW, midPanelH, midPanelRect, hx(0x34D399, .50f), s, [&](int pw, int ph) {
             return TypingTestSetup::stepAndDrawConfig(REN, dt, pw, ph);
-        });
+        }, 24.f * s * (1.f - midSlideE), midSlideE);
     } else {
         drawPart2HeaderAndFilter(x2, y0, w2, t, s);
         float y = row2;
@@ -4195,11 +4497,11 @@ static void frame(float t, float dt) {
         Col border = ProfilePage::Embed::maestroMode() ? hx(0xFB7185, .52f) : hx(0x38BDF8, .50f);
         drawRoundedTargetPanel(rightPanelTex, rightPanelW, rightPanelH, rightPanelRect, border, s, [&](int rw, int rh) {
             return ProfilePage::Embed::stepAndDrawRight(REN, dt, rw, rh);
-        });
+        }, 28.f * s * (1.f - rightSlideE), rightSlideE);
     } else if (TypingTestSetup::isParagraphOpen()) {
         drawRoundedTargetPanel(rightPanelTex, rightPanelW, rightPanelH, rightPanelRect, hx(0x34D399, .50f), s, [&](int rw, int rh) {
             return TypingTestSetup::stepAndDrawParagraph(REN, dt, rw, rh);
-        });
+        }, 28.f * s * (1.f - rightSlideE), rightSlideE);
     } else {
         drawPart3HeaderAndGoal(x3, y0, w3, t, s);
         float y = row2;
@@ -4247,6 +4549,7 @@ static void resetAllRenderAssets() {
     midPanelW = midPanelH = 0;
     if (rightPanelTex) { SDL_DestroyTexture(rightPanelTex); rightPanelTex = nullptr; }
     rightPanelW = rightPanelH = 0;
+    freePhoneTransAssets();
     TypingArcade::Embed::resetAssets();
     LearnTyping::Embed::resetAssets();
     TypingRace::Embed::resetAssets();
@@ -4304,6 +4607,7 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(tb, "analysis")) gPhoneTab = TAB_ANALYSIS;
             else if (!std::strcmp(tb, "history")) gPhoneTab = TAB_HISTORY;
             gPhoneTabAnim = (float)gPhoneTab;
+            gPhoneTabLast = gPhoneTab;
         }
         if (!std::strcmp(argv[i], "--open-game")) openGameOnStart = true;
         if (!std::strcmp(argv[i], "--open-learn")) openLearnOnStart = true;
@@ -4588,6 +4892,7 @@ int main(int argc, char** argv) {
         }
     } else if (openOnlineHubOnStart) {
         int fw = 1280, fh = 720; SDL_GetRenderOutputSize(REN, &fw, &fh);
+        OnlineTestHub::setPhoneMode(isPhoneDevice());
         OnlineTestHub::open(WIN, REN, fw, fh, ProfilePage::Embed::userName(), openOnlineCreateOnStart, openOnlinePassagesOnStart, openOnlineArOnStart);
     } else if (openProfileOnStart || openProfileMsgOnStart || openProfileFbOnStart || openProfileBadgesOnStart || openProfilePrivOnStart) {
         TypingBackend::HomeStats hs0 = TypingBackend::computeHomeStats(0, TypingBackend::TimeRange::ALL);
@@ -5213,6 +5518,7 @@ int main(int argc, char** argv) {
     if (gamePanelTex) SDL_DestroyTexture(gamePanelTex);
     if (midPanelTex) SDL_DestroyTexture(midPanelTex);
     if (rightPanelTex) SDL_DestroyTexture(rightPanelTex);
+    freePhoneTransAssets();
     tcacheClear();
     for (int i = 0; i < 4; i++) FF[i].closeAll();
     if (gBgTex) SDL_DestroyTexture(gBgTex);

@@ -149,6 +149,9 @@ enum Icon {
 // Draws icon centred at (cxPx, cyPx) in renderer pixels, sizePx square, tinted. angleDeg rotates.
 void drawIcon(SDL_Renderer* ren, int icon, float cxPx, float cyPx, float sizePx,
               Uint8 r, Uint8 g, Uint8 b, Uint8 a = 255, float strokeUnits = 2.f, float angleDeg = 0.f);
+// One UI scale for every screen: follows the display density, not the window size.
+// minW/minH = smallest logical canvas the calling layout needs; scale shrinks only to fit that.
+float uiScale(SDL_Window* win, int areaPxW, int areaPxH, float minW, float minH);
 void releaseIcons();   // call when the renderer is reset / destroyed
 // Vertical-gradient rounded rectangle (pixel coordinates).
 void gradRoundedPx(SDL_Renderer* ren, float x, float y, float w, float h, float radius,
@@ -184,6 +187,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, const std::string& hostName, int a
 void close();
 void setCreateMode(const std::string& mode);   // "live" | "room"
 std::string createMode();
+void setPhoneMode(bool isPhone);
 bool isOpen();
 void resetAssets();
 bool wantsRightParagraphPanel();   // legacy: always false (passage picker is now an in-page popup)

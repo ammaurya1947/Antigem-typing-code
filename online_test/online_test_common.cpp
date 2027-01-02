@@ -225,6 +225,23 @@ uint64_t gIconTick = 0;
 constexpr size_t kMaxIconCache = 256;
 }
 
+float uiScale(SDL_Window* win, int areaPxW, int areaPxH, float minW, float minH) {
+    float ds = 1.f;
+    int winW = areaPxW, winH = areaPxH;
+    if (win) {
+        const float v = SDL_GetWindowDisplayScale(win);
+        if (v > 0.5f && v < 8.f) ds = v;
+        SDL_GetWindowSizeInPixels(win, &winW, &winH);
+    }
+    const float shortDp = (float)std::max(1, std::min(winW, winH)) / ds;
+    float comfort = 1.f;
+    if (shortDp < 600.f) comfort = 0.92f;                       // phones
+    else comfort = 0.85f + 0.35f * std::clamp((shortDp - 700.f) / 740.f, 0.f, 1.f);   // tablet/desktop: denser than phone
+    float s = ds * comfort;
+    s = std::min({s, (float)areaPxW / std::max(1.f, minW), (float)areaPxH / std::max(1.f, minH)});
+    return std::clamp(std::floor(s * 20.f + 0.001f) / 20.f, 0.6f, 3.6f);
+}
+
 static void releaseRampCache();
 void releaseIcons() {
     for (auto& kv : gIconTex) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
@@ -975,10 +992,6 @@ static void evictTextCache(Ctx& c) {
     }
 }
 
-static float quantizeScale(float s) {
-    return std::max(0.45f, std::round(s * 20.f) / 20.f);
-}
-
 static TextTex* textTex(Ctx& c, const std::string& s, Wt wt, float sz) {
     if (!c.ren || s.empty()) return nullptr;
     evictTextCache(c);
@@ -1484,6 +1497,9 @@ struct HCState {
     FocusTarget focus = FOC_NONE;
     float scrollY = 0.f, contentH = 0.f, vpH = 0.f;
     float openT = 0.f;
+    float paraPopT = 0.f;
+    float dropT = 0.f;
+    int phoneModeOverride = -1;   // -1 = auto heuristic, 0 = tablet/desktop, 1 = phone
     std::string toast;
     float toastT = 0.f;
     bool toastIsError = false;
@@ -1516,8 +1532,10 @@ static void pushToast(const std::string& m) { HC().toast = m; HC().toastT = 2.6f
 static void pushErrorToast(const std::string& m) { HC().toast = m; HC().toastT = 3.8f; HC().toastIsError = true; }
 
 // Heuristic: phones get the passage picker as a full-window overlay (so it reaches the very top
-// and uses the whole screen height); tablets / desktops keep the content-sized card in the config.
+// and uses the whole screen height); tablets / desktops keep the card inside the config page.
 static bool phoneFullscreenOverlay(const HCState& st, int fw, int fh) {
+    if (st.phoneModeOverride == 1) return true;
+    if (st.phoneModeOverride == 0) return false;
     if (fw <= 0 || fh <= 0) return false;
     float ds = 1.f;
     if (st.ui.win) {
@@ -1536,6 +1554,14 @@ static bool phoneFullscreenOverlay(const HCState& st, int fw, int fh) {
     return std::min(fw, fh) <= 600;
 }
 
+static bool isTabletNoScrollLayout(const HCState& st, int pxW, int pxH) {
+    if (st.phoneModeOverride == 0) return true;
+    if (st.phoneModeOverride == 1) return false;
+    int outW = pxW, outH = pxH;
+    if (st.ui.win) SDL_GetWindowSizeInPixels(st.ui.win, &outW, &outH);
+    return !phoneFullscreenOverlay(st, outW, outH) && pxW > pxH * 1.15f;
+}
+
 static void releaseParaBlur(HCState& st) {
     if (st.paraBlurTex) { SDL_DestroyTexture(st.paraBlurTex); st.paraBlurTex = nullptr; }
     st.paraBlurW = st.paraBlurH = 0;
@@ -1545,31 +1571,18 @@ static void releaseParaBlur(HCState& st) {
 // Fast translucent scrim overlay instead of blocking GPU->CPU SDL_RenderReadPixels readback.
 static void captureParaBlur(HCState&, int, int) {}
 
-static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr) {
-    float disp = 0.f;
-    if (win) {
-        float ds = SDL_GetWindowDisplayScale(win);
-        if (ds > 0.5f && ds < 8.f) disp = ds;
-    }
+static float cfgScale(int pxW, int pxH, SDL_Window* win = nullptr, bool tabletNoScroll = false) {
+    if (tabletNoScroll) return Gfx::uiScale(win, pxW, pxH, 860.f, 520.f);   // 2-column single page
     const bool wide = pxW > pxH * 1.15f;
-    // Scrollable config card: never shrink below readable scale just because height < 640px.
-    float target = wide
-        ? std::min((float)pxW / 540.f, (float)pxH / 440.f)
-        : (float)pxW / 415.f;
-    if (!wide && pxH < 640) {
-        target = std::min(target, (float)pxH / 430.f);
-    }
-    if (disp > 1.05f) {
-        target = std::max(target, std::min(disp * 0.85f, (float)pxW / 380.f));
-    }
-    return ui::quantizeScale(std::clamp(target, 0.90f, 3.6f));
+    return Gfx::uiScale(win, pxW, pxH, wide ? 540.f : 380.f, 430.f);        // scrollable card
 }
 static void applyGeometry(HCState& st, int areaW, int areaH) {
     st.ui.pxW = std::max(64, areaW);
     st.ui.pxH = std::max(64, areaH);
     st.cfgPxW = st.ui.pxW;
     st.cfgPxH = st.ui.pxH;
-    st.ui.sc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
+    const bool tab = isTabletNoScrollLayout(st, st.ui.pxW, st.ui.pxH);
+    st.ui.sc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win, tab);
     st.ui.W = (float)st.ui.pxW / st.ui.sc;
     st.ui.H = (float)st.ui.pxH / st.ui.sc;
 }
@@ -1579,7 +1592,7 @@ static void applyGeometry(HCState& st, int areaW, int areaH) {
 static void applyFullscreenPopupGeometry(HCState& st, int fw, int fh) {
     const int cw = st.cfgPxW > 0 ? st.cfgPxW : fw;
     const int ch = st.cfgPxH > 0 ? st.cfgPxH : fh;
-    const float sc = cfgScale(std::max(64, cw), std::max(64, ch), st.ui.win);
+    const float sc = cfgScale(std::max(64, cw), std::max(64, ch), st.ui.win, false);
     if (std::fabs(sc - st.ui.sc) > 0.001f) {
         st.ui.sc = sc;
         ui::releaseAssets(st.ui);
@@ -1663,7 +1676,9 @@ static void openParaPopup(int mode) {
     HCState& st = HC();
     SessRef r = sref(st.cur);
     st.drop = 0;
+    st.dropT = 0.f;
     st.paraPopup = mode;
+    st.paraPopT = 0.f;
     releaseParaBlur(st);
     st.paraScrollY = 0.f;
     st.draftLang = r.lang;
@@ -1691,6 +1706,7 @@ static void openParaPopup(int mode) {
 static void closeParaPopup() {
     HCState& st = HC();
     st.paraPopup = 0;
+    st.paraPopT = 0.f;
     releaseParaBlur(st);
     st.draftText.clear();
     st.draftTopic.clear();
@@ -1890,7 +1906,9 @@ static void resetHostDraftDefaults(HCState& st) {
     st.scrollY = 0.f;
     st.cur = 0;
     st.drop = 0;
+    st.dropT = 0.f;
     st.paraPopup = 0;
+    st.paraPopT = 0.f;
     releaseParaBlur(st);
     st.paraScrollY = 0.f;
     st.draftLang.clear();
@@ -1958,6 +1976,7 @@ void setCreateMode(const std::string& mode) {
     HC().createMode = (mode == "live") ? "live" : "room";
 }
 std::string createMode() { return HC().createMode; }
+void setPhoneMode(bool isPhone) { HC().phoneModeOverride = isPhone ? 1 : 0; }
 void resetAssets() { releaseParaBlur(HC()); ui::releaseAssets(HC().ui); Gfx::releaseIcons(); }
 bool wantsRightParagraphPanel() { return false; }   // all passage modes now use the in-page popup
 int currentSession() { return HC().cur; }
@@ -1967,7 +1986,7 @@ bool escapePressed() {
     HCState& st = HC();
     if (!st.open) return false;
     if (st.paraPopup) { closeParaPopup(); return true; }
-    if (st.drop) { st.drop = 0; return true; }
+    if (st.drop) { st.drop = 0; st.dropT = 0.f; return true; }
     if (st.focus != FOC_NONE) { setFocus(st, FOC_NONE); return true; }
     return false;
 }
@@ -2025,6 +2044,8 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
     U.hits.clear();
     U.hasClip = false;
     SDL_SetRenderClipRect(U.ren, nullptr);
+    st.dropT = std::min(1.f, st.dropT + U.dt / 0.16f);
+    const float de = ui::easeOut(st.dropT);
     const bool isDur = (st.drop == 1);
     const int n = isDur ? (int)(sizeof(kDurOpts) / sizeof(int)) : (int)(sizeof(kBrkOpts) / sizeof(int));
     const int cols = isDur ? 4 : 3;
@@ -2035,9 +2056,11 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
     float px = std::clamp(st.dropAnchor.x + st.dropAnchor.w * 0.5f - pw * 0.5f, 8.f, W - pw - 8.f);
     float py = st.dropAnchor.y + st.dropAnchor.h + 6.f;
     if (py + ph > H - 8.f) py = std::max(8.f, st.dropAnchor.y - ph - 6.f);
+    py -= (1.f - de) * 6.f;
 
-    ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] { HC().drop = 0; });     // tap outside closes
-    ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::BLACK, 0.35f);
+    ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] { HC().drop = 0; HC().dropT = 0.f; });     // tap outside closes
+    ui::fillRRect(U, 4.f, 2.f, W - 8.f, H - 4.f, 18.f, ui::BLACK, 0.35f * de);
+    U.amul = de;
     ui::shadow(U, px, py, pw, ph, 14.f, 6.f, 16.f, ui::BLACK, 0.5f);
     ui::gradRR(U, px, py, pw, ph, 14.f, ui::rgb(0x1D2845), ui::rgb(0x131B30));
     ui::strokeRRect(U, px, py, pw, ph, 14.f, 1.2f, ui::withAlpha(accent, 170));
@@ -2054,8 +2077,10 @@ static void drawDropdown(HCState& st, float W, float H, ui::Color accent) {
                         [v, isDur] {
                             if (isDur) sref(HC().cur).dur = v; else HC().draft.settings.breakSec = v;
                             HC().drop = 0;
+                            HC().dropT = 0.f;
                         }, cellW);
     }
+    U.amul = 1.f;
 }
 
 constexpr float kPasteBoxH = 142.5f;   // 25% shorter than the original 190px paste card
@@ -2087,33 +2112,47 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
     U.amul = 1.f;
     SDL_SetRenderClipRect(U.ren, nullptr);
 
+    st.paraPopT = std::min(1.f, st.paraPopT + U.dt / 0.20f);
+    const float pe = ui::easeOut(st.paraPopT);
+    const float innerRise = (1.f - pe) * 10.f;
+
     ui::addHit(U, SDL_FRect{0.f, 0.f, W, H}, [] {});   // tap outside swallows background
 
-    // Fast translucent dark scrim behind the popup (no blocking GPU->CPU readback).
-    ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::rgb(0x060A14, 192));
+    // Scrim matches exact container silhouette (rounded config card in tablet/desktop, full window on phone).
+    if (fullscreen) {
+        ui::fillRRect(U, 0.f, 0.f, W, H, 0.f, ui::rgb(0x060A14, (Uint8)std::lround(192.f * pe)));
+    } else {
+        ui::fillRRect(U, 4.f, 2.f, W - 8.f, H - 4.f, 18.f, ui::rgb(0x060A14, (Uint8)std::lround(170.f * pe)));
+    }
 
-    // Phone/fullscreen: reach the very top and fill the window height. Larger screens: hug content.
-    const bool phoneLike = fullscreen || (W < 560.f);
+    // Phone/fullscreen: reach the very top and fill the window height.
+    // Tablet/desktop: match the exact config card area cleanly (zero bleed past rounded corners).
+    const bool matchConfigCard = !fullscreen && isTabletNoScrollLayout(st, st.ui.pxW, st.ui.pxH);
+    const bool phoneLike = fullscreen || (!matchConfigCard && W < 560.f);
     const float pad = 14.f;
     const float sideMargin = fullscreen ? 0.f : (phoneLike ? 12.f : 24.f);
-    const float mw = std::min(W - sideMargin, 760.f);
+    const float mw = matchConfigCard ? (W - 8.f) : std::min(W - sideMargin, 760.f);
     const float iw = mw - 2.f * pad;
     const float hdrH = 50.f;
     const float contentTopOff = hdrH + 8.f;
     const float bh = 36.f, bottomPad = 12.f, barGap = 8.f;
     const float chromeH = contentTopOff + bottomPad + bh + barGap;
     const float desiredH = chromeH + paraPopupContentH(st, iw);
-    const float mh = phoneLike ? std::max(80.f, H - (fullscreen ? 0.f : 12.f)) : std::min(desiredH, H - 24.f);
-    const float mx0 = (W - mw) * 0.5f;
-    const float my0 = phoneLike ? (fullscreen ? 0.f : 6.f) : (H - mh) * 0.5f;
+    const float mh = matchConfigCard ? (H - 4.f)
+                   : (phoneLike ? std::max(80.f, H - (fullscreen ? 0.f : 12.f)) : std::min(desiredH, H - 24.f));
+    const float mx0 = matchConfigCard ? 4.f : (W - mw) * 0.5f;
+    const float my0 = matchConfigCard ? 2.f : (phoneLike ? (fullscreen ? 0.f : 6.f) : (H - mh) * 0.5f);
     const float rr = fullscreen ? 0.f : 18.f;
-    ui::shadow(U, mx0, my0, mw, mh, rr, 8.f, 22.f, ui::BLACK, fullscreen ? 0.35f : 0.55f);
+    U.amul = pe;
+    if (!matchConfigCard)
+        ui::shadow(U, mx0, my0, mw, mh, rr, 8.f, 22.f, ui::BLACK, fullscreen ? 0.35f : 0.55f);
     ui::gradRR(U, mx0, my0, mw, mh, rr, ui::rgb(0x1B2642), ui::rgb(0x111829));
     ui::strokeRRect(U, mx0, my0, mw, mh, rr, fullscreen ? 0.f : 1.3f, ui::withAlpha(accent, 180));
     if (!fullscreen)
         ui::hGrad(U, mx0 + 18.f, my0 + 1.f, mw - 36.f, 1.2f, ui::withAlpha(accent, 150), ui::withAlpha(accent, 0));
 
     const float ix = mx0 + pad;
+    const float hdrY = my0 + innerRise * 0.35f;
     const char* title = (st.paraPopup == 1) ? "PASTE PARAGRAPH"
                       : (st.paraPopup == 2) ? "SELECT PASSAGE" : "SELECT AR PASSAGE";
     if (st.paraPopup == 3) ArTypingBank::refreshIfNeeded(false);
@@ -2124,7 +2163,7 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
         const float segW = std::clamp(iw * 0.38f, 136.f, 170.f);
         const float segH = 28.f;
         const float segX = mx0 + mw - pad - segW;
-        const float segY = my0 + (hdrH - segH) * 0.5f;
+        const float segY = hdrY + (hdrH - segH) * 0.5f;
         ui::fillRRect(U, segX, segY, segW, segH, 9.f, ui::rgb(0x0F1525));
         ui::strokeRRect(U, segX, segY, segW, segH, 9.f, 1.1f, ui::rgb(0x41527A, 185));
         const float inPad = 2.5f;
@@ -2161,13 +2200,13 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
         const float chipH = 22.f;
         const float chipW = std::max(56.f, ui::textW(U, chip, ui::SEMI, 10.f) + 18.f);
         const float chipX = mx0 + mw - pad - chipW;
-        const float chipY = my0 + (hdrH - chipH) * 0.5f;
+        const float chipY = hdrY + (hdrH - chipH) * 0.5f;
         ui::box(U, chipX, chipY, chipW, chipH, 11.f, 1.f, ui::CYAN, ui::rgb(0x131B2E));
         ui::drawCentered(U, chip, SDL_FRect{chipX, chipY, chipW, chipH}, ui::SEMI, 10.f, ui::CYAN);
         titleMaxW = std::max(40.f, chipX - 8.f - ix);
     }
     ui::drawText(U, ui::clipToW(U, title, ui::BOLD, 13.5f, titleMaxW), ix,
-                 my0 + (hdrH - ui::fh(U, ui::BOLD, 13.5f)) * 0.5f, ui::BOLD, 13.5f, ui::GOLD);
+                 hdrY + (hdrH - ui::fh(U, ui::BOLD, 13.5f)) * 0.5f, ui::BOLD, 13.5f, ui::GOLD);
 
     const float hdrBot = my0 + hdrH;
     ui::hGrad(U, ix, hdrBot, iw, 1.f, ui::rgb(0x6C98E0, 90), ui::rgb(0x6C98E0, 10));
@@ -2213,12 +2252,12 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
     U.hasClip = true;
     U.hitClip = vp;
     const float origin = vp.y - st.paraScrollY;
-    float y = origin + 4.f;
+    float y = origin + 4.f + innerRise;
     const float cw = vp.w;
 
     if (st.paraPopup == 1) {
-        // Paste / type custom paragraph
-        const float boxH = kPasteBoxH;
+        // Paste / type custom paragraph (grows to fill the config-page-sized popup on tablet/desktop)
+        const float boxH = matchConfigCard ? std::max(kPasteBoxH, vp.h - 52.f) : kPasteBoxH;
         bool foc = (st.focus == FOC_PASSAGE);
         float fa = ui::animTo(U, "para.popupFocus", foc ? 1.f : 0.f, 12.f);
         if (fa > 0.01f) ui::shadow(U, vp.x, y, cw, boxH, 12.f, 0.f, 10.f, accent, 0.30f * fa);
@@ -2406,6 +2445,7 @@ static void drawParaPopup(HCState& st, float W, float H, ui::Color accent, bool 
     }
     st.paraContentH = std::max(0.f, y - origin);
     U.hasClip = false;
+    U.amul = 1.f;
     SDL_SetRenderClipRect(U.ren, nullptr);
 
     if (st.paraContentH > vp.h + 1.f) {
@@ -2436,7 +2476,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     st.ui.ren = ren;
     st.ui.pxW = std::max(64, areaW); st.ui.pxH = std::max(64, areaH);
     st.cfgPxW = st.ui.pxW; st.cfgPxH = st.ui.pxH;
-    float targetSc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win);
+    const bool tabletNoScroll = isTabletNoScrollLayout(st, st.ui.pxW, st.ui.pxH);
+    float targetSc = cfgScale(st.ui.pxW, st.ui.pxH, st.ui.win, tabletNoScroll);
     if (std::fabs(targetSc - st.ui.sc) > 0.001f) { st.ui.sc = targetSc; ui::releaseAssets(st.ui); }
     else st.ui.sc = targetSc;
     st.ui.W = (float)st.ui.pxW / st.ui.sc; st.ui.H = (float)st.ui.pxH / st.ui.sc;
@@ -2474,8 +2515,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     ui::strokeRRect(U, cx, 2.f, cw, H - 4.f, 18.f, 1.2f, ui::rgb(0x4B78C0, 135));
 
     // ---- Header: test name (+ session tabs for Live Test, stacked cleanly on narrow widths) ----
-    const bool stackHeader = (liveMode && (W - 40.f) < 470.f);
-    const float hdrH = stackHeader ? 128.f : 72.f;
+    const bool stackHeader = (!tabletNoScroll && liveMode && (W - 40.f) < 470.f);
+    const float hdrH = tabletNoScroll ? 62.f : (stackHeader ? 128.f : 72.f);
     {
         ui::clipRect(U, SDL_FRect{cx, 2.f, cw, hdrH});
         ui::fillRRect(U, cx, 2.f, cw, H - 4.f, 18.f, ui::withAlpha(accent, 15));
@@ -2484,37 +2525,41 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         ui::hGrad(U, cx + 18.f, hdrH, cw * 0.35f, 2.f, ui::withAlpha(accent, 200), ui::withAlpha(accent, 0));
 
         const float fx = cx + 16.f, fw = cw - 32.f;
-        const float cardH = 50.f;
+        const float cardH = tabletNoScroll ? 44.f : 50.f;
         const float sessNeedW = liveMode ? (S.secondSessionEnabled ? 76.f + 36.f + 6.f + 82.f + 6.f + 36.f + 14.f : 76.f + 36.f + 6.f + 36.f + 14.f) : 0.f;
         const float sessW = stackHeader ? fw : sessNeedW;
         const float nameW = stackHeader ? fw : (fw - (liveMode ? sessW + 10.f : 0.f));
+        const float lblY = tabletNoScroll ? 7.f : 13.f;
+        const float inY = tabletNoScroll ? 23.f : 30.f;
+        const float inH = tabletNoScroll ? 33.f : 36.f;
 
-        ui::icon(U, Gfx::IC_PENCIL, fx + 8.f, 20.f, 16.f, accent, 1.f, 2.1f);
-        ui::drawText(U, "TEST NAME", fx + 23.f, 13.f, ui::BOLD, 11.2f, mutedLbl);
+        ui::icon(U, Gfx::IC_PENCIL, fx + 8.f, lblY + 7.f, 15.f, accent, 1.f, 2.1f);
+        ui::drawText(U, "TEST NAME", fx + 23.f, lblY, ui::BOLD, 11.2f, mutedLbl);
         {
             std::string cs = std::to_string((int)utf8Count(S.testName)) + "/" + std::to_string((int)kNameMaxCp);
-            ui::drawText(U, cs, fx + nameW - ui::textW(U, cs, ui::MED, 10.8f), 13.f, ui::MED, 10.8f, ui::rgb(0x7F93B4));
+            ui::drawText(U, cs, fx + nameW - ui::textW(U, cs, ui::MED, 10.8f), lblY, ui::MED, 10.8f, ui::rgb(0x7F93B4));
         }
-        SDL_FRect in{fx, 30.f, nameW, 36.f};
+        SDL_FRect in{fx, inY, nameW, inH};
         bool foc = (st.focus == FOC_NAME);
         float fa = ui::animTo(U, "name.focus", foc ? 1.f : 0.f, 12.f);
-        if (fa > 0.01f) ui::shadow(U, in.x, in.y, in.w, in.h, 12.f, 0.f, 10.f, accent, 0.30f * fa);
-        ui::fillRRect(U, in.x, in.y, in.w, in.h, 12.f, ui::rgb(0x0C111E));
-        ui::strokeRRect(U, in.x, in.y, in.w, in.h, 12.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), accent, fa));
-        float tx = in.x + 16.f;
-        const float ty = in.y + (in.h - ui::fh(U, ui::BOLD, 17.f)) * 0.5f;
+        if (fa > 0.01f) ui::shadow(U, in.x, in.y, in.w, in.h, 11.f, 0.f, 10.f, accent, 0.30f * fa);
+        ui::fillRRect(U, in.x, in.y, in.w, in.h, 11.f, ui::rgb(0x0C111E));
+        ui::strokeRRect(U, in.x, in.y, in.w, in.h, 11.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), accent, fa));
+        float tx = in.x + 14.f;
+        const float ty = in.y + (in.h - ui::fh(U, ui::BOLD, 16.f)) * 0.5f;
         if (S.testName.empty()) ui::drawText(U, "Give your test a name", tx, ty, ui::REG, 13.f, ui::rgb(0x6F809D));
-        else tx += ui::drawText(U, ui::clipToW(U, S.testName, ui::BOLD, 14.f, in.w - 36.f), tx, ty, ui::BOLD, 14.f, ui::PUREW);
-        if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, std::min(in.x + in.w - 8.f, tx + 2.f), in.y + 9.f, 1.8f, in.h - 18.f, 0.9f, accent);
+        else tx += ui::drawText(U, ui::clipToW(U, S.testName, ui::BOLD, 14.f, in.w - 32.f), tx, ty, ui::BOLD, 14.f, ui::PUREW);
+        if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, std::min(in.x + in.w - 8.f, tx + 2.f), in.y + 8.f, 1.8f, in.h - 16.f, 0.9f, accent);
         ui::addHit(U, in, [] { setFocus(HC(), FOC_NAME); });
 
         if (liveMode) {
             const float sx0 = stackHeader ? fx : (fx + fw - sessW);
-            const float cardY = stackHeader ? 72.f : 12.f;
-            ui::fillRRect(U, sx0, cardY, sessW, cardH, 14.f, ui::rgb(0x141C30));
-            ui::strokeRRect(U, sx0, cardY, sessW, cardH, 14.f, 1.f, ui::withAlpha(accent, 110));
+            const float cardY = stackHeader ? 72.f : (tabletNoScroll ? (hdrH - cardH) * 0.5f : 12.f);
+            ui::fillRRect(U, sx0, cardY, sessW, cardH, 13.f, ui::rgb(0x141C30));
+            ui::strokeRRect(U, sx0, cardY, sessW, cardH, 13.f, 1.f, ui::withAlpha(accent, 110));
             ui::drawText(U, "SESSION", sx0 + 14.f, cardY + (cardH - ui::fh(U, ui::BOLD, 11.f)) * 0.5f, ui::BOLD, 11.f, mutedLbl);
-            const float by = cardY + 7.f, bh = 36.f;
+            const float bh = tabletNoScroll ? 32.f : 36.f;
+            const float by = cardY + (cardH - bh) * 0.5f;
             float x = sx0 + 76.f;
             const float brW = 82.f;
             const float tabW = bh;
@@ -2523,9 +2568,9 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 bool hov = ui::ptIn(r, U.mx, U.my);
                 float aa = ui::animTo(U, "tab" + label, active ? 1.f : 0.f, 14.f, active ? 1.f : 0.f);
                 float ha = ui::animTo(U, "tabh" + label, hov ? 1.f : 0.f, 14.f);
-                ui::fillRRect(U, r.x, r.y, r.w, r.h, 11.f, ui::lerpC(ui::rgb(0x131B2E), ui::rgb(0x1E2944), ha));
-                if (aa > 0.02f) ui::gradRR(U, r.x, r.y, r.w, r.h, 11.f, ui::withAlpha(a, (int)(255 * aa)), ui::withAlpha(b, (int)(255 * aa)));
-                ui::strokeRRect(U, r.x, r.y, r.w, r.h, 11.f, 1.1f, ui::lerpC(ui::rgb(0x41527A, 170), a, std::max(aa, ha * 0.5f)));
+                ui::fillRRect(U, r.x, r.y, r.w, r.h, 10.f, ui::lerpC(ui::rgb(0x131B2E), ui::rgb(0x1E2944), ha));
+                if (aa > 0.02f) ui::gradRR(U, r.x, r.y, r.w, r.h, 10.f, ui::withAlpha(a, (int)(255 * aa)), ui::withAlpha(b, (int)(255 * aa)));
+                ui::strokeRRect(U, r.x, r.y, r.w, r.h, 10.f, 1.1f, ui::lerpC(ui::rgb(0x41527A, 170), a, std::max(aa, ha * 0.5f)));
                 bool darkInk = active && (a.r + a.g > 380);
                 ui::drawCentered(U, label, r, ui::BOLD, 12.f, darkInk ? ui::rgb(0x1A1304) : (active ? ui::PUREW : ui::rgb(0xB5C7E0)));
                 ui::addHit(U, r, std::move(fn));
@@ -2537,8 +2582,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 SDL_FRect pr{x, by, tabW, bh};
                 bool hov = ui::ptIn(pr, U.mx, U.my);
                 float ha = ui::animTo(U, "tab.plus", hov ? 1.f : 0.f, 14.f);
-                ui::fillRRect(U, pr.x, pr.y, pr.w, pr.h, 11.f, ui::lerpC(ui::rgb(0x131B2E), ui::rgb(0x2A2150), ha));
-                ui::strokeRRect(U, pr.x, pr.y, pr.w, pr.h, 11.f, 1.2f, ui::lerpC(ui::rgb(0x41527A, 200), violet, ha));
+                ui::fillRRect(U, pr.x, pr.y, pr.w, pr.h, 10.f, ui::lerpC(ui::rgb(0x131B2E), ui::rgb(0x2A2150), ha));
+                ui::strokeRRect(U, pr.x, pr.y, pr.w, pr.h, 10.f, 1.2f, ui::lerpC(ui::rgb(0x41527A, 200), violet, ha));
                 ui::icon(U, Gfx::IC_PLUS, pr.x + bh * 0.5f, pr.y + bh * 0.5f, 15.f, ui::lerpC(ui::rgb(0xB5C7E0), violet, ha), 1.f, 2.6f);
                 ui::addHit(U, pr, [] {
                     HCState& s2 = HC();
@@ -2551,13 +2596,13 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
                 SDL_FRect br{x, by, brW, bh};
                 bool hov = ui::ptIn(br, U.mx, U.my);
                 float ha = ui::animTo(U, "tab.brk", hov ? 1.f : 0.f, 14.f);
-                ui::fillRRect(U, br.x, br.y, br.w, br.h, 11.f, ui::lerpC(ui::rgb(0x1C1838), ui::rgb(0x2A2150), ha));
-                ui::strokeRRect(U, br.x, br.y, br.w, br.h, 11.f, 1.1f, ui::withAlpha(violet, 150));
+                ui::fillRRect(U, br.x, br.y, br.w, br.h, 10.f, ui::lerpC(ui::rgb(0x1C1838), ui::rgb(0x2A2150), ha));
+                ui::strokeRRect(U, br.x, br.y, br.w, br.h, 10.f, 1.1f, ui::withAlpha(violet, 150));
                 ui::icon(U, Gfx::IC_CLOCK, br.x + 14.f, br.y + bh * 0.5f, 12.f, ui::rgb(0xC7B8FF), 1.f, 2.1f);
                 std::string bt = S.breakSec < 60 ? std::to_string(S.breakSec) + "s" : std::to_string(S.breakSec / 60) + "m";
                 ui::drawText(U, bt, br.x + 26.f, br.y + (bh - ui::fh(U, ui::BOLD, 11.f)) * 0.5f, ui::BOLD, 11.f, ui::rgb(0xE0D6FF));
                 chevronDown(U, br.x + br.w - 12.f, br.y + bh * 0.5f, 9.f, ui::rgb(0xC7B8FF));
-                ui::addHit(U, br, [br] { HC().drop = 2; HC().dropAnchor = br; });
+                ui::addHit(U, br, [br] { HC().drop = 2; HC().dropT = 0.f; HC().dropAnchor = br; });
                 x += br.w + 6.f;
                 SDL_FRect t2 = sq("2", cur == 1, ui::rgb(0xB59CFF), ui::rgb(0x6A4CE0), [] { HC().cur = 1; setFocus(HC(), FOC_NONE); });
                 if (cur == 1) {   // "x" badge on the corner removes Session 2 (40x40 touch target)
@@ -2570,10 +2615,11 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         }
     }
 
-    const float footH = 76.f;
+    const float footH = tabletNoScroll ? 60.f : 76.f;
     SDL_FRect vp{cx + 1.5f, hdrH + 3.f, cw - 3.f, std::max(80.f, H - hdrH - footH - 4.f)};
     st.vpH = vp.h;
-    st.scrollY = std::clamp(st.scrollY, 0.f, std::max(0.f, st.contentH - vp.h));
+    if (tabletNoScroll) st.scrollY = 0.f;
+    else st.scrollY = std::clamp(st.scrollY, 0.f, std::max(0.f, st.contentH - vp.h));
     ui::clipRect(U, vp);
     U.hasClip = true;
     U.hitClip = vp;
@@ -2673,8 +2719,242 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
     };
 
     const float x = cx + 16.f, w = cw - 32.f;
-    float y = origin + 14.f;
     int sec = 0;
+
+    if (tabletNoScroll) {
+        // ---- Tablet / Desktop single-page 2-column dashboard (zero scrolling needed) ----
+        const float topPad = 12.f, botPad = 12.f, colGap = 12.f, rowGap = 12.f;
+        const float availH = std::max(300.f, vp.h - topPad - botPad);
+        const float leftW = std::floor((w - colGap) * 0.53f);
+        const float rightW = (w - colGap) - leftW;
+        const float lx0 = x, rx0 = x + leftW + colGap;
+        const float topY0 = vp.y + topPad;
+
+        const float ltH = std::clamp(availH * 0.225f, 80.f, 92.f);
+        const float paraH = availH - ltH - rowGap;
+        const float qualH = std::clamp(availH * 0.23f, 76.f, 92.f);
+        const float rulesH = availH - qualH - rowGap;
+
+        // ---- LEFT TOP: LANGUAGE + TIME ----
+        {
+            float yy = stagger(sec++, topY0);
+            cardBg(lx0, yy, leftW, ltH, accent);
+            const float padI = 14.f;
+            const float lw = (leftW - padI * 2.f - 12.f) * 0.58f;
+            const float trx = lx0 + padI + lw + 12.f;
+            const float trw = leftW - padI * 2.f - lw - 12.f;
+            const float ctrlY = yy + (ltH - 36.f) - 12.f;
+            const float lblY0 = ctrlY - 24.f;
+            sectionLabel(lx0 + padI, lblY0, Gfx::IC_GLOBE, ui::rgb(0x5B97F7), "LANGUAGE" + sessTag);
+            segmented("seg.lang" + std::to_string(cur), lx0 + padI, ctrlY, lw, "English", "Hindi", R.lang == "en" ? 0 : 1,
+                      [] { setLanguage("en"); }, [] { setLanguage("hi"); });
+            sectionLabel(trx, lblY0, Gfx::IC_TIMER, ui::GOLD, "TIME");
+            SDL_FRect db{trx, ctrlY, trw, 36.f};
+            bool hov = ui::ptIn(db, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
+            float ha = ui::animTo(U, "dur.btn", hov ? 1.f : 0.f, 14.f);
+            ui::fillRRect(U, db.x, db.y, db.w, db.h, 11.f, ui::lerpC(ui::rgb(0x0F1525), ui::rgb(0x1B2540), ha));
+            ui::strokeRRect(U, db.x, db.y, db.w, db.h, 11.f, 1.2f, ui::lerpC(ui::withAlpha(ui::GOLD, 150), ui::GOLD, ha));
+            const int durVal = std::clamp(R.dur, 1, 20);
+            std::string dv = std::to_string(durVal) + ((db.w >= 115.f) ? (durVal == 1 ? " minute" : " minutes") : " min");
+            ui::drawText(U, ui::clipToW(U, dv, ui::BOLD, 12.5f, db.w - 34.f), db.x + 12.f,
+                         db.y + (db.h - ui::fh(U, ui::BOLD, 12.5f)) * 0.5f, ui::BOLD, 12.5f, ui::GOLD);
+            chevronDown(U, db.x + db.w - 15.f, db.y + db.h * 0.5f, 10.f, ui::GOLD);
+            ui::addHit(U, db, [db] { HC().drop = 1; HC().dropT = 0.f; HC().dropAnchor = db; });
+            U.amul = 1.f;
+        }
+
+        // ---- LEFT BOTTOM: PARAGRAPH ----
+        {
+            const bool hasT = !R.text.empty();
+            const bool own = R.custom;
+            float yy = stagger(sec++, topY0 + ltH + rowGap);
+            cardBg(lx0, yy, leftW, paraH, accent);
+            sectionLabel(lx0 + 14.f, yy + 12.f, Gfx::IC_TEXT, accent, "PARAGRAPH" + sessTag);
+            const float bx = lx0 + 14.f, bw = leftW - 28.f;
+            float cy = yy + 36.f;
+            int paraActive = st.paraPopup ? (st.paraPopup - 1) : (own ? 0 : (isArMode() ? 2 : 1));
+            segmented3("seg.para" + std::to_string(cur), bx, cy, bw, "Paste", "Library", "AR Typing", paraActive,
+                       [] { openParaPopup(1); },
+                       [] { openParaPopup(2); },
+                       [] { openParaPopup(3); });
+            cy += 46.f;
+            const float botPadP = 12.f;
+            const float boxH = own
+                ? std::max(72.f, (yy + paraH - botPadP - 38.f) - cy)
+                : std::max(72.f, (yy + paraH - botPadP) - cy);
+            if (own) {
+                bool foc = (st.focus == FOC_PASSAGE);
+                float fa = ui::animTo(U, "para.focus", foc ? 1.f : 0.f, 12.f);
+                if (fa > 0.01f) ui::shadow(U, bx, cy, bw, boxH, 12.f, 0.f, 10.f, accent, 0.30f * fa);
+                ui::fillRRect(U, bx, cy, bw, boxH, 12.f, ui::rgb(0x0C111E));
+                ui::strokeRRect(U, bx, cy, bw, boxH, 12.f, 1.2f, ui::lerpC(hasT ? ui::rgb(0x3F67A8) : ui::rgb(0x41527A), accent, fa));
+                ui::addHit(U, SDL_FRect{bx, cy, bw, boxH}, [] { setFocus(HC(), FOC_PASSAGE); });
+                SDL_FRect textClip = ui::sect(SDL_FRect{bx + 6.f, cy + 6.f, bw - 12.f, boxH - 12.f}, vp);
+                ui::clipRect(U, textClip);
+                if (!hasT) {
+                    const char* ph = R.lang == "hi" ? "Paste or type Hindi text (Mangal InScript)..." : "Paste your text here...";
+                    ui::drawText(U, ui::clipToW(U, ph, ui::REG, 12.5f, bw - 28.f), bx + 14.f, cy + 12.f, ui::REG, 12.5f, ui::rgb(0x7C8B9F));
+                } else {
+                    WrapCache& wc = st.wrap[cur];
+                    const float wrapW = bw - 28.f;
+                    if (wc.cachedText != R.text) {
+                        wc.cachedText = R.text;
+                        wc.cachedWords = ui::countWords(R.text);
+                        wc.h = 0;
+                    }
+                    if (wc.h == 0 || wc.cachedLang != R.lang || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
+                        wc.lines = ui::wrapLines(U, R.text, ui::REG, 12.5f, wrapW);
+                        wc.h = 1; wc.cachedLang = R.lang; wc.w = wrapW; wc.sc = U.sc;
+                    }
+                    const auto& lines = wc.lines;
+                    const float lineH = 18.f;
+                    float sOff = std::max(0.f, (float)lines.size() * lineH - (boxH - 18.f));
+                    size_t first = (size_t)std::max(0.f, std::floor((sOff - 12.f) / lineH));
+                    for (size_t i = first; i < lines.size(); ++i) {
+                        float ly = cy + 10.f - sOff + (float)i * lineH;
+                        if (ly > cy + boxH) break;
+                        if (ly + lineH >= cy) ui::drawText(U, lines[i], bx + 14.f, ly, ui::REG, 12.5f, ui::WHITE);
+                    }
+                    if (foc && ((SDL_GetTicks() / 530) & 1) == 0 && !lines.empty()) {
+                        float cxCur = bx + 14.f + ui::textW(U, lines.back(), ui::REG, 12.5f) + 1.f;
+                        float cyCur = cy + 10.f - sOff + (float)(lines.size() - 1) * lineH + 1.f;
+                        ui::fillRRect(U, cxCur, cyCur, 1.8f, 16.f, 0.9f, accent);
+                    }
+                }
+                ui::clipRect(U, vp);
+                cy += boxH + 10.f;
+                int wc = cachedWordCount(st.wrap[cur], R.text);
+                std::string wStr = "Words: " + std::to_string(wc);
+                float wbw = std::max(92.f, ui::textW(U, wStr, ui::SEMI, 11.5f) + 32.f);
+                ui::fillRRect(U, bx, cy, wbw, 28.f, 14.f, ui::rgb(0x151D30));
+                ui::strokeRRect(U, bx, cy, wbw, 28.f, 14.f, 1.f, wc > 0 ? ui::rgb(0x4A7BC9) : ui::rgb(0x41527A));
+                ui::icon(U, Gfx::IC_TEXT, bx + 14.f, cy + 14.f, 14.f, wc > 0 ? ui::CYAN : ui::rgb(0x8B9BB2), 1.f, 2.2f);
+                ui::drawText(U, wStr, bx + 27.f, cy + (28.f - ui::fh(U, ui::SEMI, 11.5f)) * 0.5f, ui::SEMI, 11.5f, wc > 0 ? ui::rgb(0xCFE3FF) : ui::rgb(0xA1B4CF));
+                SDL_FRect sb{bx + bw - 102.f, cy - 1.f, 102.f, 30.f};
+                bool bh = ui::ptIn(sb, U.mx, U.my) && ui::ptIn(vp, U.mx, U.my);
+                float ba = ui::animTo(U, "para.btn", bh ? 1.f : 0.f, 14.f);
+                if (wc == 0) {
+                    ui::fillRRect(U, sb.x, sb.y, sb.w, sb.h, 10.f, ui::lerpC(ui::rgb(0x2763C4), ui::rgb(0x2F73E0), ba));
+                    ui::labelIcon(U, sb, "Paste", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_CLIPBOARD, 14.f, false);
+                    ui::addHit(U, sb, [] {
+                        if (char* cl = SDL_GetClipboardText()) {
+                            if (*cl) {
+                                auto& dst = sref(HC().cur).text;
+                                dst.clear();
+                                if (appendPassageCapped(dst, cl)) pushToast("Paragraph pasted");
+                                else pushToast("Paragraph pasted (truncated to 64 KB)");
+                                HC().focus = FOC_PASSAGE;
+                            }
+                            SDL_free(cl);
+                        }
+                    });
+                } else {
+                    ui::fillRRect(U, sb.x, sb.y, sb.w, sb.h, 10.f, ui::lerpC(ui::rgb(0x8F212A), ui::rgb(0xB12A35), ba));
+                    ui::labelIcon(U, sb, "Clear All", ui::BOLD, 11.5f, ui::PUREW, Gfx::IC_X, 13.f, false);
+                    ui::addHit(U, sb, [] { sref(HC().cur).text.clear(); HC().focus = FOC_PASSAGE; });
+                }
+            } else {
+                ui::fillRRect(U, bx, cy, bw, boxH, 12.f, ui::rgb(0x0C111E));
+                ui::strokeRRect(U, bx, cy, bw, boxH, 12.f, 1.2f, hasT ? ui::rgb(0x3F6DB8) : ui::rgb(0x41527A));
+                if (!hasT) {
+                    ui::drawText(U, ui::clipToW(U, "Choose a passage in the popup", ui::SEMI, 12.f, bw - 28.f),
+                                 bx + 14.f, cy + 16.f, ui::SEMI, 12.f, accent);
+                    ui::drawText(U, ui::clipToW(U, "Tap Library or AR Typing above, pick one, then Select.",
+                                                ui::REG, 11.2f, bw - 28.f), bx + 14.f, cy + 40.f, ui::REG, 11.2f, ui::rgb(0x98AAC3));
+                } else {
+                    std::string top = R.topic + "  (" + std::to_string(cachedWordCount(st.wrap[cur], R.text)) + " words)";
+                    ui::icon(U, Gfx::IC_CHECK, bx + 20.f, cy + 20.f, 15.f, ui::GREEN, 1.f, 2.6f);
+                    ui::drawText(U, ui::clipToW(U, top, ui::BOLD, 12.5f, bw - 50.f), bx + 36.f, cy + 11.f, ui::BOLD, 12.5f, ui::GOLD);
+                    WrapCache& wc = st.wrap[cur];
+                    const float wrapW = bw - 28.f;
+                    if (wc.cachedText != R.text) { wc.cachedText = R.text; wc.cachedWords = ui::countWords(R.text); wc.h = 0; }
+                    if (wc.h == 0 || wc.cachedLang != R.lang || std::fabs(wc.w - wrapW) > 0.5f || std::fabs(wc.sc - U.sc) > 0.001f) {
+                        wc.lines = ui::wrapLines(U, R.text, ui::REG, 11.5f, wrapW);
+                        wc.h = 1; wc.cachedLang = R.lang; wc.w = wrapW; wc.sc = U.sc;
+                    }
+                    SDL_FRect pClip = ui::sect(SDL_FRect{bx + 6.f, cy + 36.f, bw - 12.f, std::max(0.f, boxH - 44.f)}, vp);
+                    ui::clipRect(U, pClip);
+                    const float lineH = 17.5f;
+                    for (size_t i = 0; i < wc.lines.size(); ++i) {
+                        float ly = cy + 38.f + (float)i * lineH;
+                        if (ly + lineH > cy + boxH - 8.f) break;
+                        ui::drawText(U, wc.lines[i], bx + 14.f, ly, ui::REG, 11.5f, ui::rgb(0xB8C8DF));
+                    }
+                    ui::clipRect(U, vp);
+                }
+                // Tapping the library/AR preview card reopens that picker popup inside the config page.
+                const int targetPop = isArMode() ? 3 : 2;
+                ui::addHit(U, SDL_FRect{bx, cy, bw, boxH}, [targetPop] { openParaPopup(targetPop); });
+            }
+            U.amul = 1.f;
+        }
+
+        // ---- RIGHT TOP: TYPING RULES (4 stacked toggles) ----
+        {
+            float yy = stagger(sec++, topY0);
+            cardBg(rx0, yy, rightW, rulesH, accent);
+            sectionLabel(rx0 + 14.f, yy + 12.f, Gfx::IC_KEYBOARD, accent, "TYPING RULES" + sessTag);
+            const float g = 8.f;
+            const float r0 = yy + 38.f;
+            const float rh = std::clamp((rulesH - 38.f - 12.f - 3.f * g) / 4.f, 42.f, 58.f);
+            const float colW = rightW - 24.f;
+            const float c0 = rx0 + 12.f;
+            toggleRow(c0, r0, colW, rh, Gfx::IC_DELETE, accent, "Use Backspace", "Allow correcting mistakes", R.bs);
+            toggleRow(c0, r0 + (rh + g), colW, rh, Gfx::IC_TYPE, ui::CYAN, "Highlight current word", "Marks the word being typed", R.hlRun);
+            toggleRow(c0, r0 + (rh + g) * 2.f, colW, rh, Gfx::IC_X, ui::RED, "Highlight wrong word", "Red flag while typing", R.hlWrong);
+            toggleRow(c0, r0 + (rh + g) * 3.f, colW, rh, Gfx::IC_CHECK, ui::GREEN, "Colour typed words", "Green correct, red wrong", R.colC);
+            S.colorWrong = S.colorCorrect;
+            S.colorWrong2 = S.colorCorrect2;
+            U.amul = 1.f;
+        }
+
+        // ---- RIGHT BOTTOM: QUALIFICATION TARGET ----
+        {
+            const bool on = st.qualifyEnabled;
+            float yy = stagger(sec++, topY0 + rulesH + rowGap);
+            cardBg(rx0, yy, rightW, qualH, ui::GREEN);
+            ui::drawCheckbox(U, rx0 + 14.f, yy + (qualH - 24.f) * 0.5f, 24.f, on, ui::GREEN, "q.chk");
+            const float inW = 112.f;
+            const float textMax = rightW - 48.f - (on ? inW + 22.f : 44.f);
+            const float tTop = yy + qualH * 0.5f - 17.f;
+            ui::drawText(U, ui::clipToW(U, "Qualification Target", ui::BOLD, 13.5f, textMax), rx0 + 48.f, tTop, ui::BOLD, 13.5f, ui::PUREW);
+            ui::drawText(U, ui::clipToW(U, "Minimum net WPM to qualify", ui::REG, 10.8f, textMax), rx0 + 48.f, tTop + 21.f, ui::REG, 10.8f, ui::rgb(0x98AAC3));
+            float toggleW = on ? rightW - inW - 22.f : rightW;
+            ui::addHit(U, SDL_FRect{rx0, yy, toggleW, qualH}, [] {
+                HCState& s2 = HC();
+                s2.qualifyEnabled = !s2.qualifyEnabled;
+                if (s2.qualifyEnabled) {
+                    if (s2.draft.settings.targetWpm <= 0) { s2.targetStr = "30"; s2.draft.settings.targetWpm = 30; }
+                    setFocus(s2, FOC_TARGET);
+                } else if (s2.focus == FOC_TARGET) setFocus(s2, FOC_NONE);
+            });
+            if (on) {
+                SDL_FRect in{rx0 + rightW - 14.f - inW, yy + (qualH - 38.f) * 0.5f, inW, 38.f};
+                bool foc = (st.focus == FOC_TARGET);
+                float fa = ui::animTo(U, "tgt.focus", foc ? 1.f : 0.f, 12.f);
+                if (fa > 0.01f) ui::shadow(U, in.x, in.y, in.w, in.h, 11.f, 0.f, 10.f, ui::GOLD, 0.30f * fa);
+                ui::fillRRect(U, in.x, in.y, in.w, in.h, 11.f, ui::rgb(0x0C111E));
+                ui::strokeRRect(U, in.x, in.y, in.w, in.h, 11.f, 1.2f, ui::lerpC(ui::rgb(0x41527A), ui::GOLD, fa));
+                float tx = in.x + 12.f;
+                const float ty = in.y + (in.h - ui::fh(U, ui::BOLD, 15.f)) * 0.5f;
+                if (st.targetStr.empty()) ui::drawText(U, "Target", tx, ty, ui::REG, 13.f, ui::rgb(0x6F809D));
+                else tx += ui::drawText(U, st.targetStr, tx, ty, ui::BOLD, 15.f, ui::GOLD);
+                if (foc && ((SDL_GetTicks() / 530) & 1) == 0) ui::fillRRect(U, tx + 2.f, in.y + 8.f, 1.8f, in.h - 16.f, 0.9f, ui::GOLD);
+                ui::drawText(U, "WPM", in.x + in.w - 10.f - ui::textW(U, "WPM", ui::SEMI, 10.f),
+                             in.y + (in.h - ui::fh(U, ui::SEMI, 10.f)) * 0.5f, ui::SEMI, 10.f, ui::rgb(0x98AAC3));
+                ui::addHit(U, in, [] { setFocus(HC(), FOC_TARGET); });
+            } else {
+                ui::icon(U, Gfx::IC_GAUGE, rx0 + rightW - 26.f, yy + qualH * 0.5f, 19.f, ui::rgb(0x6F809D), 1.f, 2.2f);
+            }
+            U.amul = 1.f;
+        }
+
+        st.contentH = vp.h;
+        U.hasClip = false;
+        U.amul = 1.f;
+        SDL_SetRenderClipRect(ren, nullptr);
+    } else {
+    float y = origin + 14.f;
     const float gap = 14.f;
 
     // ---------------- LANGUAGE (compact) + TIME dropdown (stacked on narrow widths) ----------------
@@ -2908,10 +3188,12 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
         float prog = st.scrollY / std::max(1.f, st.contentH - vp.h);
         ui::fillRRect(U, cx + cw - 8.f, vp.y + 6.f + (trackH - thumbH) * prog, 3.f, thumbH, 1.5f, ui::rgb(0x94A3B8, 95));
     }
+    }  // end phone/scrollable single-column layout
 
     // ---------------- footer ----------------
     ui::hGrad(U, cx + 18.f, H - footH, cw - 36.f, 1.f, ui::rgb(0x6C98E0, 70), ui::rgb(0x6C98E0, 10));
-    const float ctaW = std::clamp(w * 0.5f, 170.f, 260.f);
+    const float ctaW = std::clamp(w * (tabletNoScroll ? 0.34f : 0.5f), 170.f, 260.f);
+    const float ctaH = tabletNoScroll ? 42.f : 46.f;
     {
         const int ns = sessionCount(S);
         std::string t1 = std::to_string(ns) + (ns == 1 ? " session" : " sessions");
@@ -2931,7 +3213,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int areaW, int areaH, bool embedde
             fx += cwid + 6.f;
         }
     }
-    SDL_FRect btn{x + w - ctaW, H - footH + 15.f, ctaW, 46.f};
+    SDL_FRect btn{x + w - ctaW, H - footH + (footH - ctaH) * 0.5f, ctaW, ctaH};
     {
         bool busy = st.publishBusy;
         bool bh = ui::ptIn(btn, U.mx, U.my) && !st.drop;
@@ -3035,6 +3317,7 @@ void stepAndDrawParaPopupFullscreen(SDL_Renderer* ren, float dt, int fw, int fh)
     st.ui.hasClip = false;
     st.ui.amul = 1.f;
     st.ui.dt = std::clamp(dt, 0.001f, 0.05f);
+    st.ui.tAnim += st.ui.dt;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderClipRect(ren, nullptr);
     SDL_SetRenderViewport(ren, nullptr);
@@ -3118,22 +3401,8 @@ static std::string fmtDur(int sec) {
 }
 
 static float screenScale(SDL_Window* win, int fw, int fh) {
-    float disp = 0.f;
-    if (win) {
-        float ds = SDL_GetWindowDisplayScale(win);
-        if (ds > 0.5f && ds < 8.f) disp = ds;
-    }
-    if (fw < fh) {
-        float s = (float)fw / 425.f;
-        if (disp > 1.05f) s = std::max(s, std::min(disp * 0.90f, (float)fw / 380.f));
-        return std::clamp(s, 0.80f, 3.6f);
-    }
-    const float aspect = (float)fw / std::max(1, fh);
-    const bool compactLandscape = (fh <= 820) || (aspect >= 1.88f && fh <= 1160);
-    float s = (float)fh / (compactLandscape ? 576.f : 720.f);
-    if (disp > 1.05f) s = std::max(s, std::min(disp * 0.80f, (float)fh / 540.f));
-    if (compactLandscape || disp > 1.05f) s = std::min(s, (float)fw / 920.f);
-    return std::clamp(s, 0.80f, 3.2f);
+    const bool portrait = fw < fh;
+    return Gfx::uiScale(win, fw, fh, portrait ? 380.f : 920.f, portrait ? 600.f : 540.f);
 }
 static void stdScale(ui::Ctx& U, int fw, int fh) {
     U.pxW = std::max(64, fw); U.pxH = std::max(64, fh);
@@ -3501,7 +3770,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
 
     const bool wide = (W >= 900.f);
-    const float pad = 24.f, gapC = 18.f;
+    const float maxContentW = wide ? 1280.f : 760.f;
+    const float pad = std::max(24.f, (W - maxContentW) * 0.5f), gapC = 18.f;
     const float panelW = wide ? (W - pad * 2.f - gapC) * 0.5f : 0.f;
     const float mainX = pad, mainW = wide ? (W - pad * 2.f - gapC - panelW) : (W - pad * 2.f);
     const float panelX = mainX + mainW + gapC;
@@ -3664,7 +3934,7 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
         const float headH = two ? 188.f : 112.f;
         const float natural = 40.f + headH + (float)ruleRows * 38.f + 16.f;
         const float used = y - origin;
-        const float h = std::max(natural, wide ? areaH - used : natural);   // fill the column
+        const float h = std::max(natural, wide ? std::min(areaH - used, natural + 120.f) : natural);   // fill, without over-stretching
         screens::card(U, mainX, yy, mainW, h, ui::CYAN);
         ui::icon(U, Gfx::IC_CLIPBOARD, mainX + 25.f, yy + 21.f, 14.f, ui::CYAN, 1.f, 2.1f);
         ui::drawText(U, "SESSION SCHEDULE", mainX + 39.f, yy + 15.f, ui::BOLD, 10.5f, ui::CYAN);
@@ -4152,11 +4422,11 @@ static void reviewLayout(const RSState& st, float& leftX, float& leftY, float& l
         leftX = (W < 1080.f) ? 16.f : 24.f;
         leftW = (W < 1080.f) ? 248.f : 296.f;
         leftY = (sessionCount(st.room.settings) > 1) ? 94.f : 84.f;
-        leftH = H - leftY - 18.f;
+        leftH = H - leftY - 10.f;
         stageX = leftX + leftW + 16.f;
         stageW = std::max(300.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
-        stageY = 0.f;
-        stageH = H;
+        stageY = 10.f;
+        stageH = H - 20.f;
     }
 }
 
@@ -4310,8 +4580,8 @@ static void candidateStatusStyle(const RSState& st, const CandidateEntry& c,
 
 static void drawReviewHeader(RSState& st, float x, float y, float w) {
     ui::Ctx& U = st.ui;
-    ui::drawText(U, "Candidate Review", x + 2.f, y + 14.f, ui::BOLD, 17.f, ui::PUREW);
-    SDL_FRect cb{x + w - 24.f - 92.f, y + 8.f, 92.f, 34.f};
+    ui::drawText(U, ui::clipToW(U, "Candidate Review", ui::BOLD, 15.f, w - 92.f), x + 2.f, y + 15.f, ui::BOLD, 15.f, ui::PUREW);
+    SDL_FRect cb{x + w - 82.f, y + 9.f, 82.f, 30.f};
     bool ch = ui::ptIn(cb, U.mx, U.my);
     float cha = ui::animTo(U, "review.closeHov", ch ? 1.f : 0.f, 14.f);
     ui::fillRRect(U, cb.x, cb.y, cb.w, cb.h, 17.f, ui::lerpC(ui::rgb(0x5E181E), ui::rgb(0x7F1D25), cha));
@@ -4319,7 +4589,7 @@ static void drawReviewHeader(RSState& st, float x, float y, float w) {
     ui::addHit(U, cb, [] { closeReviewMode(); });
     if (sessionCount(st.room.settings) > 1) {
         // Full-width two-tab switch with its own breathing room above the participant list.
-        SDL_FRect track{x + 2.f, y + 42.f, w - 4.f, 32.f};
+        SDL_FRect track{x, y + 46.f, w, 34.f};
         ui::fillRRect(U, track.x, track.y, track.w, track.h, 12.f, ui::rgb(0x0F1525, 240));
         ui::strokeRRect(U, track.x, track.y, track.w, track.h, 12.f, 1.f, ui::rgb(0x41527A, 175));
         const float pad = 3.f, gap = 4.f;
@@ -4383,7 +4653,7 @@ static void drawReviewList(RSState& st, float x, float y, float w, float h) {
     ui::hGrad(U, ix, hy, iw, 1.f, ui::rgb(0x74CEF7, 110), ui::rgb(0x74CEF7, 0));
     float rowTop = hy + 10.f;
     SDL_FRect vp{x + 8.f, rowTop, w - 16.f, std::max(40.f, h - (rowTop - y) - 12.f)};
-    const float rh = 62.f, gap = 8.f;
+    const float rh = 56.f, gap = 6.f;
     float contentH = rows.empty() ? 0.f : (float)rows.size() * (rh + gap) - gap;
     st.reviewListContentH = contentH;
     st.reviewListVpH = vp.h;
@@ -4432,23 +4702,23 @@ static void drawReviewList(RSState& st, float x, float y, float w, float h) {
         std::string nm = c.name.empty() ? "Candidate" : c.name;
         if (c.participantId == st.myParticipantId) nm += " (You)";
         ui::drawText(U, ui::clipToW(U, nm, ui::SEMI, 13.f, iw - 52.f - 74.f),
-                     ix + 50.f, ry + 10.f, ui::SEMI, 13.f, ui::WHITE);
+                     ix + 50.f, ry + 8.f, ui::SEMI, 13.f, ui::WHITE);
 
         std::string stLabel; ui::Color stFg, stBg;
         candidateStatusStyle(st, c, stLabel, stFg, stBg);
         float spw = std::max(48.f, ui::textW(U, stLabel, ui::BOLD, 10.5f) + 18.f);
-        ui::box(U, ix + 50.f, ry + 34.f, spw, 21.f, 10.5f, 1.f, stFg, stBg);
-        ui::drawCentered(U, stLabel, SDL_FRect{ix + 50.f, ry + 34.f, spw, 21.f}, ui::BOLD, 10.5f, stFg);
+        ui::box(U, ix + 50.f, ry + 29.f, spw, 20.f, 10.f, 1.f, stFg, stBg);
+        ui::drawCentered(U, stLabel, SDL_FRect{ix + 50.f, ry + 29.f, spw, 20.f}, ui::BOLD, 10.5f, stFg);
 
         char wb[32];
         if (done) std::snprintf(wb, sizeof(wb), "%.1f", c.netWpm);
         else if (c.status == CandidateStatus::Typing) std::snprintf(wb, sizeof(wb), "%.0f", c.liveWpm);
         else std::snprintf(wb, sizeof(wb), "--");
         float ww = ui::textW(U, wb, ui::BOLD, 14.5f);
-        ui::drawText(U, wb, ix + iw - 10.f - ww, ry + 12.f, ui::BOLD, 14.5f,
+        ui::drawText(U, wb, ix + iw - 10.f - ww, ry + 9.f, ui::BOLD, 14.5f,
                      done ? ui::GOLD : (c.status == CandidateStatus::Typing ? ui::CYAN : ui::GREY));
         float wlw = ui::textW(U, "WPM", ui::SEMI, 10.f);
-        ui::drawText(U, "WPM", ix + iw - 10.f - wlw, ry + 36.f, ui::SEMI, 10.f, ui::rgb(0x98AAC3));
+        ui::drawText(U, "WPM", ix + iw - 10.f - wlw, ry + 32.f, ui::SEMI, 10.f, ui::rgb(0x98AAC3));
 
         std::string pid = c.participantId;
         ui::addHit(U, SDL_FRect{ix, ry, iw, rh}, [pid] { openReviewFor(pid); });
@@ -4869,7 +5139,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
 
     // ---------------- left: test details ----------------
     const bool compactW = (W < 1080.f);
-    const float leftX = compactW ? 16.f : 24.f, leftW = compactW ? 268.f : 320.f, leftY = 84.f, leftH = H - leftY - 18.f;
+    const float leftX = std::max(compactW ? 16.f : 24.f, (W - 1280.f) * 0.5f), leftW = compactW ? 268.f : 320.f, leftY = 84.f, leftH = H - leftY - 18.f;
     screens::card(U, leftX, leftY, leftW, leftH, accent);
     float ix = leftX + 18.f, iw = leftW - 36.f, cy = leftY + 18.f;
     ui::drawText(U, "TEST DETAILS", ix, cy, ui::BOLD, 12.5f, ui::GOLD);
@@ -4928,7 +5198,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
     if (ts.targetAccuracy > 0) kv(Gfx::IC_TARGET, "Min accuracy", std::to_string(ts.targetAccuracy) + "%", ui::GREEN);
 
     // ---------------- right: banner, readiness, participants, actions ----------------
-    const float sx = leftX + leftW + 16.f, sw = std::max(360.f, W - sx - (compactW ? 16.f : 24.f));
+    const float sx = leftX + leftW + 16.f, sw = std::max(360.f, W - sx - leftX);
     float y = 14.f;
     {   // banner
         const float bh = 56.f;
@@ -4995,7 +5265,7 @@ static void drawWaitingRoom(RSState& st, float dt) {
         ui::drawCentered(U, cnt, SDL_FRect{sx + sw - 18.f - cwid, y + 14.f, cwid, 22.f}, ui::BOLD, 10.5f, ui::CYAN);
 
         SDL_FRect vp{sx + 8.f, y + 48.f, sw - 16.f, std::max(40.f, ph - 56.f)};
-        const int cols = (vp.w >= 560.f) ? 2 : 1;
+        const int cols = std::clamp((int)(vp.w / 280.f), 1, 4);
         const float gap = 10.f, cardW = (vp.w - 8.f - gap * (cols - 1)) / cols, cardH = 60.f;
         const int n = (int)st.candidates.size();
         const int rowsN = (n + cols - 1) / cols;
@@ -5122,7 +5392,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const RoomBackendO
     st.open = true;
     st.ui.pxW = std::max(64, fw);
     st.ui.pxH = std::max(64, fh);
-    st.ui.sc = std::clamp((float)st.ui.pxH / 720.f, 0.72f, 1.8f);
+    st.ui.sc = screens::screenScale(st.ui.win, st.ui.pxW, st.ui.pxH);
     st.ui.W = (float)st.ui.pxW / st.ui.sc;
     st.ui.H = (float)st.ui.pxH / st.ui.sc;
     if (win) SDL_StopTextInput(win);
@@ -5282,6 +5552,10 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED: {
+            // Taps outside the embedded stage fall through to the normal handler below,
+            // which must see the finger state exactly as it was before this block.
+            const bool prevHasFinger = st.ui.hasActiveFinger;
+            const SDL_FingerID prevFinger = st.ui.activeFinger;
             if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
                 e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
                 st.ui.seenFinger = true;
@@ -5300,8 +5574,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                 bool captured = st.specPtrCaptured;
                 if (e.type == SDL_EVENT_MOUSE_MOTION) {
                     if (!(st.ui.seenFinger && e.motion.which == SDL_TOUCH_MOUSEID)) {
-                        st.ui.mx = vx; st.ui.my = vy;
                         forward = captured || inSpec;
+                        if (forward) { st.ui.mx = vx; st.ui.my = vy; }
                     }
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                     if (e.button.button == SDL_BUTTON_LEFT &&
@@ -5335,8 +5609,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                 bool captured = st.rvPtrCaptured;
                 if (e.type == SDL_EVENT_MOUSE_MOTION) {
                     if (!(st.ui.seenFinger && e.motion.which == SDL_TOUCH_MOUSEID)) {
-                        st.ui.mx = vx; st.ui.my = vy;
                         forward = captured || inStage;
+                        if (forward) { st.ui.mx = vx; st.ui.my = vy; }
                     }
                 } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                     if (e.button.button == SDL_BUTTON_LEFT &&
@@ -5363,6 +5637,8 @@ void onEvent(const SDL_Event& e, float lx, float ly, int fw, int fh) {
                     if (inStage || captured) return;
                 }
             }
+            st.ui.hasActiveFinger = prevHasFinger;
+            st.ui.activeFinger = prevFinger;
             break;
         }
         default:
@@ -5508,10 +5784,10 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     const RoomInfo& rm = st.room;
     const bool portrait = (W < 700.f);
-    const float leftX = portrait ? 12.f : ((W < 1080.f) ? 16.f : 24.f);
+    const float leftX = portrait ? 12.f : std::max((W < 1080.f) ? 16.f : 24.f, (W - 1280.f) * 0.5f);
     const float leftW = portrait ? std::max(200.f, W - 24.f) : ((W < 1080.f) ? 248.f : 296.f);
     const float stageX = portrait ? 12.f : (leftX + leftW + 16.f);
-    const float stageW = portrait ? leftW : std::max(280.f, W - stageX - (W < 1080.f ? 16.f : 24.f));
+    const float stageW = portrait ? leftW : std::max(280.f, W - stageX - leftX);
 
     // 2. Top-Left Typing Maestro LIVE Lockup (hidden while reviewing a candidate)
     if (!st.reviewMode) {
@@ -5740,16 +6016,19 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
             ui::strokeRRect(st.ui, ix, cy - 2.f, badge, badge, 8.f, 1.f, ui::withAlpha(ic, 110));
             drawDetailIcon(st.ui, icon, ix + badge * 0.5f, cy - 2.f + badge * 0.5f, ic);
             ui::drawText(st.ui, k, ix + badge + 9.f, cy + 2.f, ui::REG, 12.5f, ui::GREY);
-            float vw = ui::textW(st.ui, v, ui::SEMI, 12.5f);
-            ui::drawText(st.ui, v, ix + iw - vw, cy + 2.f, ui::SEMI, 12.5f, vc);
-            cy += 31.f;
+            const float room = iw - badge - 9.f - ui::textW(st.ui, k, ui::REG, 12.5f) - 10.f;
+            const std::string shown = ui::clipToW(st.ui, v, ui::SEMI, 12.5f, std::max(30.f, room));
+            float vw = ui::textW(st.ui, shown, ui::SEMI, 12.5f);
+            ui::drawText(st.ui, shown, ix + iw - vw, cy + 2.f, ui::SEMI, 12.5f, vc);
+            cy += (H < 700.f) ? 27.f : 31.f;
         };
         kv(0, "Test", ui::clipToW(st.ui, displayTestName(rm.settings, rm.hostName), ui::SEMI, 12.5f, 150.f), ui::WHITE, ui::CYAN);
         kv(0, "Creator", ui::clipToW(st.ui, rm.hostName.empty() ? "Host" : rm.hostName, ui::SEMI, 12.5f, 132.f), ui::WHITE, ui::CYAN);
         kv(2, "Language", rm.settings.language == "hi" ? "Hindi" : "English", ui::CYAN, ui::CYAN);
-        if (sessionCount(rm.settings) > 1)
-            kv(3, "Sessions", std::to_string(sessionDurationMin(rm.settings, 0)) + " + " + std::to_string(sessionDurationMin(rm.settings, 1)) +
-                                  " min (break " + screens::fmtDur(rm.settings.breakSec) + ")", ui::GOLD, ui::GOLD);
+        if (sessionCount(rm.settings) > 1) {
+            kv(3, "Sessions", std::to_string(sessionDurationMin(rm.settings, 0)) + " + " + std::to_string(sessionDurationMin(rm.settings, 1)) + " min", ui::GOLD, ui::GOLD);
+            kv(3, "Break", screens::fmtDur(rm.settings.breakSec), ui::GOLD, ui::GOLD);
+        }
         else
             kv(3, "Duration", std::to_string(std::clamp(rm.settings.durationMin, 1, 20)) + " min", ui::GOLD, ui::GOLD);
         if (hasQualifyTargets(rm.settings)) {

@@ -8,6 +8,7 @@ namespace OnlineTestHub {
 void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string& playerName,
           bool startOnCreateTab = false, bool startWithExistingPassage = false,
           bool startWithArTab = false);
+void setPhoneMode(bool isPhone);
 void close();
 bool isFullscreenOpen();
 void resetAssets();

@@ -3217,7 +3217,8 @@ bool stepAndDraw(SDL_Renderer* ren, float dt, int fw, int fh) {
     A.sparks.erase(std::remove_if(A.sparks.begin(), A.sparks.end(), [](const Spark& s) { return s.life <= 0.f; }), A.sparks.end());
 
     // Render cleanly with clip separating scrollable dashboard and fixed bottom footer buttons
-    SDL_SetRenderTarget(G.ren, nullptr);
+    SDL_Texture* prevTarget = SDL_GetRenderTarget(G.ren);
+    if (prevTarget) SDL_SetRenderTarget(G.ren, prevTarget);
     SDL_SetRenderDrawBlendMode(G.ren, SDL_BLENDMODE_BLEND);
     SDL_Rect panelClip{(int)std::floor(G.ox), (int)std::floor(G.oy), pw, ph};
     SDL_SetRenderClipRect(G.ren, A.embedded ? &panelClip : nullptr);

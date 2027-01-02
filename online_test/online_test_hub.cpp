@@ -127,8 +127,18 @@ struct HubState {
 
     // Join-by-name modal for published Live Tests (creator does not participate)
     bool nameModalOpen = false;
+    float nameModalT = 0.f;
     std::string inName;
     OnlineTest::RoomInfo pendingNameRoom;
+
+    int phoneModeOverride = -1;   // -1 = auto, 0 = tablet/desktop, 1 = phone
+
+    // Stage slide transition between Hub tabs (Active Tests <-> Create Live Test <-> Create Room)
+    SDL_Texture* stagePrevTex = nullptr;
+    SDL_Texture* stageCurTex = nullptr;
+    int stageTexW = 0, stageTexH = 0;
+    float stageTransT = 1.f;
+    int stageTransDir = 1;       // +1 forward (old left, new right), -1 back
 
     SDL_Texture* logoTex = nullptr;
     bool logoLoadAttempted = false;
@@ -384,25 +394,33 @@ struct Layout {
 
 static SDL_Window* g_hubWinForScale = nullptr;
 
-static float quantizeScale(float s) {
-    return std::max(0.45f, std::round(s * 20.f) / 20.f);
-}
-
 static float hubDisplayScale() {
     if (!g_hubWinForScale) return 1.f;
     float ds = SDL_GetWindowDisplayScale(g_hubWinForScale);
     return (ds > 0.5f && ds < 8.f) ? ds : 1.f;
 }
 
+static bool effectivePhoneMode(const HubState& st, int fw, int fh) {
+    if (st.phoneModeOverride == 1) return true;
+    if (st.phoneModeOverride == 0) return false;
+    if (fw <= 0 || fh <= 0) return false;
+    float ds = hubDisplayScale();
+    if (st.win) {
+        if (SDL_DisplayID did = SDL_GetDisplayForWindow(st.win)) {
+            float cs = SDL_GetDisplayContentScale(did);
+            if (cs > 0.5f && cs < 8.f) ds = std::max(ds, cs);
+        }
+    }
+    if (ds > 1.05f) return ((float)std::min(fw, fh) / ds) < 600.f;
+    return std::min(fw, fh) <= 600;
+}
+
 static Layout computeLayout(int fw, int fh) {
     Layout l;
     l.portrait = fw < fh;
-    const float disp = hubDisplayScale();
     if (l.portrait) {
-        // Portrait phones & tall narrow windows: keep ~425dp width up to high-DPI phones.
-        float pSc = (float)fw / 425.f;
-        if (disp > 1.05f) pSc = std::max(pSc, std::min(disp * 0.92f, (float)fw / 380.f));
-        l.sc = quantizeScale(std::clamp(pSc, 0.80f, 3.6f));
+        // Portrait phones & tall narrow windows: density-based, at least 380 units wide.
+        l.sc = OnlineTest::Gfx::uiScale(g_hubWinForScale, fw, fh, 380.f, 600.f);
         l.W = (float)fw / l.sc;
         l.H = (float)fh / l.sc;
         l.hdrH = 116.f;
@@ -418,27 +436,31 @@ static Layout computeLayout(int fw, int fh) {
         l.rightW = l.stageW - l.midW - gap;
         return l;
     }
-    const float aspect = (float)fw / std::max(1, fh);
-    const bool compactLandscape = (fh <= 820) || (aspect >= 1.88f && fh <= 1160);
-    float baseSc = (float)fh / (compactLandscape ? 576.f : 720.f);
-    if (disp > 1.05f) {
-        baseSc = std::max(baseSc, std::min(disp * 0.80f, (float)fh / 540.f));
-    }
-    if (compactLandscape || disp > 1.05f) {
-        baseSc = std::min(baseSc, (float)fw / 960.f);
-    }
-    l.sc = quantizeScale(std::clamp(baseSc, 0.80f, 3.2f));
+    const bool phoneMode = effectivePhoneMode(S(), fw, fh);
+    l.sc = OnlineTest::Gfx::uiScale(g_hubWinForScale, fw, fh, 960.f, 540.f);
     l.W = (float)fw / l.sc;
     l.H = (float)fh / l.sc;
     const bool tightH = l.H < 640.f;
     const bool tightW = l.W < 1080.f;
-    l.hdrH = tightH ? 62.f : HDR_H;
-    l.leftX = tightW ? 16.f : 24.f;
-    l.leftW = tightW ? 236.f : 244.f;
-    l.stageX = l.leftX + l.leftW + (tightW ? 16.f : 30.f);
-    l.stageY = l.hdrH + (tightH ? 16.f : 28.f);
-    l.stageW = std::max(360.f, l.W - l.stageX - (tightW ? 16.f : 24.f));
-    l.stageH = std::max(240.f, l.H - l.stageY - (tightH ? 14.f : 20.f));
+    if (phoneMode) {
+        // Phone landscape: keep the exact existing layout untouched.
+        l.hdrH = tightH ? 62.f : HDR_H;
+        l.leftX = tightW ? 16.f : 24.f;
+        l.leftW = tightW ? 236.f : 244.f;
+        l.stageX = l.leftX + l.leftW + (tightW ? 16.f : 30.f);
+        l.stageY = l.hdrH + (tightH ? 16.f : 28.f);
+        l.stageW = std::max(360.f, l.W - l.stageX - (tightW ? 16.f : 24.f));
+        l.stageH = std::max(240.f, l.H - l.stageY - (tightH ? 14.f : 20.f));
+    } else {
+        // Tablet / desktop: slightly narrower lobby sidebar & generous full-height stage for single-page config.
+        l.hdrH = tightH ? 58.f : 68.f;
+        l.leftX = tightW ? 12.f : 14.f;
+        l.leftW = tightW ? 204.f : 212.f;
+        l.stageX = l.leftX + l.leftW + (tightW ? 16.f : 22.f);
+        l.stageY = l.hdrH + (tightH ? 12.f : 16.f);
+        l.stageW = std::max(360.f, l.W - l.stageX - (tightW ? 12.f : 16.f));
+        l.stageH = std::max(240.f, l.H - l.stageY - (tightH ? 10.f : 14.f));
+    }
     float gap = 16.f;
     l.midW = (l.stageW - gap) * 0.52f;
     l.rightX = l.stageX + l.midW + gap;
@@ -450,11 +472,13 @@ static Layout computeLayout(int fw, int fh) {
 static SDL_FRect activeArenaRect(const Layout& l) {
     return SDL_FRect{l.stageX, l.stageY, l.stageW, l.stageH};
 }
-// Create config frame: full stage on portrait, centered card on landscape.
+// Create config frame: exact existing card on phone; full spacious stage on tablet/desktop.
 static SDL_FRect configRectFor(const Layout& l) {
     if (l.portrait) return SDL_FRect{l.stageX, l.stageY, l.stageW, l.stageH};
-    float w = std::min(l.stageW, 780.f);
-    return SDL_FRect{l.stageX + (l.stageW - w) * 0.5f, l.stageY, w, l.stageH};
+    const bool phoneMode = effectivePhoneMode(S(), S().fw, S().fh);
+    float w = phoneMode ? std::min(l.stageW, 780.f) : std::min(l.stageW, 1180.f);
+    const float h = phoneMode ? l.stageH : std::min(l.stageH, 720.f);   // don't stretch the form on tall screens
+    return SDL_FRect{l.stageX + (l.stageW - w) * 0.5f, l.stageY + (l.stageH - h) * 0.5f, w, h};
 }
 
 static void loadLogoTexture(HubState& st, SDL_Renderer* ren) {
@@ -504,10 +528,117 @@ static void refreshLobby(bool quiet = false) {
     });
 }
 
+static void drawCreatedRoomsBox(PanelGfx& g, float x, float y, float w, float h, int cols, float titleSz,
+                                const char* modeFilter);
+
+static int tabOrder(HubTab t) {
+    if (t == HubTab::LiveTest) return 0;
+    if (t == HubTab::CreateLiveTest) return 1;
+    return 2;
+}
+
+static void freeStageTrans(HubState& st) {
+    if (st.stagePrevTex) { SDL_DestroyTexture(st.stagePrevTex); st.stagePrevTex = nullptr; }
+    if (st.stageCurTex) { SDL_DestroyTexture(st.stageCurTex); st.stageCurTex = nullptr; }
+    st.stageTexW = st.stageTexH = 0;
+    st.stageTransT = 1.f;
+}
+
+static bool ensureStageTex(HubState& st, SDL_Texture*& tex, int pw, int ph) {
+    if (pw <= 0 || ph <= 0 || !st.ren) return false;
+    if (tex) {
+        float cw = 0.f, ch = 0.f;
+        if (SDL_GetTextureSize(tex, &cw, &ch) && (int)std::lround(cw) == pw && (int)std::lround(ch) == ph) {
+            return true;
+        }
+        SDL_DestroyTexture(tex);
+        tex = nullptr;
+    }
+    tex = SDL_CreateTexture(st.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, pw, ph);
+    if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    return tex != nullptr;
+}
+
+static void fillStageBgSlice(SDL_Renderer* ren, const Layout& l, int pw, int ph) {
+    float t0 = std::clamp(l.stageY / std::max(1.f, l.H), 0.f, 1.f);
+    float t1 = std::clamp((l.stageY + l.stageH) / std::max(1.f, l.H), 0.f, 1.f);
+    auto mixC = [](Color a, Color b, float t) {
+        return SDL_FColor{(a.r + (b.r - a.r) * t) / 255.f,
+                          (a.g + (b.g - a.g) * t) / 255.f,
+                          (a.b + (b.b - a.b) * t) / 255.f, 1.f};
+    };
+    SDL_FColor c0 = mixC(BG1, BG0, t0), c1 = mixC(BG1, BG0, t1);
+    float x1 = (float)pw, y1 = (float)ph;
+    SDL_Vertex v[4] = {{{0, 0}, c0, {0, 0}}, {{x1, 0}, c0, {0, 0}},
+                       {{x1, y1}, c1, {0, 0}}, {{0, y1}, c1, {0, 0}}};
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(ren, nullptr, v, 4, idx, 6);
+}
+
+static void renderCurrentStageToTex(HubState& st, const Layout& l, SDL_Texture* tex, int pw, int ph) {
+    if (!st.ren || !tex) return;
+    SDL_Texture* prevTarget = SDL_GetRenderTarget(st.ren);
+    if (!SDL_SetRenderTarget(st.ren, tex)) return;
+    SDL_SetRenderDrawBlendMode(st.ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderViewport(st.ren, nullptr);
+    SDL_SetRenderClipRect(st.ren, nullptr);
+    SDL_SetRenderScale(st.ren, 1.f, 1.f);
+    fillStageBgSlice(st.ren, l, pw, ph);
+
+    if (st.activeTab == HubTab::LiveTest) {
+        PanelGfx& g = st.mainGfx;
+        float savedW = g.W, savedH = g.H, savedSc = g.sc, savedAmul = g.amul;
+        int savedPxW = g.pxW, savedPxH = g.pxH;
+        auto savedHits = g.hits;
+        g.ren = st.ren;
+        g.sc = l.sc;
+        g.W = l.stageW; g.H = l.stageH;
+        g.pxW = pw; g.pxH = ph;
+        g.amul = 1.f;
+        g.hasClip = false;
+        int cols = std::clamp((int)(l.stageW / 340.f), 1, 4);
+        drawCreatedRoomsBox(g, 0.f, 0.f, l.stageW, l.stageH, cols, 21.f, "all");
+        g.W = savedW; g.H = savedH; g.sc = savedSc; g.amul = savedAmul;
+        g.pxW = savedPxW; g.pxH = savedPxH;
+        g.hits = std::move(savedHits);
+    } else if (OnlineTest::HostConfigUI::isOpen()) {
+        SDL_FRect cfg = configRectFor(l);
+        SDL_Rect mv{(int)std::lround((cfg.x - l.stageX) * l.sc),
+                    (int)std::lround((cfg.y - l.stageY) * l.sc),
+                    (int)std::lround(cfg.w * l.sc),
+                    (int)std::lround(cfg.h * l.sc)};
+        SDL_SetRenderViewport(st.ren, &mv);
+        OnlineTest::HostConfigUI::stepAndDraw(st.ren, 0.f, mv.w, mv.h, true);
+        SDL_SetRenderViewport(st.ren, nullptr);
+    }
+    SDL_SetRenderClipRect(st.ren, nullptr);
+    SDL_SetRenderTarget(st.ren, prevTarget);
+    SDL_SetRenderDrawBlendMode(st.ren, SDL_BLENDMODE_BLEND);
+}
+
+static void startStageTransition(HubState& st, HubTab nextTab) {
+    if (!st.hubOpen || !st.ren || st.activeTab == nextTab) return;
+    Layout l = computeLayout(st.fw, st.fh);
+    int pw = std::max(64, (int)std::lround(l.stageW * l.sc));
+    int ph = std::max(64, (int)std::lround(l.stageH * l.sc));
+    if (st.stageTexW != pw || st.stageTexH != ph) {
+        freeStageTrans(st);
+        st.stageTexW = pw;
+        st.stageTexH = ph;
+    }
+    if (ensureStageTex(st, st.stagePrevTex, pw, ph) && ensureStageTex(st, st.stageCurTex, pw, ph)) {
+        renderCurrentStageToTex(st, l, st.stagePrevTex, pw, ph);
+        st.stageTransDir = (tabOrder(nextTab) >= tabOrder(st.activeTab)) ? 1 : -1;
+        st.stageTransT = 0.f;
+    }
+}
+
 static void openLiveTab(bool doRefresh = true) {
     HubState& s = S();
+    if (s.activeTab != HubTab::LiveTest) startStageTransition(s, HubTab::LiveTest);
     s.activeTab = HubTab::LiveTest;
     s.nameModalOpen = false;
+    s.nameModalT = 0.f;
     OnlineTest::HostConfigUI::close();
     s.mainGfx.scrollY = 0.f;
     if (doRefresh) refreshLobby();
@@ -516,10 +647,13 @@ static void openLiveTab(bool doRefresh = true) {
 static void openCreateTab(HubTab tab) {
     HubState& s = S();
     if (s.activeTab == tab && OnlineTest::HostConfigUI::isOpen()) return;
+    if (s.activeTab != tab) startStageTransition(s, tab);
     s.activeTab = tab;
     s.nameModalOpen = false;
+    s.nameModalT = 0.f;
     s.mainGfx.scrollY = 0.f;
     s.lobbyRefreshT = 0.f;
+    OnlineTest::HostConfigUI::setPhoneMode(effectivePhoneMode(s, s.fw, s.fh));
     OnlineTest::HostConfigUI::setCreateMode(tab == HubTab::CreateLiveTest ? "live" : "room");
     Layout ll = computeLayout(s.fw, s.fh);
     SDL_FRect cfg = configRectFor(ll);
@@ -1556,15 +1690,16 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
     }
 
     // ---- Left sidebar panel ----
-    float divX = l.leftX + l.leftW + 12.f;
+    const bool tabletCompact = !effectivePhoneMode(st, st.fw, st.fh);
+    float divX = l.leftX + l.leftW + (tabletCompact ? 9.f : 12.f);
     gradG(g, 0.f, HH, divX, H - HH, 0.f, rgb(0x131B2F, 190), rgb(0x0D1320, 200));
     fillRR(g, divX, HH, 1.2f, H - HH, 0.f, withA(rgb(0x5D84C4), 60));
 
     {
-        const float lblY = HH + (H < 640.f ? 14.f : 18.f);
-        float lw = tw(g, "LOBBY", BOLD, 11.f);
-        drawT(g, "LOBBY", l.leftX + 4.f, lblY, BOLD, 11.f, rgb(0x9BADC7));
-        hGrad(g, l.leftX + 4.f + lw + 12.f, lblY + 7.f, l.leftW - lw - 16.f, 1.f, withA(rgb(0x6D90C7), 90), withA(rgb(0x6D90C7), 0));
+        const float lblY = HH + (tabletCompact ? 12.f : (H < 640.f ? 14.f : 18.f));
+        float lw = tw(g, "LOBBY", BOLD, tabletCompact ? 10.5f : 11.f);
+        drawT(g, "LOBBY", l.leftX + 4.f, lblY, BOLD, tabletCompact ? 10.5f : 11.f, rgb(0x9BADC7));
+        hGrad(g, l.leftX + 4.f + lw + 10.f, lblY + 6.5f, l.leftW - lw - 14.f, 1.f, withA(rgb(0x6D90C7), 90), withA(rgb(0x6D90C7), 0));
     }
 
     auto drawOptionCard = [&](int idx, float y, float h, const char* title, Color acc, Color tTop, Color tBot,
@@ -1577,37 +1712,41 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
 
         Color base = blendC(rgb(0x141C2F), blendC(rgb(0x18223A), acc, 0.08f), ha);
         Color fill = blendC(base, blendC(rgb(0x1C2741), acc, 0.17f), aa);
-        fillRR(g, rc.x, rc.y, rc.w, rc.h, 14.f, fill);
+        fillRR(g, rc.x, rc.y, rc.w, rc.h, tabletCompact ? 12.f : 14.f, fill);
         if (aa > 0.01f) {
-            gradG(g, rc.x + 1.f, rc.y + 1.f, rc.w - 2.f, rc.h - 2.f, 13.f,
+            gradG(g, rc.x + 1.f, rc.y + 1.f, rc.w - 2.f, rc.h - 2.f, tabletCompact ? 11.f : 13.f,
                   withA(acc, (int)(20 * aa)), withA(acc, 0));
-            hGrad(g, rc.x + 16.f, rc.y + 1.2f, rc.w - 32.f, 1.2f, withA(acc, (int)(160 * aa)), withA(acc, 0));
+            hGrad(g, rc.x + 14.f, rc.y + 1.2f, rc.w - 28.f, 1.2f, withA(acc, (int)(160 * aa)), withA(acc, 0));
         }
         fillRR(g, rc.x + 1.f, rc.y + rc.h * (0.5f - 0.2f * aa), 3.f, rc.h * 0.4f * aa, 1.5f, withA(acc, (int)(235 * aa)));
 
-        float tsz = 40.f;
-        float tx = rc.x + 14.f, ty = rc.y + (h - tsz) * 0.5f - 1.2f * ha;
-        gradG(g, tx, ty, tsz, tsz, 12.f, tTop, tBot);
-        gradG(g, tx + 1.f, ty + 1.f, tsz - 2.f, tsz - 2.f, 11.f, rgb(0xFFFFFF, 42), rgb(0xFFFFFF, 0));
-        drawSidebarGlyph(g, glyphKind, tx + tsz * 0.5f, ty + tsz * 0.5f, PUREW, 21.f + 2.f * ha);
+        float tsz = tabletCompact ? 30.f : 40.f;
+        float tx = rc.x + (tabletCompact ? 8.f : 14.f), ty = rc.y + (h - tsz) * 0.5f - 1.2f * ha;
+        gradG(g, tx, ty, tsz, tsz, tabletCompact ? 9.f : 12.f, tTop, tBot);
+        gradG(g, tx + 1.f, ty + 1.f, tsz - 2.f, tsz - 2.f, tabletCompact ? 8.f : 11.f, rgb(0xFFFFFF, 42), rgb(0xFFFFFF, 0));
+        drawSidebarGlyph(g, glyphKind, tx + tsz * 0.5f, ty + tsz * 0.5f, PUREW, (tabletCompact ? 16.5f : 21.f) + 2.f * ha);
 
-        float tsz2 = 14.5f;
-        drawT(g, clipT(g, title, SEMI, tsz2, rc.w - 120.f), tx + tsz + 14.f,
-              rc.y + (h - fh(g, SEMI, tsz2)) * 0.5f - 1.f, SEMI, tsz2, PUREW);
+        float tsz2 = tabletCompact ? 12.0f : 14.5f;
+        float bd = tabletCompact ? 21.f : 28.f;
+        float rightPad = showBadge ? (bd + (tabletCompact ? 12.f : 22.f)) : 10.f;
+        float labelX = tx + tsz + (tabletCompact ? 8.f : 14.f);
+        float labelMax = std::max(36.f, (rc.x + rc.w - rightPad) - labelX);
+        drawT(g, clipT(g, title, SEMI, tsz2, labelMax), labelX,
+              rc.y + (h - fh(g, SEMI, tsz2)) * 0.5f - 0.5f, SEMI, tsz2, PUREW);
         if (showBadge) {
             std::string bt = std::to_string(badge);
-            float bd = 28.f;
-            float bx = rc.x + rc.w - bd - 14.f, by = rc.y + (h - bd) * 0.5f;
+            float bx = rc.x + rc.w - bd - (tabletCompact ? 7.f : 14.f), by = rc.y + (h - bd) * 0.5f;
             fillRR(g, bx, by, bd, bd, bd * 0.5f, withA(acc, (int)(14 + 42 * aa)));
             strokeRR(g, bx, by, bd, bd, bd * 0.5f, 1.2f, withA(blendC(rgb(0x9AADC6), acc, aa), (int)(130 + 100 * aa)));
-            drawC(g, bt, SDL_FRect{bx, by, bd, bd}, BOLD, 11.5f, blendC(rgb(0xB9C9E0), PUREW, aa));
+            drawC(g, bt, SDL_FRect{bx, by, bd, bd}, BOLD, tabletCompact ? 10.0f : 11.5f, blendC(rgb(0xB9C9E0), PUREW, aa));
         }
         addHit(g, rc, std::move(fn));
     };
 
     const bool tightH = (H < 640.f);
-    float itemH = tightH ? 58.f : 66.f, itemGap = tightH ? 10.f : 12.f;
-    float ly = HH + (tightH ? 38.f : 44.f);
+    float itemH = tabletCompact ? (tightH ? 50.f : 54.f) : (tightH ? 58.f : 66.f);
+    float itemGap = tabletCompact ? (tightH ? 8.f : 10.f) : (tightH ? 10.f : 12.f);
+    float ly = HH + (tabletCompact ? 34.f : (tightH ? 38.f : 44.f));
     drawOptionCard(0, ly, itemH, "Active Tests", CYAN, rgb(0x3ABCF7), rgb(0x2791C2), 7,
                    st.activeTab == HubTab::LiveTest, liveCount + roomCount, true, [] { openLiveTab(); });
     ly += itemH + itemGap;
@@ -1619,13 +1758,18 @@ static void drawChromeLeftAndTop(PanelGfx& g, const Layout& l) {
                    st.activeTab == HubTab::CreateRoom, roomCount, true,
                    [] { openCreateTab(HubTab::CreateRoom); });
 
-    float quitH = tightH ? 54.f : 62.f;
-    float quitY = H - (tightH ? 16.f : 22.f) - quitH;
-    hGrad(g, l.leftX, quitY - (tightH ? 16.f : 22.f), l.leftW, 1.f, withA(rgb(0x6D90C7), 55), withA(rgb(0x6D90C7), 0));
+    float quitH = tabletCompact ? (tightH ? 46.f : 52.f) : (tightH ? 54.f : 62.f);
+    float quitY = H - (tightH ? 14.f : 20.f) - quitH;
+    hGrad(g, l.leftX, quitY - (tightH ? 14.f : 20.f), l.leftW, 1.f, withA(rgb(0x6D90C7), 55), withA(rgb(0x6D90C7), 0));
     drawOptionCard(3, quitY, quitH, "Quit", RED, rgb(0xF76874), rgb(0xD02B39), 2, false, 0, false, [] { close(); });
 }
 
 }  // namespace
+
+void setPhoneMode(bool isPhone) {
+    S().phoneModeOverride = isPhone ? 1 : 0;
+    OnlineTest::HostConfigUI::setPhoneMode(isPhone);
+}
 
 void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string& playerName,
           bool startOnCreateTab, bool startWithExistingPassage, bool startWithArTab) {
@@ -1633,6 +1777,8 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
     g_hubWinForScale = win;
     st.win = win; st.ren = ren;
     st.fw = std::max(320, fw); st.fh = std::max(240, fh);
+    OnlineTest::HostConfigUI::setPhoneMode(effectivePhoneMode(st, st.fw, st.fh));
+    freeStageTrans(st);
     loadLogoTexture(st, ren);
     st.playerName = playerName.empty() ? ProfilePage::Embed::userName() : playerName;
     if (st.playerName.empty()) st.playerName = "Maestro";
@@ -1641,6 +1787,7 @@ void open(SDL_Window* win, SDL_Renderer* ren, int fw, int fh, const std::string&
     st.inRoomOverlay = false;
     st.viewingRemoteReview = false;
     st.nameModalOpen = false;
+    st.nameModalT = 0.f;
     st.joinLoading = false;
     st.lobbyHasError = false;
     st.lobbyIsNetError = false;
@@ -1707,6 +1854,8 @@ void close() {
     st.mainGfx.hasActiveFinger = false;
     st.mainGfx.down = false;
     st.mainGfx.dragging = false;
+    st.nameModalT = 0.f;
+    freeStageTrans(st);
     OnlineTest::HostConfigUI::close();
     OnlineTest::RoomScreen::close();
     OnlineTest::ExamIntro::close();
@@ -1724,6 +1873,7 @@ bool isFullscreenOpen() { return S().hubOpen; }
 void resetAssets() {
     if (S().logoTex) { SDL_DestroyTexture(S().logoTex); S().logoTex = nullptr; }
     S().logoLoadAttempted = false;
+    freeStageTrans(S());
     freeGfx(S().mainGfx);
     OnlineTest::HostConfigUI::resetAssets();
     OnlineTest::RoomScreen::resetAssets();
@@ -1811,6 +1961,7 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
     if (!st.hubOpen || !ren) return false;
     if (!std::isfinite(dt) || dt < 0.f) dt = 0.016f;
     st.ren = ren; st.fw = fw; st.fh = fh;
+    OnlineTest::HostConfigUI::setPhoneMode(effectivePhoneMode(st, fw, fh));
     if (!st.logoTex && !st.logoLoadAttempted) loadLogoTexture(st, ren);
     if (st.toastT > 0.f) st.toastT = std::max(0.f, st.toastT - dt);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -1887,22 +2038,51 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
 
     drawChromeLeftAndTop(g, l);
 
-    if (st.activeTab == HubTab::LiveTest) {
+    // Cancel stage slide transition if output size changed mid-transition.
+    const int stagePxW = std::max(64, (int)std::lround(l.stageW * l.sc));
+    const int stagePxH = std::max(64, (int)std::lround(l.stageH * l.sc));
+    if (st.stageTransT < 1.f && (stagePxW != st.stageTexW || stagePxH != st.stageTexH)) {
+        st.stageTransT = 1.f;
+    }
+    const bool stageSliding = (!st.nameModalOpen && st.stageTransT < 1.f && st.stagePrevTex && st.stageCurTex &&
+                               stagePxW == st.stageTexW && stagePxH == st.stageTexH);
+    if (stageSliding) {
+        st.stageTransT = std::min(1.f, st.stageTransT + g.dt / 0.25f);
+        const float e = easeOut(st.stageTransT);
+        renderCurrentStageToTex(st, l, st.stageCurTex, stagePxW, stagePxH);
+        SDL_Rect stageClip{(int)std::lround(l.stageX * l.sc), (int)std::lround(l.stageY * l.sc),
+                           stagePxW, stagePxH};
+        SDL_SetRenderClipRect(ren, &stageClip);
+        const float sx = (float)stageClip.x, sy = (float)stageClip.y;
+        const float sw = (float)stageClip.w, sh = (float)stageClip.h;
+        SDL_FRect outDst{sx - (float)st.stageTransDir * sw * e, sy, sw, sh};
+        SDL_FRect inDst{sx + (float)st.stageTransDir * sw * (1.f - e), sy, sw, sh};
+        SDL_SetTextureAlphaMod(st.stagePrevTex, 255);
+        SDL_RenderTexture(ren, st.stagePrevTex, nullptr, &outDst);
+        SDL_SetRenderDrawColor(ren, 5, 8, 17, (Uint8)std::lround(80.f * e));
+        SDL_RenderFillRect(ren, &outDst);
+        SDL_SetTextureAlphaMod(st.stageCurTex, 255);
+        SDL_RenderTexture(ren, st.stageCurTex, nullptr, &inDst);
+        SDL_SetRenderClipRect(ren, nullptr);
+    } else if (st.activeTab == HubTab::LiveTest) {
         SDL_FRect ar = activeArenaRect(l);
-        int cols = (ar.w >= 640.f) ? 2 : 1;
+        int cols = std::clamp((int)(ar.w / 340.f), 1, 4);
         drawCreatedRoomsBox(g, ar.x, ar.y, ar.w, ar.h, cols, 21.f, "all");
     }
     // Create tabs: config only (drawn in the sub-viewport below); no test cards here.
 
     // Join-by-name modal for a published Live Test (creator is not in the test)
     if (st.nameModalOpen) {
+        st.nameModalT = std::min(1.f, st.nameModalT + g.dt / 0.18f);
+        const float me = easeOut(st.nameModalT);
         g.hits.clear();  // block click-through to room cards / tabs underneath
         addHit(g, SDL_FRect{0.f, 0.f, g.W, g.H}, [] {});
-        SDL_SetRenderDrawColor(ren, 0, 0, 0, (Uint8)std::lround(0.72f * 255.f));
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, (Uint8)std::lround(0.72f * 255.f * me));
         SDL_FRect fullR{0.f, 0.f, g.W * g.sc, g.H * g.sc};
         SDL_RenderFillRect(ren, &fullR);
+        g.amul = me;
         float mw = std::min(g.W - 40.f, 440.f), mh = 236.f;
-        float mx0 = (g.W - mw) * 0.5f, my0 = (g.H - mh) * 0.5f;
+        float mx0 = (g.W - mw) * 0.5f, my0 = (g.H - mh) * 0.5f + (1.f - me) * 14.f;
         shadowRR(g, mx0, my0, mw, mh, 20.f, 12.f, 28.f, BLACK, 0.5f);
         fillRR(g, mx0, my0, mw, mh, 20.f, rgb(0x131C30, 250));
         strokeRR(g, mx0, my0, mw, mh, 20.f, 1.4f, withA(GOLD, 150));
@@ -1938,6 +2118,7 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
         drawC(g, "Cancel", SDL_FRect{ix, by, bw2, 42.f}, SEMI, 12.5f, WHITE);
         addHit(g, SDL_FRect{ix, by, bw2, 42.f}, [] {
             S().nameModalOpen = false;
+            S().nameModalT = 0.f;
             if (S().win) SDL_StopTextInput(S().win);
         });
         SDL_FRect jb{ix + bw2 + 12.f, by, bw2, 42.f};
@@ -1945,6 +2126,9 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
         fillRR(g, jb.x, jb.y, jb.w, jb.h, 11.f, ch2 ? rgb(0x28C78D) : rgb(0x24B47F));
         labelIconG(g, jb, "Join Test", BOLD, 12.5f, PUREW, OnlineTest::Gfx::IC_ARROW_RIGHT, 16.f, true, ch2 ? 3.f : 0.f);
         addHit(g, jb, [] { submitNameModal(); });
+        g.amul = 1.f;
+    } else {
+        st.nameModalT = 0.f;
     }
 
     if (st.toastT > 0.f && !st.toast.empty()) {
@@ -1959,7 +2143,7 @@ bool stepAndDrawFullscreen(SDL_Renderer* ren, float dt, int fw, int fh) {
     }
 
     // Sub-viewports (drawn after background & Left Chrome when Create Room active & modal closed)
-    if (!st.nameModalOpen &&
+    if (!stageSliding && !st.nameModalOpen &&
         (st.activeTab == HubTab::CreateRoom || st.activeTab == HubTab::CreateLiveTest) &&
         OnlineTest::HostConfigUI::isOpen()) {
         SDL_FRect cfg = configRectFor(l);
